@@ -1,6 +1,8 @@
-# 监控平台重构 Phase 2
+# 监控平台重构（`phase2/` 工程）
 
-> 状态：**Phase 0.3 设计基线已冻结（FROZEN v1.0）；Phase 1（平台核心 + Linux 适配 + Exporter 首个模块）已完成并通过验收（本地 G0～G4 + G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/Phase 1测试.md`）；9443 mTLS 采集链路待后续 middleware/路由模块与现场验证，平台整体 GO 待该项完成**。
+> **阶段命名（定稿）**：本工程内一律写 **M0～M4**，不再使用 “Phase N”（避免与目录名 `phase2/` 混淆）。对照关系：M0 = 原 Phase 0 / Phase 0.3（已合并）、M1 = 原 Phase 1、M2 = 原 Phase 2、M3 = 原 Phase 3、M4 = 原 Phase 4；子步骤写 `M2-0`…`M2-6`，门禁写 `G0`～`G5`、组合写 `M2-G0`。历史归档文档保留原措辞，不做回改。
+
+> 状态：**M0 设计基线已冻结（FROZEN v1.0）；M1（平台核心 + Linux 适配 + Exporter 首个模块）已完成并通过验收（本地 G0～G4 + G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/M1-验收测试.md`）；M2 进行中（当前 M2-G0 事实核对）；9443 mTLS 采集链路待后续 middleware/路由模块与现场验证，平台整体 GO 待该项完成**。
 > 旧 `phase1/` 只读保留为生产基线；`temp-exporter/` 为历史归档，不是运行时依赖。
 
 ## 一、目标服务器硬约束（写死）
@@ -50,8 +52,10 @@ phase2/
 ├── docs/
 │   ├── INSTALL-UNINSTALL-PATHS.md   # 安装/卸载/路径（非专业+运维，先读这个）
 │   ├── DESIGN-AND-ACCEPTANCE.md     # 设计/契约/安全/验收/二开（专业）
-│   ├── 2026.12.26.ai-readme.md      # 历史交接提示词（Phase 1 归档）
-│   └── 2026.12.27.ai-readme.md      # 下一阶段交接提示词（Phase 2 G0 只读核对与实施计划）
+│   ├── 2026.12.26.ai-readme.md      # 历史交接提示词（M1 归档；正文保留原措辞）
+│   ├── 2026.12.27.ai-readme.md      # M2 交接提示词（M2-G0 只读核对与实施计划）
+│   └── temp/
+│       └── M1-验收测试.md           # M1 实机验收证据（2026-12-27 由 Phase 1测试.md 改名）
 ├── deploy/                          # 唯一部署目录（仅代码，无文档/测试）
 │   ├── platform-ctl.sh              # 统一入口（exporter 子命令）
 │   ├── install-exporter.sh          # 兼容薄包装
@@ -61,7 +65,7 @@ phase2/
 └── tests/                           # 回归/隔离测试（不随 deploy 复制）
 ```
 
-> Phase 1 适配层目前承载网络探测与 GNU tar 归档校验；systemd/用户组/权限/realpath 能力仍由 Exporter 模块公共脚本直接调用，计划在 Phase 2 模块化时下沉到 adapter（设计文档已同步）。
+> M1 适配层目前承载网络探测与 GNU tar 归档校验；systemd/用户组/权限/realpath 能力仍由 Exporter 模块公共脚本直接调用，计划在 M2 模块化时下沉到 adapter（设计文档已同步）。
 
 ## 五、测试
 
@@ -74,7 +78,7 @@ bash tests/baseline-phase1/run-regression.sh     # phase1 原始 82 项基线（
 bash tests/target-negative-selftest.sh /home/deploy   # 目标机负向安全自检（只写 /tmp，不碰 /opt/monitoring）
 ```
 
-测试只读调用 phase1/临时 fixture，不碰真实 `/etc/systemd/system`、真实用户/组、宿主机 `/tmp`；Windows 不支持真实 symlink 的恶意归档 fixture 会记录 `[SKIP]` 并说明（目标 Linux 必须验证）。`target-negative-selftest.sh` 在本地 Windows 为 4 PASS + 2 SKIP（symlink 项）；目标 Linux 实测 `PASS=8 FAIL=0 SKIP=0`（证据 `docs/temp/Phase 1测试.md`）。
+测试只读调用 phase1/临时 fixture，不碰真实 `/etc/systemd/system`、真实用户/组、宿主机 `/tmp`；Windows 不支持真实 symlink 的恶意归档 fixture 会记录 `[SKIP]` 并说明（目标 Linux 必须验证）。`target-negative-selftest.sh` 在本地 Windows 为 4 PASS + 2 SKIP（symlink 项）；目标 Linux 实测 `PASS=8 FAIL=0 SKIP=0`（证据 `docs/temp/M1-验收测试.md`）。
 
 ## 六、阶段门禁（强制，详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 13 节）
 
@@ -82,7 +86,8 @@ G0 事实核对（`文件:行号`）→ G1 安全评审（不限于监控平台�
 
 ## 七、当前状态
 
-- Phase 0.3：FROZEN v1.0；
-- Phase 1：代码已实现，本地验证通过（phase1 基线 82/82；新测试 7 组 116 断言 PASS + 2 项 symlink 环境 SKIP；详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 14 节）；已补全全流程可见输出（密码不打印）；**G4 独立只读审计/复审通过**；
-- 目标机实机验收（G5）：**Phase 1 验收通过**——2026-12-27 目标 Linux 测试机（Linux 5.15.0-130-generic x86_64，GNU tar 1.34）在线安装、首次离线 `--offline --bin`、幂等、`verify`、`list`、`uninstall redis`、卸载后检查及负向安全自检（真实 symlink 恶意归档、根目录 symlink、PAX/GNU longname，PASS=8 FAIL=0 SKIP=0）全部通过（证据 `docs/temp/Phase 1测试.md`）；
+- **M0 设计基线**：已冻结 v1.0（FROZEN；原 Phase 0 / Phase 0.3 合并至此）；
+- **M1（已验收）**：代码已实现，本地验证通过（phase1 基线 82/82；新测试 7 组 116 断言 PASS + 2 项 symlink 环境 SKIP；详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 14 节）；已补全全流程可见输出（密码不打印）；**G4 独立只读审计/复审通过**；
+- **M1 实机验收（G5）**：**通过**——2026-12-27 目标 Linux 测试机（Linux 5.15.0-130-generic x86_64，GNU tar 1.34）在线安装、首次离线 `--offline --bin`、幂等、`verify`、`list`、`uninstall redis`、卸载后检查及负向安全自检（真实 symlink 恶意归档、根目录 symlink、PAX/GNU longname，PASS=8 FAIL=0 SKIP=0）全部通过（证据 `docs/temp/M1-验收测试.md`）；
+- **M2（进行中）**：能力下沉与模块拆分；当前处于 **M2-G0 事实核对（只读）**，实施步骤编号 `M2-0`…`M2-6`，门禁组合写 `M2-G0`…`M2-G5`；
 - 平台整体 GO：待 9443 mTLS 采集链路（需后续 middleware/路由模块生成 9443 路由后）现场验证；采集拓扑 9443 mTLS 实际抓取仍待现场验证。

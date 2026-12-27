@@ -1,8 +1,8 @@
-# 安装、卸载与路径说明（Phase 1 当前版）
+# 安装、卸载与路径说明（M1 当前版）
 
 > 适用对象：非专业运维/实施人员（照着做即可），专业运维可看路径/权限/清理细节；二次开发请看文末“扩展约定”与 `DESIGN-AND-ACCEPTANCE.md`。
-> 范围：**Phase 2 的 Phase 1 已实现内容**（平台入口 + Linux 适配 + Exporter Framework / Redis 组件）。
-> 状态：Phase 1 已完成并通过验收（本地测试、G4 独立只读审计/复审，以及目标 Linux 测试机实机验证：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/Phase 1测试.md`）；9443 mTLS 采集链路待后续 middleware/路由模块与现场验证。未实机验证项标 `[待实机验证]`，未实现项标 `[待实现]`。
+> 范围：**`phase2/` 工程 M1 已交付内容**（平台入口 + Linux 适配 + Exporter Framework / Redis 组件）。
+> 状态：M1 已完成并通过验收（本地测试、G4 独立只读审计/复审，以及目标 Linux 测试机实机验证：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/M1-验收测试.md`）；9443 mTLS 采集链路待后续 middleware/路由模块与现场验证。未实机验证项标 `[待实机验证]`，未实现项标 `[待实现]`。
 
 ## 1. 先看结论（30 秒版）
 
@@ -14,7 +14,7 @@
    - 在线安装临时目录 `$P1_TMP_DIR/phase1-exporter-redis.*`（默认 `/tmp`，成功/回滚清理）；
    - 极端情况下 `/run/phase1/audit.log`（日志目录不存在时的审计兜底）。
 4. **当前只有“模块级卸载”**：`exporter uninstall redis` 只删除 Redis Exporter 自己登记的文件/锚点/用户组，**不会删除 `/opt/monitoring` 目录、日志、备份、manifest 根记录**。
-5. **整平台一键卸载 `[待实现]`**：Phase 1 没有整平台 `uninstall`；**不要直接 `rm -rf /opt/monitoring`**（会留下悬空 systemd 锚点、用户/组等）。人工清理步骤见第 6.3 节（需审批）。
+5. **整平台一键卸载 `[待实现]`**：M1 没有整平台 `uninstall`；**不要直接 `rm -rf /opt/monitoring`**（会留下悬空 systemd 锚点、用户/组等）。人工清理步骤见第 6.3 节（需审批）。
 6. **目标服务器禁止安装依赖语言运行时**（Python/Node.js/Perl/Ruby/Go/Java 等）；在线 tar 校验用系统 GNU tar，离线用 `--bin`。
 
 ## 2. 路径清单（基于当前代码事实）
@@ -41,7 +41,7 @@
 | `/opt/monitoring/logs/audit.log` | 位于 700 日志目录内（文件权限由系统 umask 决定） | `audit_log` 追加；**不自动删除** | 审计日志 |
 | `/opt/monitoring/run/.lock` | 位于 `$P1_ROOT/run/`（默认权限由 umask 决定） | `p1_lock` 创建；**不自动删除** | 并发锁文件 |
 
-> `deploy/lib/paths.sh` 还定义了 `libexec/`、`etc/inventory/`、`etc/openresty/`、`etc/prometheus/`、`etc/grafana/`、`tls/`、`data/`、`textfile/` 等路径，供后续平台模块使用；**当前 Phase 1 的 Exporter 安装不会创建/使用这些目录**（已有安装根除外）。
+> `deploy/lib/paths.sh` 还定义了 `libexec/`、`etc/inventory/`、`etc/openresty/`、`etc/prometheus/`、`etc/grafana/`、`tls/`、`data/`、`textfile/` 等路径，供后续平台模块使用；**当前 M1 的 Exporter 安装不会创建/使用这些目录**（已有安装根除外）。
 
 ### 2.3 `/opt/monitoring` 外（系统级产物）
 
@@ -245,7 +245,7 @@ sudo bash deploy/platform-ctl.sh exporter uninstall redis
 
 ### 6.3 整平台卸载 `[待实现]` 与人工清理警告
 
-当前 Phase 2 Phase 1 **没有整平台卸载入口**（未迁入 phase1 的 `uninstall-core.sh`）。若未来要彻底移除整个监控平台，需要等 Phase 2 补“平台卸载模块”（聚合各模块 uninstall、清理系统锚点/用户组/根目录、残留检查）。
+当前 M2 起点 **没有整平台卸载入口**（未迁入 phase1 的 `uninstall-core.sh`）。若未来要彻底移除整个监控平台，需要等 M2 平台模块拆分落地（`monitor-host-base` 等，见 `DESIGN-AND-ACCEPTANCE.md` 第 11 节）后补“平台卸载模块”（聚合各模块 uninstall、清理系统锚点/用户组/根目录、残留检查）；具体是否纳入本阶段范围，以 M2-G1 安全评审结论为准。
 
 **不要直接执行 `rm -rf /opt/monitoring`**，否则会留下：
 - 悬空的 `/etc/systemd/system/redis_exporter.service`；
@@ -299,10 +299,10 @@ systemd 只识别 `/etc/systemd/system` 下的 unit 锚点，且服务必须以�
 `--yes` 是非交互模式，不等待输入；请用环境变量 `EXPORTER_REDIS_PASSWORD`（以及可选的 `EXPORTER_REDIS_ADDR/PORT`），见 4.4。
 
 **Q6：`--root /data/monitoring` 为什么报错？**
-非默认 `--root` 仅用于 fixture/演练，必须同时隔离 `P1_SYSTEMD_UNIT_DIR`/`P1_TMP_DIR`；真实主机请用默认 `/opt/monitoring`（当前 Phase 1 不支持生产自定义根）。
+非默认 `--root` 仅用于 fixture/演练，必须同时隔离 `P1_SYSTEMD_UNIT_DIR`/`P1_TMP_DIR`；真实主机请用默认 `/opt/monitoring`（当前 M1 不支持生产自定义根）。
 
 **Q7：备份和日志会自动清理吗？**
-当前 Phase 1 没有 `clean` 入口，备份/日志不会自动删除；请按运维规范在确认稳定后清理，回滚/排障前保留。
+当前 M1 没有 `clean` 入口，备份/日志不会自动删除；请按运维规范在确认稳定后清理，回滚/排障前保留。
 
 ## 8. 当前已知限制/待验证
 
@@ -324,6 +324,6 @@ systemd 只识别 `/etc/systemd/system` 下的 unit 锚点，且服务必须以�
 
 ## 10. 文档状态
 
-- 本文基于 Phase 1 当前代码事实编写（2026-12-26）；
+- 本文基于 M1 当前代码事实编写（2026-12-26）；
 - 代码/契约细节以 `DESIGN-AND-ACCEPTANCE.md` 为准；本文随代码/路径/卸载行为变更同步更新；
 - 未验证/未实现项已用 `[待实机验证]`/`[待实现]` 标出，不构成 GO 结论。

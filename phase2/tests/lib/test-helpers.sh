@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # =============================================================================
-# Phase 2 回归测试公共函数（只读调用 phase1，不修改 phase1 生产代码）
+# M2 回归测试公共函数（只读调用 phase1，不修改 phase1 生产代码）
 #
 # 设计目标：
 #   1. 每个测试都在临时目录/桩命令中运行，不依赖真实 systemd/OpenResty/Docker；
@@ -170,7 +170,7 @@ prepare_exporter_test_copy() {
     fi
 }
 
-# 为 Phase 2 模块行为测试准备临时副本：
+# 为 M2 模块行为测试准备临时副本：
 #   - 禁用 root 检查（测试以普通用户运行；真实 root 检查由实机验收覆盖）；
 #   - Windows 无真实 symlink/-x 时，仅对临时副本做测试适配（不修改 phase2/deploy 源文件）；
 #   - 返回副本根目录路径（与 deploy/ 布局一致，COMMON_DIR=副本/lib）。

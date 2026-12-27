@@ -1,6 +1,7 @@
-# Phase 2 设计、契约与验收（合并文档）
+# 监控平台重构（`phase2/` 工程）设计、契约与验收（合并文档）
 
-> 状态：**Phase 1 已完成并通过验收（本地 G0～G4；G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/Phase 1测试.md`）；9443 mTLS 采集链路属后续 middleware/路由模块与现场验证项，平台整体 GO 待该项完成**。
+> **阶段命名（定稿）**：本文一律写 **M0～M4**。对照：M0 = 原 Phase 0 / Phase 0.3（已合并，设计基线 v1.0 冻结）、M1 = 原 Phase 1（已验收）、M2 = 原 Phase 2（进行中）、M3 = 原 Phase 3、M4 = 原 Phase 4。子步骤写 `M2-0`…`M2-6`；门禁仍写 `G0`～`G5`，组合写 `M2-G0`～`M2-G5`；报告文件名 `YYYY.MM.DD.M2-G0.md`。注意：文中 `P1/P2/P3` 是**审计严重级**（Priority），与阶段编号无关，不要改写成 `M`。
+> 状态：**M1 已完成并通过验收（本地 G0～G4；G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/M1-验收测试.md`）；9443 mTLS 采集链路属后续 middleware/路由模块与现场验证项，平台整体 GO 待该项完成**。
 > 事实依据：`phase1/` 当前代码（生产基线，只读）+ `temp-exporter/analysis` 已确认结论。
 > 约束：目标服务器禁止依赖语言运行时；`phase2/deploy/` 是唯一部署目录；不修改 `phase1/`。
 
@@ -19,7 +20,7 @@ phase2/deploy/                       # 唯一复制到目标机的部署文件�
 ├── install-exporter.sh              # 兼容薄包装（转发 platform-ctl.sh exporter）
 ├── lib/                             # Platform Core：paths/lib/manifest/evidence/audit/contracts
 ├── adapters/
-│   └── linux-systemd-openresty/     # Linux 适配：网络探测 + GNU tar 归档校验（systemd/用户组/权限/realpath 在 Phase 1 仍由 exporter common 调用，Phase 2 下沉）
+│   └── linux-systemd-openresty/     # Linux 适配：网络探测 + GNU tar 归档校验（systemd/用户组/权限/realpath 在 M1 仍由 exporter common 调用，M2 下沉）
 └── modules/
     └── exporter-framework/          # 首个能力模块：module.conf + install/verify/uninstall + 模板 + lib/manifest-validation.sh
 ```
@@ -27,7 +28,7 @@ phase2/deploy/                       # 唯一复制到目标机的部署文件�
 **层职责**：
 - **Core**：CLI 分发、路径、日志、审计/evidence、manifest、锁、退出码、通用校验；
 - **Contracts**：Manifest 类型/格式、安全不变量、模块接口、在线/离线契约、权限契约；
-- **Adapters**：OS/运行形态差异（Linux 先行；未来 Windows/K8s 只加 adapter）；不含具体 Exporter 逻辑；**Phase 1 已实现 network.sh（探测）与 archive.sh（tar 校验）；systemd/用户组/权限/realpath 能力暂留 exporter common，Phase 2 再下沉，避免一次重构过大**；
+- **Adapters**：OS/运行形态差异（Linux 先行；未来 Windows/K8s 只加 adapter）；不含具体 Exporter 逻辑；**M1 已实现 network.sh（探测）与 archive.sh（tar 校验）；systemd/用户组/权限/realpath 能力暂留 exporter common，M2 再下沉，避免一次重构过大**；
 - **Modules**：能力模块独立生命周期；只通过 Core/Contracts/Adapter 协作；
 - **Packs（后续）**：规则/看板/模板资产，与代码分离。
 
@@ -111,7 +112,7 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 6. 测试：绝对路径/`..`/符号链接/硬链接/重复成员/PAX 长路径/非普通文件/越界解压全部拒绝；fixture 用 Bash/awk 或预生成归档，不依赖 Python；
 7. 若目标机 GNU tar 行为无法满足上述校验 → 不降级跳过安全校验，转离线 `--bin`。
 
-## 9. 已知限制（继承 phase1 E02～E07，不在 Phase 1 夹带修复）
+## 9. 已知限制（继承 phase1 E02～E07，不在 M1 夹带修复）
 
 | 编号 | 限制 |
 |---|---|
@@ -122,7 +123,7 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 | E06 | preflight vendor 目录未含 `/run/systemd/system` |
 | E07 | `MODULE_TITLE` 未使用；`verify.sh` 必需；`uninstall.sh` 可选需守卫；`module_security_extra` 可选已守卫 |
 
-## 10. 验收矩阵（Phase 1 抽取必须全部通过）
+## 10. 验收矩阵（M1 抽取必须全部通过）
 
 1. phase1 原始基线：4 用例 / 82 断言 PASS（只读，不改 phase1）；
 2. 新 Exporter 模块：28 项对应行为 PASS + 安全审计负向（配置权限非 600、属主非 root:root 拒绝）；
@@ -138,11 +139,13 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 
 ## 11. 推进路线
 
-- **Phase 0（已完成）**：两份设计文档 + 冻结约束；
-- **Phase 1（已完成并通过验收：本地 G0～G4 + G5 目标机实机验证通过，证据 `docs/temp/Phase 1测试.md`）**：Platform Core + Linux Adapter（network/archive）+ Exporter 首个模块（`deploy/platform-ctl.sh`、`install-exporter.sh`、`lib/`、`adapters/`、`modules/exporter-framework/`），纯 Bash + GNU tar，在线自动探测 + 离线 `--bin`；按第 10 节验收；
-- **Phase 2（下一步）**：拆 `lib`/`inventory-render`/`monitor-host-base`/`monitored-host-base`/`gateway-9443` 等模块；将 systemd/用户组/权限/realpath 能力下沉到 adapter；保留旧入口兼容；
-- **Phase 3**：`jvm-add`/`middleware-add`/`offline-sync`；评估 Poll 配置同步（手动同步保留、Redis 暂缓）；
-- **Phase 4**：按真实需求扩展 Windows/K8s Adapter、性能/业务监控、专业能力（build vs buy）。
+- **M0（已完成，冻结）**：两份设计文档 + 冻结约束；合并原 Phase 0 与 Phase 0.3，形成设计基线 v1.0；
+- **M1（已完成并通过验收：本地 G0～G4 + G5 目标机实机验证通过，证据 `docs/temp/M1-验收测试.md`）**：Platform Core + Linux Adapter（network/archive）+ Exporter 首个模块（`deploy/platform-ctl.sh`、`install-exporter.sh`、`lib/`、`adapters/`、`modules/exporter-framework/`），纯 Bash + GNU tar，在线自动探测 + 离线 `--bin`；按第 10 节验收；
+- **M2（进行中，当前 M2-G0）**：拆 `lib`/`inventory-render`/`monitor-host-base`/`monitored-host-base`/`gateway-9443` 等模块；将 systemd/用户组/权限/realpath 能力下沉到 adapter；保留旧入口兼容；
+- **M3（未开始）**：`jvm-add`/`middleware-add`/`offline-sync`；评估 Poll 配置同步（手动同步保留、Redis 暂缓）；
+- **M4（未开始）**：按真实需求扩展 Windows/K8s Adapter、性能/业务监控、专业能力（build vs buy）。
+
+**M2 子步骤与门禁写法**（步骤划分以 M2-G0/G1 结论为准，此处为规划口径）：`M2-0` 事实核对（G0）→ `M2-1` 契约/接口冻结 → `M2-2` `lib` 拆分 → `M2-3` adapter 能力下沉 → `M2-4` 模块目录拆分（inventory-render / monitor-host-base / monitored-host-base / gateway-9443）→ `M2-5` 旧入口兼容与回归 → `M2-6` 文档与验收记录同步。门禁仍为 `G0`～`G5`；**组合一律用连字符**：里程碑 + 门禁写 `M2-G0`，子步骤 + 门禁写 `M2-2-G3`；阶段报告文件名 `YYYY.MM.DD.M2-G0.md`。
 
 ## 12. 待确认/实现注意
 
@@ -209,7 +212,7 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 - 所有生产部署/验收必须等独立审计通过 + 明确授权后再安排；
 - 本规范为权威存档；项目记忆仅作提醒，二者不一致时以本文件为准。
 
-## 14. Phase 1 实施记录（G0～G4）
+## 14. M1 实施记录（G0～G4）
 
 ### 14.1 G0 事实核对（依据真实代码）
 
@@ -265,26 +268,26 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 - 复审补测试缺口（恶意 PAX/GNU longname 拒绝、混合 Manifest 根外锚点保留、设备文件）后**通过 G4：P1/P2 全部关闭，无新增 P1/P2**；
 - 残余 P3（记录不阻断，后续改进）：archive 失败分支列表临时文件清理不完整、`bad_manifest_mode` 负向测试未使用、交互密码未复用控制字符校验、信号中断时临时配置残留、`P1_ROOT` 祖先链 symlink 校验、测试覆盖增强、`install-exporter.sh`/`manifest-validation.sh`/`archive.sh` 偏长待拆分。
 
-### 14.6 G5 目标机实机验证记录（Phase 1 验收通过；2026-12-27）
+### 14.6 G5 目标机实机验证记录（M1 验收通过；2026-12-27）
 
-- **证据文件**：`phase2/docs/temp/Phase 1测试.md`（目标 Linux 测试机 `root@VM-0-6-ubuntu`，`/home/deploy`，`Linux 5.15.0-130-generic x86_64`，GNU tar 1.34，x86_64 → amd64）。
+- **证据文件**：`phase2/docs/temp/M1-验收测试.md`（目标 Linux 测试机 `root@VM-0-6-ubuntu`，`/home/deploy`，`Linux 5.15.0-130-generic x86_64`，GNU tar 1.34，x86_64 → amd64）。
 - **已验证通过**：
-  - 在线自动安装（`docs/temp/Phase 1测试.md:2-115`）：`exporter install redis` 自动探测 GitHub 下载源 HEAD 可达（0s）→ 下载 v1.100.0 → 压缩包 SHA256 `bae390cf...043047` 与 `deploy/modules/exporter-framework/exporters/redis/module.conf:15-16` 一致 → GNU tar 成员校验（4 项，目标二进制 1 个）→ 安装二进制 SHA256 `ea090cd5...fa9f` → 配置 600/root:root → systemd unit/锚点/用户组就绪 → `redis_up=1` → 安全审计通过（仅监听 `127.0.0.1:9121`、本机 `/metrics` 200、日志/证据无密码泄露）。
-  - `verify`（`docs/temp/Phase 1测试.md:120-147`）：安全审计通过，`redis_up=1`。
-  - `list`（`docs/temp/Phase 1测试.md:152-156`）：显示 `redis 1.100.0 redis_exporter 127.0.0.1:9121 已安装`。
-  - 离线 `--offline --bin ... --bin-sha256`（`docs/temp/Phase 1测试.md:160-206`）：在已安装且服务运行状态下命中幂等检查，校验 `--bin` SHA256 与已安装二进制一致、安全审计与 `redis_up=1` 通过后跳过重复安装。
-  - `uninstall redis`（`docs/temp/Phase 1测试.md:210-255`）：Manifest 校验（8 条记录）、卸载前备份、停用服务、删除二进制/配置/unit/锚点、移除 manifest 记录、删除用户、`daemon-reload`、写审计日志全部完成。
-  - 卸载后检查（`docs/temp/Phase 1测试.md:258-269`）：unit 不存在、9121 未监听、二进制/配置/锚点/用户均已删除。
-  - 目标机负向安全自检（`docs/temp/Phase 1测试.md:272-300`）：`bash tests/target-negative-selftest.sh /home/deploy` 输出 `PASS=8 FAIL=0 SKIP=0`——真实 symlink 恶意归档被拒且未解压、根目录 symlink 被拒（`--root 非法或危险`）且目标目录未写入、恶意 PAX 长路径（`..`）与 GNU longname（`..`）均被拒且未解压。
-  - 首次离线安装（`docs/temp/Phase 1测试.md:302-402`）：卸载后空环境执行 `--offline --bin ... --bin-sha256` 成功——复制二进制、SHA256 校验一致、配置 600、systemd 服务启动、`redis_up=1`、安全审计通过、日志/证据无密码泄露。
-- **范围说明/后续现场项**：9443 mTLS 采集链路抓取需后续 middleware/路由模块或现有监控流程生成 9443 路由后现场验证（不属 Phase 1 Exporter 模块实现范围，见第 12 节）。
-- **验收结论**：**Phase 1 验收通过**（第 10 节验收矩阵与 G5 目标机实机验证均通过）；平台整体 GO 仍待 9443 mTLS 采集链路与后续模块现场验证。
+  - 在线自动安装（`docs/temp/M1-验收测试.md:2-115`）：`exporter install redis` 自动探测 GitHub 下载源 HEAD 可达（0s）→ 下载 v1.100.0 → 压缩包 SHA256 `bae390cf...043047` 与 `deploy/modules/exporter-framework/exporters/redis/module.conf:15-16` 一致 → GNU tar 成员校验（4 项，目标二进制 1 个）→ 安装二进制 SHA256 `ea090cd5...fa9f` → 配置 600/root:root → systemd unit/锚点/用户组就绪 → `redis_up=1` → 安全审计通过（仅监听 `127.0.0.1:9121`、本机 `/metrics` 200、日志/证据无密码泄露）。
+  - `verify`（`docs/temp/M1-验收测试.md:120-147`）：安全审计通过，`redis_up=1`。
+  - `list`（`docs/temp/M1-验收测试.md:152-156`）：显示 `redis 1.100.0 redis_exporter 127.0.0.1:9121 已安装`。
+  - 离线 `--offline --bin ... --bin-sha256`（`docs/temp/M1-验收测试.md:160-206`）：在已安装且服务运行状态下命中幂等检查，校验 `--bin` SHA256 与已安装二进制一致、安全审计与 `redis_up=1` 通过后跳过重复安装。
+  - `uninstall redis`（`docs/temp/M1-验收测试.md:210-255`）：Manifest 校验（8 条记录）、卸载前备份、停用服务、删除二进制/配置/unit/锚点、移除 manifest 记录、删除用户、`daemon-reload`、写审计日志全部完成。
+  - 卸载后检查（`docs/temp/M1-验收测试.md:258-269`）：unit 不存在、9121 未监听、二进制/配置/锚点/用户均已删除。
+  - 目标机负向安全自检（`docs/temp/M1-验收测试.md:272-300`）：`bash tests/target-negative-selftest.sh /home/deploy` 输出 `PASS=8 FAIL=0 SKIP=0`——真实 symlink 恶意归档被拒且未解压、根目录 symlink 被拒（`--root 非法或危险`）且目标目录未写入、恶意 PAX 长路径（`..`）与 GNU longname（`..`）均被拒且未解压。
+  - 首次离线安装（`docs/temp/M1-验收测试.md:302-402`）：卸载后空环境执行 `--offline --bin ... --bin-sha256` 成功——复制二进制、SHA256 校验一致、配置 600、systemd 服务启动、`redis_up=1`、安全审计通过、日志/证据无密码泄露。
+- **范围说明/后续现场项**：9443 mTLS 采集链路抓取需后续 middleware/路由模块或现有监控流程生成 9443 路由后现场验证（不属 M1 Exporter 模块实现范围，见第 12 节）。
+- **验收结论**：**M1 验收通过**（第 10 节验收矩阵与 G5 目标机实机验证均通过）；平台整体 GO 仍待 9443 mTLS 采集链路与后续模块现场验证。
 
 ### 14.7 全流程可见输出改造记录（全部打印、不静默；2026-12-26）
 
-> 阶段：Phase 1 可见输出增强（功能/安全逻辑不变，补打印与少量等价结构改写）
+> 阶段：M1 可见输出增强（功能/安全逻辑不变，补打印与少量等价结构改写）
 > 日期：2026-12-26
-> 依据代码版本/基线：本节改造前 Phase 1 实现（第 14.1～14.6 节，G4 已通过）
+> 依据代码版本/基线：本节改造前 M1 实现（第 14.1～14.6 节，G4 已通过）
 
 **G0 事实核对（改造前静默点，依据真实代码）**：
 - `deploy/modules/exporter-framework/exporters/common/systemd.sh:4`：目录创建、unit 渲染/权限、manifest 登记、锚点、systemctl 全程无输出；
@@ -313,7 +316,7 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 | `tests/target-negative-selftest.sh`（新增） | 目标机 `/tmp` 负向安全自检（真实 symlink 恶意归档、根目录 symlink、PAX/GNU longname 恶意归档） | 仅目标机测试脚本，不随 `deploy/` 复制 | 本地 Windows 4 PASS + 2 SKIP；目标机 8 PASS / 0 FAIL / 0 SKIP（14.6） | 删除文件 |
 | `README.md`、`docs/DESIGN-AND-ACCEPTANCE.md`、`docs/INSTALL-UNINSTALL-PATHS.md` | 同步记录全流程打印、验证结果与文档口径 | 文档 | 文档一致性核对 | 恢复上一版文档 |
 
-**复审修复（G4 首轮 P2/P3）**：
+**复审修复（G4 首轮 P2/P3）**（这里 `P1/P2/P3` 是审计严重级，不是阶段/步骤编号，**不要**改名）：
 - P2-1：`install-exporter.sh` 幂等检查改为 `( exporter_security_audit && module_verify_extra )` 可见输出，失败不退出主流程并继续安装；
 - P2-2：`redis/install.sh` 新建 secrets 目录 `chmod 700` 失败改为 `die`（不再 `2>/dev/null || true`）；
 - P3 落地：`artifact.sh` 运行时目录创建/权限/失败清理打印；`backup.sh` 锚点目标记录、停止/禁用结果、空 secrets 目录删除结果打印与备份目录权限告警；`preflight.sh` 锚点/端口检查打印、`groupadd` 错误可见；`systemd.sh` `chmod 644` 失败 `die`；`install-exporter.sh` 无 `systemctl` 跳过提示、临时下载目录清理失败告警、`verify --dry-run` 日志提示；`archive.sh` 成员列表创建/清理打印与清理失败告警；`redis/install.sh` 交互密码控制字符校验 + `unset EXPORTER_REDIS_PASSWORD`；`redis/verify.sh` 同时扫描转义密码形式。
@@ -328,13 +331,49 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 
 **G4 独立只读复审**：**通过**——首轮无 P1、2 项 P2（幂等检查折叠安全审计/组件校验输出、新建 secrets 目录 `chmod 700` 失败静默）均已修复并复核关闭；无新增 P1/P2；残余 P3 见下。
 **未验证/待确认项**：9443 mTLS 采集链路抓取仍 `[待实机验证]`（需后续 middleware/路由模块或现有流程生成 9443 路由后验证）；残余 P3：`render_tpl` 占位符告警在密码含 `@@...@@` 片段时可能回显片段（`deploy/lib/lib.sh` 与 phase1 逐字节一致，未改）、`archive.sh` 成员校验失败分支（成员类型/名称/重复/数量）未清理 `names_file/types_file`（依赖调用方临时目录清理）、信号中断时 `module_write_config` 临时配置可能残留、`lib.sh`/`evidence.sh` 日志写入失败静默（phase1 基线一致）、`tests/lib/test-helpers.sh` 对 `install-exporter.sh` 的 `expected_anchor` sed 为无害 no-op、外部字符串含控制字符时可能伪造输出行、打印增加脚本行数，`install-exporter.sh`/`manifest-validation.sh`/`archive.sh` 拆分仍为 P3。
-**是否 GO**：Phase 1 验收通过（G5 实机验证完成，见 14.6）；平台整体 GO 待 9443 mTLS 等后续现场项。
+**是否 GO**：M1 验收通过（G5 实机验证完成，见 14.6）；平台整体 GO 待 9443 mTLS 等后续现场项。
+
+### 14.8 阶段命名统一为 M0～M4（文档-only 修订；2026-12-27）
+
+> 阶段：M1 验收后 · 命名口径统一（**不改任何脚本逻辑**）
+> 依据代码版本/基线：本节之前（14.1～14.7）同一代码版本；`deploy/` 无逻辑改动
+> 安全评审结论：纯文本/注释替换，不触及 fail-closed、Manifest 校验、权限、回滚、信号与输出语义
+
+**G0 事实核对**：`Phase` 出现位置逐文件枚举（`README.md`、`docs/{DESIGN-AND-ACCEPTANCE,2026.12.27.ai-readme,INSTALL-UNINSTALL-PATHS}.md`、`deploy/platform-ctl.sh:3,18`、`deploy/modules/exporter-framework/install-exporter.sh:3`、`tests/{run-tests.sh:2,test-exporter-framework.sh:2,4,lib/test-helpers.sh:3,173}`）；`DESIGN:320-321`（本节插入前为 317-318）的 `P2-1/P2-2` 是**审计严重级**编号，保持不变。
+
+**G2 修改清单**：
+
+| 文件 | 修改原因 | 影响范围 | 验证方法 | 回滚方案 |
+|---|---|---|---|---|
+| `README.md` | 标题/状态/目录树/当前状态改 M0～M4，新增命名对照 | 入口文档口径 | 文档一致性核对 | 恢复上一版 |
+| `docs/DESIGN-AND-ACCEPTANCE.md` | 标题、第 9/10/11/14/15 节阶段名改 M；新增 M2 子步骤与门禁写法；P2 澄清 | 设计与验收口径 | 同上 | 同上 |
+| `docs/2026.12.27.ai-readme.md` | 交接提示词阶段名改 M | 交接口径 | 同上 | 同上 |
+| `docs/INSTALL-UNINSTALL-PATHS.md` | 标题/状态/各节阶段名改 M；6.3 整平台卸载归属沿用原口径 M2（原文“等 Phase 2 补”，范围以 M2-G1 为准） | 运维文档口径 | 同上 | 同上 |
+| `deploy/platform-ctl.sh:3,18`、`deploy/modules/exporter-framework/install-exporter.sh:3` | 注释阶段名改“（phase2/）” | 仅注释/横幅 | `bash -n` + 7 组测试 | 恢复注释原文 |
+| `tests/{run-tests.sh,test-exporter-framework.sh,lib/test-helpers.sh}` | 注释阶段名改 M | 仅注释 | `bash -n` + 7 组测试 | 恢复注释原文 |
+
+**保留不改（有意）**：`docs/2026.12.26.ai-readme.md`（历史归档，保留当时措辞）、`tests/baseline-phase1/**`（phase1 原用例快照，改动会破坏“原始基线”属性）。
+
+**追加（同日，用户授权）**：证据文件 `docs/temp/Phase 1测试.md` → `docs/temp/M1-验收测试.md`（`git mv`，内容与 CRLF 行尾未变，401 行）；22 处引用（`README.md` 4、本文件 12、`2026.12.27.ai-readme.md` 5、`INSTALL-UNINSTALL-PATHS.md` 1）已同步，除本记录与 README 目录树注释外不再出现旧文件名。历史归档 `docs/2026.12.26.ai-readme.md` 不含该引用，无需处理。测试不引用该证据文件，无需重跑。
+
+**G3 本地验证结果**：
+- `bash -n`：`deploy/platform-ctl.sh`、`deploy/modules/exporter-framework/install-exporter.sh`、`tests/{run-tests.sh,test-exporter-framework.sh,lib/test-helpers.sh}` 全部通过；
+- `bash tests/run-tests.sh`：**7/7 组通过**（`rollback-failures` 10/10 等，与改动前一致，仅注释改动）；
+- `bash tests/baseline-phase1/run-regression.sh`：**4/4 用例通过**（phase1 82 项只读基线）；
+- `deploy/` 禁用语言扫描：`.py/.js/.pl/.rb/.go/.jar` = 0，解释器调用 = 0；
+- `phase1/`（排除 `docs/temp/`）仍为 96 文件，未被修改；`deploy/lib/{paths,lib,manifest,evidence}.sh` 与 `phase1/deploy/common/` 仍逐字节一致。
+
+**是否 GO**：本次不改变任何验收结论；M1 验收结论不变，M2 仍处于 M2-G0（只读）。
+
+**G4 独立只读审计（2026-12-27，独立 agent 执行，非实现者自审）**：**通过 —— 无 P1/P2**。核验要点：`git diff` 仅注释/文档文本（`deploy/` 无逻辑/变量/函数/命令变化，`platform-ctl.sh:18` 属 `usage()` 帮助文本）；rename 相似度 100%，与 `HEAD` blob 去掉行尾后 sha256 一致（401 行）；22 处新名引用逐文件核对吻合；`P2-1/P2-2` 未被改写；本节断言（7/7、4/4、禁用语言文件 0、解释器调用 0、`phase1/` 96 文件、`deploy/lib/*` 逐字节一致）全部为真；无 BOM/编码漂移；安全不变量（fail-closed、600/root:root、回滚 exit 3、密码不打印）未被削弱。
+
+**P3 处置**：已关闭本次引入的 4 条 —— 本记录内 `P2-1/P2-2` 行号改注为 `320-321`；组合写法统一用连字符（`M2-G0`、`M2-2-G3`，`2026.12.27.ai-readme.md:1,5` 同步）；README 目录树把 `temp/` 拆为独立节点、顶部状态补回 `FROZEN`；§14.7“测试文件未改动”限定为该轮记录，本轮 5 处 `tests/` 改动仅为注释行，断言与用例不变。审计提出的“6.3 整平台卸载归属变更”经复核**已按事实现状改回 M2**（原口径即“等 Phase 2 补”，M3/M4 无依据；是否纳入本阶段以 M2-G1 为准）。**记录不改**：§14.6 的 `:302-402` 越界 1 行（既有缺陷，非本次引入，待下次修订）；`2026.12.27.ai-readme.md` 工作区 CRLF（既有状态，`.gitattributes` 提交后仓库内仍为 LF）；根目录 `phase1.zip`、`phase2-2026.12.27.zip` 仍为未跟踪快照。
 
 ## 15. 路径所有权与二次开发检查清单
 
 > 面向专业运维/二开；非专业操作步骤见 `INSTALL-UNINSTALL-PATHS.md`（同一事实源，避免重复维护两套清单）。
 
-### 15.1 路径所有权（当前 Phase 1 事实）
+### 15.1 路径所有权（当前 M1 事实）
 
 | 路径/对象 | 归属 | 规则 |
 |---|---|---|

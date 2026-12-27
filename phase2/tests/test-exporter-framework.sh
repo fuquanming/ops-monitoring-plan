@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Phase 2 Exporter Framework：基于 Phase 1 用例改写的模块行为测试
+# M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
-#       失败自动回滚 / uninstall / Phase 2 模块 Manifest 白名单。
+#       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
 # 说明：28 项行为 + 2 项安全审计负向（配置权限非 600/属主非 root:root）；覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单。只在临时 fixture 写入。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

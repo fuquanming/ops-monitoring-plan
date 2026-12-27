@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 2 平台/模块测试入口（不依赖额外语言运行时）
+# M2 平台/模块测试入口（不依赖额外语言运行时）
 # 用法：bash tests/run-tests.sh
 set -uo pipefail
 unset -f rm rmdir 2>/dev/null || true

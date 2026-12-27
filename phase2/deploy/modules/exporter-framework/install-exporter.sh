@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# 监控平台 Phase 2：Exporter Framework 能力模块入口
+# 监控平台（phase2/）：Exporter Framework 能力模块入口
 # 所有安装产物在 /opt/monitoring 下（或 --root 指定根）；纯 Bash + 系统工具。
 #
 # 用法：

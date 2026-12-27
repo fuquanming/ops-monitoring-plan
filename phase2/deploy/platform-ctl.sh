@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# 监控平台 Phase 2 统一入口（platform-ctl.sh）
+# 监控平台（phase2/）统一入口（platform-ctl.sh）
 # 用法：
 #   sudo bash deploy/platform-ctl.sh exporter list
 #   sudo bash deploy/platform-ctl.sh exporter install redis [--auto|--online|--offline] [--bin <离线二进制>]
@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {
     cat <<'EOF'
-监控平台 Phase 2 统一入口
+监控平台（phase2/）统一入口
 
 用法：
   platform-ctl.sh exporter <list|install|verify|uninstall> [组件] [选项]
