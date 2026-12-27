@@ -89,5 +89,5 @@ G0 事实核对（`文件:行号`）→ G1 安全评审（不限于监控平台�
 - **M0 设计基线**：已冻结 v1.0（FROZEN；原 Phase 0 / Phase 0.3 合并至此）；
 - **M1（已验收）**：代码已实现，本地验证通过（phase1 基线 82/82；新测试 7 组 116 断言 PASS + 2 项 symlink 环境 SKIP；详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 14 节）；已补全全流程可见输出（密码不打印）；**G4 独立只读审计/复审通过**；
 - **M1 实机验收（G5）**：**通过**——2026-12-27 目标 Linux 测试机（Linux 5.15.0-130-generic x86_64，GNU tar 1.34）在线安装、首次离线 `--offline --bin`、幂等、`verify`、`list`、`uninstall redis`、卸载后检查及负向安全自检（真实 symlink 恶意归档、根目录 symlink、PAX/GNU longname，PASS=8 FAIL=0 SKIP=0）全部通过（证据 `docs/temp/M1-验收测试.md`）；
-- **M2（进行中）**：能力下沉与模块拆分；当前处于 **M2-G0 事实核对（只读）**，实施步骤编号 `M2-0`…`M2-6`，门禁组合写 `M2-G0`…`M2-G5`；
+- **M2（进行中）**：能力下沉 + 模块化 + 单一模块注册机制（`deploy/registry/modules.conf`）；当前处于 **M2-G0 事实核对（只读）**，步骤与冻结项以 `docs/DESIGN-AND-ACCEPTANCE.md` 第 11 节为唯一口径（`M2-0`、`M2-1`、`M2-1-T`、`M2-2`…`M2-6`），门禁组合写 `M2-G0`…`M2-G5`；
 - 平台整体 GO：待 9443 mTLS 采集链路（需后续 middleware/路由模块生成 9443 路由后）现场验证；采集拓扑 9443 mTLS 实际抓取仍待现场验证。

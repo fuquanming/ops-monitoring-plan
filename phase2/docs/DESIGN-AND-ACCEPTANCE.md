@@ -141,11 +141,21 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 
 - **M0（已完成，冻结）**：两份设计文档 + 冻结约束；合并原 Phase 0 与 Phase 0.3，形成设计基线 v1.0；
 - **M1（已完成并通过验收：本地 G0～G4 + G5 目标机实机验证通过，证据 `docs/temp/M1-验收测试.md`）**：Platform Core + Linux Adapter（network/archive）+ Exporter 首个模块（`deploy/platform-ctl.sh`、`install-exporter.sh`、`lib/`、`adapters/`、`modules/exporter-framework/`），纯 Bash + GNU tar，在线自动探测 + 离线 `--bin`；按第 10 节验收；
-- **M2（进行中，当前 M2-G0）**：拆 `lib`/`inventory-render`/`monitor-host-base`/`monitored-host-base`/`gateway-9443` 等模块；将 systemd/用户组/权限/realpath 能力下沉到 adapter；保留旧入口兼容；
+- **M2（进行中，当前 M2-G0）**：能力下沉 + 模块化 + 单一模块注册机制；目标模块 `inventory-render`、`monitored-host-base`、`monitor-host-base`、`gateway-9443`（`certificates` 作为共享能力，不独立成模块）；将 systemd/用户组/权限/realpath 能力下沉到 adapter；保留旧入口兼容；
 - **M3（未开始）**：`jvm-add`/`middleware-add`/`offline-sync`；评估 Poll 配置同步（手动同步保留、Redis 暂缓）；
 - **M4（未开始）**：按真实需求扩展 Windows/K8s Adapter、性能/业务监控、专业能力（build vs buy）。
 
-**M2 子步骤与门禁写法**（步骤划分以 M2-G0/G1 结论为准，此处为规划口径）：`M2-0` 事实核对（G0）→ `M2-1` 契约/接口冻结 → `M2-2` `lib` 拆分 → `M2-3` adapter 能力下沉 → `M2-4` 模块目录拆分（inventory-render / monitor-host-base / monitored-host-base / gateway-9443）→ `M2-5` 旧入口兼容与回归 → `M2-6` 文档与验收记录同步。门禁仍为 `G0`～`G5`；**组合一律用连字符**：里程碑 + 门禁写 `M2-G0`，子步骤 + 门禁写 `M2-2-G3`；阶段报告文件名 `YYYY.MM.DD.M2-G0.md`。
+**M2 子步骤（2026-12-27 定稿，全工程唯一口径）**：`M2-0` 事实核对（G0）→ `M2-1` 契约冻结（文档-only）→ `M2-1-T` 测试基线修复（仅测试代码）→ `M2-2` Core 边界与 `lib` 最小拆分 → `M2-3` Linux Adapter 下沉 → `M2-4` `inventory-render` 模块化 → `M2-5` `monitored-host-base` / `monitor-host-base` / `gateway-9443` 模块化（`certificates` 共享能力随角色编排接入）→ `M2-6` 旧入口兼容、完整回归、文档同步与 G4。门禁仍为 `G0`～`G5`；**组合一律用连字符**：`M2-G0`、`M2-2-G3`；阶段报告文件名 `YYYY.MM.DD.M2-G0.md`。每步 G4 独立只读审计；G5 需另行明确授权。
+
+### 11.1 M2 冻结项（2026-12-27 定稿；变更须走 G1/G2 并在此更新）
+
+1. **模块注册表为唯一发现来源**：`deploy/registry/modules.conf`，至少描述 模块 ID、模块目录、CLI 命令名、`module.conf` 路径、是否允许 install/verify/uninstall、状态（启用/预留）。`deploy/platform-ctl.sh` 分发、Manifest 白名单校验、未来的平台卸载器**三方共用同一张表**；不得再出现"静态 `case` 名单 + 扫 `modules/*/module.conf`"并存的第二权威源。M1 现有的 `exporters/*/module.conf` 扫描须在 M2-2 内切换为读注册表（先登记 Redis 条目，再切换），切换完成前不得新增模块。注册表通过 `P1_PKG_DIR/deploy/registry/modules.conf` 定位，与 `deploy/lib/paths.sh:44-48` 同源，沿用"复制到目标机的目录名为 `deploy`"这一既有假设。
+2. **Certificates 为共享能力，不是模块**：CA 私钥 / CA 证书 / CA 状态属平台级持久资源，**不随单台 Host 卸载删除**；Host 证书及其部署文件由 Host 角色模块负责；Monitor 证书及其部署文件由 Monitor 角色模块负责；签发 / 校验 / 部署以共享函数供角色编排调用；不提供独立 `install/verify/uninstall` 三件套。
+3. **Core 四文件保护**：`deploy/lib/{paths,lib,manifest,evidence}.sh` 为四个独立保护对象，不得以"重构需要"顺手修改；确需修改须逐文件 diff + 理由 + 兼容性测试 + 回归结果。新增 `lib/transaction.sh` 等新文件不受逐字节约束，但**回滚语义须单独评审**。`deploy/lib/lib.sh:118-120` 的 `/run/phase1` 兜底（防 `/tmp` 固定名被符号链接利用）未经专项安全论证不得删除；新增 Core 代码不得复制 `chmod … || true` 静默忽略写法。
+4. **signals 测试可移植性（审计 P1，归 `M2-1-T`）**：`tests/test-signals.sh:28` 依赖 MSYS 专有的 `/proc/<pid>/ppid`，真实 Linux 无此文件，导致 12 项断言在目标平台全部失败且**未真正注入信号**（M1 的 G5 未跑该套件，故此前未暴露）。修复须多路探测（`/proc/<pid>/ppid` → `/proc/<pid>/status` 的 `PPid:` → `ps -o ppid=`），任一路成功即用；全失败必须显式失败并打印"信号未注入"，禁止 `|| true` 静默；并须校验取到的 PID 确为目标测试子进程。`M2-2` 开工前必须有 Linux 上 TERM/INT/HUP 的真实执行记录（`[待实机验证]`）。
+5. **命名**：M2 期间不新增 `Phase N` 表述（含新产出的 G0/审计/契约文档）；历史归档 `docs/2026.12.26.ai-readme.md` 与 `tests/baseline-phase1/**` 保持原样。
+6. **`M2-1` 必交付契约（冻结物）**：Module Contract、Adapter Contract、Resource Ownership Contract、Role Install Sequence 四份，外加"模块接入三处清单"（注册表条目 / `module.conf` 资源声明 / CLI 命令名映射）与 `M2-1-T` 修复方案。退出判据：每个系统级资源（unit、user/group、cron、iptables、docker、证书、file/dir）都能映射到唯一 owner 与删除策略，不存在"无人负责删除"的资源。
+7. **进入 `M2-2` 的开工门禁**：① 修订版 M2-G0 落地且无未处理 P1/P2；② 本文件与 M2-G0 的阶段定义一致；③ 注册表方案冻结且 CLI / Manifest 校验 / 卸载器三方共用；④ Certificates 共享能力与资源归属冻结；⑤ Module / Adapter / Resource Ownership 三份契约冻结；⑥ `M2-1-T` 修复完成并有 Linux TERM/INT/HUP 真实执行记录；⑦ Core 四文件保护规则冻结。七项缺一不得进入 `M2-2`。
 
 ## 12. 待确认/实现注意
 
@@ -368,6 +378,16 @@ Manifest 是全局混合清单 `type|path|extra`，11 种合法类型：`file|di
 **G4 独立只读审计（2026-12-27，独立 agent 执行，非实现者自审）**：**通过 —— 无 P1/P2**。核验要点：`git diff` 仅注释/文档文本（`deploy/` 无逻辑/变量/函数/命令变化，`platform-ctl.sh:18` 属 `usage()` 帮助文本）；rename 相似度 100%，与 `HEAD` blob 去掉行尾后 sha256 一致（401 行）；22 处新名引用逐文件核对吻合；`P2-1/P2-2` 未被改写；本节断言（7/7、4/4、禁用语言文件 0、解释器调用 0、`phase1/` 96 文件、`deploy/lib/*` 逐字节一致）全部为真；无 BOM/编码漂移；安全不变量（fail-closed、600/root:root、回滚 exit 3、密码不打印）未被削弱。
 
 **P3 处置**：已关闭本次引入的 4 条 —— 本记录内 `P2-1/P2-2` 行号改注为 `320-321`；组合写法统一用连字符（`M2-G0`、`M2-2-G3`，`2026.12.27.ai-readme.md:1,5` 同步）；README 目录树把 `temp/` 拆为独立节点、顶部状态补回 `FROZEN`；§14.7“测试文件未改动”限定为该轮记录，本轮 5 处 `tests/` 改动仅为注释行，断言与用例不变。审计提出的“6.3 整平台卸载归属变更”经复核**已按事实现状改回 M2**（原口径即“等 Phase 2 补”，M3/M4 无依据；是否纳入本阶段以 M2-G1 为准）。**记录不改**：§14.6 的 `:302-402` 越界 1 行（既有缺陷，非本次引入，待下次修订）；`2026.12.27.ai-readme.md` 工作区 CRLF（既有状态，`.gitattributes` 提交后仓库内仍为 LF）；根目录 `phase1.zip`、`phase2-2026.12.27.zip` 仍为未跟踪快照。
+
+**M2 路线与契约定稿（2026-12-27 追加；依据独立审计反馈，文档-only）**：
+> 阶段：M2-G0 复核后 · 口径统一（不改脚本与产品逻辑）
+> 修改文件：`docs/DESIGN-AND-ACCEPTANCE.md`（第 11 节 M2 条目、子步骤口径，新增 §11.1 冻结项）、`README.md`（第 86-93 节 M2 状态一句）
+> 原因：`2026.12.27.M2-G0.md` 自行改写了 M2-4/5/6 语义，与本文件冲突；审计另确认两处 P1（signals 测试在 Linux 失效、单一模块注册机制缺失）
+> 影响范围：仅 M2 阶段定义与冻结口径，不涉及 M1 结论、不涉及代码
+> 验证方法：文档一致性 grep（`M2-4`/`M2-5`/`M2-6` 全仓唯一口径、无 `Phase N` 新增）；`deploy/`、`tests/` 零改动
+> 回滚方案：恢复本节上一版第 11 节与 README 第 92 行
+> 未验证/待确认：`M2-1-T` 的 Linux 12 项实测仍为 `[待实机验证]`；`deploy/registry/modules.conf` 尚未创建（属 `M2-2` 实施项）
+> 是否 GO：否（M2 尚在 M2-G0，未进入实现）
 
 ## 15. 路径所有权与二次开发检查清单
 
