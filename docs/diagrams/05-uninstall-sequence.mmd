@@ -1,0 +1,21 @@
+sequenceDiagram
+    actor 操作员
+    participant U as uninstall.sh
+    participant I as uninstall-phase1.sh
+    participant H as 本机
+
+    操作员->>U: sudo bash uninstall.sh
+    U-->>操作员: 说明删除/保留范围，问 3 个问题
+    操作员->>U: 回答
+    U->>I: 带参数执行 --dry-run
+    I-->>操作员: 打印卸载计划（不改动）
+    U->>操作员: 确认按计划执行？
+    操作员->>U: y
+    U->>I: 带参数执行 --yes
+    I->>H: 备份配置/证书/unit/ufw 记录
+    I->>H: 删除阶段一 ufw 规则（只删记录过的）
+    I->>H: 删除阶段一 OpenResty 配置并 reload
+    I->>H: docker compose down（不删数据）
+    I->>H: 删除 node_exporter 和证书 cron
+    I->>H: 删除阶段一配置/证书（数据按选择保留）
+    I-->>操作员: 汇总 + 备份路径

@@ -1,0 +1,11 @@
+# 全仓库统一 LF —— 防止有人在 Windows 上编辑后变 CRLF，导致 .sh 在 Linux 上执行报
+# "cannot execute: required file not found"（\r 问题，脚本里也提过）
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.json text eol=lf
+*.conf text eol=lf
+*.tpl  text eol=lf
+*.example text eol=lf

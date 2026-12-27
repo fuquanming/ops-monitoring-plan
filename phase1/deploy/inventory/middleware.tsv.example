@@ -1,0 +1,12 @@
+# 中间件清单（经所在主机 9443 代理抓取；不直连业务端口）
+# 列：name  host  port  route_path  upstream_path  labels  enabled  [upstream_host]  [health_path]
+# 说明：
+#   - upstream_host 可选，默认 127.0.0.1；表示目标机 OpenResty 转发到上游的地址（用户选 127.0.0.1 或内网 IP）
+#   - health_path 可选第 9 列（空=不启用健康探测）；填写后生成 /health/mw/<name> 路由与 middleware-health 探测
+#   - labels：middleware 仅允许 component/env/tier/team；component、env 必填；tier/team 可选，不确定则省略
+#   - 路由命名默认 /metrics/mw/<component>、/health/mw/<component>；多实例使用唯一后缀/名称
+# 示例（仅格式示例，按实际确认后填写）：
+#nacos	server2	8848	/metrics/mw/nacos	/nacos/actuator/prometheus	component=nacos;env=prod	true	127.0.0.1	/nacos/actuator/health
+#rabbitmq	server2	15692	/metrics/mw/rabbitmq	/metrics	component=rabbitmq;env=prod	true	127.0.0.1
+#redis	server1	9121	/metrics/mw/redis	/metrics	component=redis;env=prod	true	127.0.0.1
+#xxl-job	server2	8080	/metrics/mw/xxl-job	/xxl-job-admin/actuator/prometheus	component=xxl-job;env=prod	true	127.0.0.1	/xxl-job-admin/actuator/health

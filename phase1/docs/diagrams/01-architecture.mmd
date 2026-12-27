@@ -1,0 +1,24 @@
+flowchart LR
+  subgraph CA["证书机（CA）"]
+    CADIR["/opt/monitoring/ca<br/>ca.key 600 / ca.crt<br/>out/bundles/phase1-certs-*.tar.gz"]
+  end
+  subgraph S1["SERVER1 业务机（host）"]
+    S1R["/opt/monitoring/<br/>runtime/ libexec/ etc/ tls/ state/ ..."]
+    S1A["锚点：conf.d 链接<br/>systemd 链接 / cron 链接"]
+  end
+  subgraph S2["SERVER2 中间件机（host + 探活）"]
+    S2R["/opt/monitoring/ 同上<br/>+ libexec/probe-monitoring.sh<br/>+ secrets/probe-dingtalk"]
+  end
+  subgraph S3["SERVER3 监控主机（monitor）"]
+    S3R["/opt/monitoring/ 同上<br/>+ etc/compose + etc/prometheus ...<br/>+ data/ + tls/prometheus.*"]
+    S3A["9091 HTTPS 页面入口（Basic Auth）<br/>9443 网关（入口IP + 127.0.0.1）<br/>nat 排除 systemd 单元"]
+  end
+  CA -->|"证书包 scp 到 /root/"| S1R
+  CA -->|"证书包"| S2R
+  CA -->|"证书包"| S3R
+  S3R -->|"Prometheus 抓取 mTLS /metrics/node<br/>+ file_sd targets/*.json"| S1R
+  S3R -->|"mTLS"| S2R
+  S1R -->|"浏览器经 8443 反代（手工配置，HTTPS 回源）"| S3A
+  S2R -->|"每2分钟探活 HTTPS _probe/*"| S3A
+  S3A -->|"Basic Auth 登录"| U["运维浏览器<br/>https://SERVER1:8443/monitoring/"]
+  NOTE["管理脚本只在原安装包 phase1/ 内<br/>服务器上不放 install/uninstall/monitoring-ctl"]

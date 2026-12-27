@@ -1,0 +1,333 @@
+# =============================================================================
+# 告警规则 · 分两类（对应 READINESS §3-④ 的取舍）
+# =============================================================================
+# 组 1  hard      → S0 上线即生效。都是"与基線无关、不需要标定阈值"的确定性故障
+# 组 2  baseline  → recording rules，只记录不告警。跑满 14 天后再据此定阈值（S4）
+#
+# 为什么这么分：S4 要求"影子模式 14 天后定阈值"，但 S0 上线若不出任何告警
+# 等于装了不看。区分点在于"该现象是否与业务基线有关"——
+#   进程死没死 = 客观事实，可以立刻告警；
+#   CPU 到 85% 算不算事 = 取决于业务，必须看基线。
+# =============================================================================
+
+groups:
+  # ===========================================================================
+  # 组 1 · 硬阈值告警（S0 即生效）
+  # ===========================================================================
+  - name: hard
+    rules:
+      # ---- 主机 ----
+      - alert: NodeDown
+        expr: up{job="node"} == 0
+        for: 1m
+        labels:
+          severity: P0
+        annotations:
+          summary: "主机 {{ $labels.host }} ({{ $labels.instance }}) 不可达"
+          impact: "该机上全部服务与采集中断{{ if eq $labels.role \"business\" }}；注意此机承载全部 10 个业务应用{{ end }}"
+          action: "1) ping 该机 2) 检查是否整机宕/网络断 3) 若是 SERVER1，立即通知业务方并启动应急"
+          owner: "运维"
+
+      - alert: DiskFull
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay",mountpoint="/"}) < 0.05
+        for: 2m
+        labels:
+          severity: P0
+        annotations:
+          summary: "{{ $labels.host }} 根分区可用空间 <5%"
+          impact: "日志与临时文件将写失败，应用可能异常退出"
+          action: "1) df -h 确认 2) 清理旧日志/临时文件 3) 检查是否有异常大文件"
+          owner: "运维"
+
+      - alert: DiskWillFillIn4h
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"}[4h], 4*3600) < 0
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 预计 4 小时内写满"
+          impact: "按当前增速将耗尽磁盘；常见于日志级别被改成 debug"
+          action: "1) du -sh 找增长最快的目录 2) 检查 logback 级别与 ELK 索引 3) 必要时临时清理"
+          owner: "运维"
+
+      - alert: ClockDrift
+        expr: abs(node_timex_offset_seconds) > 1
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 时钟偏移 {{ $value }}s"
+          impact: "跨机日志与指标无法对齐，告警关联失效"
+          action: "1) systemctl status chrony 2) chronyc sources 3) 校正后观察 10 分钟"
+          owner: "运维"
+
+      # inode 耗尽：17 个应用写日志的机器上，它比磁盘满更早发生
+      - alert: InodeLow
+        expr: (node_filesystem_files_free{fstype!~"tmpfs|overlay",mountpoint="/"} / node_filesystem_files{fstype!~"tmpfs|overlay",mountpoint="/"}) < 0.15
+        for: 5m
+        labels:
+          severity: P2
+        annotations:
+          summary: "{{ $labels.host }} inode 可用 <15%"
+          impact: "无法创建新文件，日志与上传会失败，但 df -h 看起来还有空间"
+          action: "1) df -i 确认 2) 找小文件多的目录 3) 清理过期日志/临时文件"
+          owner: "运维"
+
+      - alert: FdExhaust
+        expr: node_filefd_allocated / node_filefd_maximum > 0.85
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 文件句柄使用 >85%"
+          impact: "10 个 JVM 同机，句柄耗尽会直接报 Too many open files，服务假死"
+          action: "1) lsof | wc -l 看占用 2) 检查 limits.conf 与进程实际 limit 3) 排查句柄泄漏"
+          owner: "运维"
+
+      # 内存余量：128GB 下正常不会低，留这条是为了防泄漏与防页缓存被挤空
+      - alert: MemLow
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.10
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 可用内存 <10%"
+          impact: "页缓存被挤空会导致磁盘读放大、RT 抖动；继续恶化可能触发 OOM"
+          action: "1) free -g 与 top 看谁在涨 2) 检查 JVM 堆是否被调大 3) 确认无内存泄漏"
+          owner: "运维"
+
+      # 异常静默：依赖 prometheus.yml 的 alertmanager job（已添加）
+      - alert: SuspiciousSilence
+        expr: alertmanager_silences{state="active"} > 5
+        for: 10m
+        labels:
+          severity: P2
+        annotations:
+          summary: "存在 {{ $value }} 条活跃静默"
+          impact: "大量静默可能掩盖真实故障，也可能是入侵者在压制告警（SECURITY G-02）"
+          action: "1) 打开 /alertmanager/ 核对静默来源与创建人 2) 确认是否计划内维护 3) 非计划则立即删除并排查"
+          owner: "运维"
+
+      # ---- 应用存活（单实例语义；集群化后改容量比例，见 PLAN §3.6.3）----
+      - alert: AppDown
+        expr: probe_success{job="blackbox-app-tcp"} == 0
+        for: 1m
+        labels:
+          severity: P1
+        annotations:
+          summary: "应用 {{ $labels.app }} 端口不可连（{{ $labels.instance }}）"
+          impact: "该应用不可用{{ if eq $labels.tier \"entry\" }}；这是全站唯一入口，等同全站不可用{{ end }}"
+          action: "1) curl 健康端点 2) 查该应用日志尾部 3) ps 看进程是否在 4) 必要时按 PLAN §6 单独重启该服务"
+          owner: "后端"
+
+      - alert: AppHealthFail
+        expr: probe_success{job="blackbox-app-health"} == 0
+        for: 2m
+        labels:
+          severity: P1
+        annotations:
+          summary: "应用 {{ $labels.app }} 健康检查失败"
+          impact: "进程在但自检不健康，通常是 DB/Redis/MQ 依赖异常"
+          action: "1) curl /actuator/health 看 detail 2) 检查 RDS/Redis/MQ 连通 3) 看 Druid 连接池是否耗尽"
+          owner: "后端"
+
+      # ---- xxl-job 任务失败（旧/阶段三功能；指标脚本已从阶段一仓库移除，规则暂保留，阶段三重新实现时启用）----
+      - alert: XxlJobTaskFailed
+        expr: xxljob_failed_jobs_15m > 0
+        for: 1m
+        labels:
+          severity: P1
+        annotations:
+          summary: "xxl-job 近 15 分钟有 {{ $value }} 个任务失败"
+          impact: "执行器活着但任务失败，属沉默型事故；对账/返佣数据可能已不准"
+          action: "1) 打开 xxl-job 管理台 → 调度日志，看 trigger_code / handle_code 与报错 2) 确认影响的数据范围 3) 修复后手工补跑 4) 核对台账"
+          owner: "后端"
+
+      - alert: XxlJobMonitorBroken
+        expr: xxljob_query_success == 0
+        for: 10m
+        labels:
+          severity: P2
+        annotations:
+          summary: "xxl-job 指标采集失败（查不到 xxl_job_log）"
+          impact: "不是任务挂了，是监控自身查库失败 → 任务失败告警已失效"
+          action: "1) 阶段三 xxl-job 指标模块尚未在阶段一实现/部署，先确认该旧告警是否仍需启用 2) 检查监控采集脚本与只读数据库连接/白名单只读账号"
+          owner: "运维"
+
+      # ---- xxl-job 执行器（掉线=定时任务静默不执行）----
+      - alert: XxlJobExecutorDown
+        expr: probe_success{job="blackbox-xxljob"} == 0
+        for: 2m
+        labels:
+          severity: P1
+        annotations:
+          summary: "xxl-job 执行器 10000 不可达"
+          impact: "所有定时任务（对账/结算/返佣/邮件）将不再执行，且 Admin 页面可能仍显示正常"
+          action: "1) 确认 sg-manage-extend(9622) 是否存活 2) 查 xxl-job 执行器日志 3) 重启后到 Admin 确认执行器已注册"
+          owner: "后端"
+
+      # ---- 数据库通路（唯一能一次打挂全部服务的路径）----
+      - alert: RdsUnreachable
+        expr: probe_success{job="blackbox-rds"} == 0
+        for: 1m
+        labels:
+          severity: P0
+        annotations:
+          summary: "无法连通云 RDS（{{ $labels.instance }}）"
+          impact: "全部 10 个服务将同时 5xx；最常见原因是出口 IP 变化导致白名单失配"
+          action: "1) 在本机 telnet RDS 3306 2) 核对当前出口 IP 与 RDS 白名单 3) 联系 DBA 放行 4) 同步检查所有服务错误日志"
+          owner: "运维"
+
+      - alert: RdsConnSlow
+        expr: probe_duration_seconds{job="blackbox-rds"} > 0.2
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "RDS 建连耗时 {{ $value }}s（>200ms）"
+          impact: "公网往返变慢会直接放大到业务 RT；阈值应在 14 天基线后调整"
+          action: "1) 连续 ping 看抖动 2) 检查 RDS 连接数是否打满 3) 若持续，评估专线/VPC 对等"
+          owner: "运维"
+
+      # ---- 外部依赖 ----
+      - alert: ExternalDependencyDown
+        expr: probe_success{job="blackbox-external"} == 0
+        for: 2m
+        labels:
+          severity: P1
+        annotations:
+          summary: "外部依赖 {{ $labels.app }} 不可达（{{ $labels.instance }}）"
+          impact: "{{ if eq $labels.kind \"trading\" }}交易能力受影响，可能出现下单失败{{ else }}文件上传/下载受影响{{ end }}"
+          action: "1) 本地 telnet 该端口 2) 确认对端服务状态 3) 交易类立即通知业务方"
+          owner: "运维"
+
+      - alert: CertExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="blackbox-cert"} - time()) < 30*24*3600
+        for: 1h
+        labels:
+          severity: P2
+        annotations:
+          summary: "对外证书将在 30 天内到期（{{ $labels.instance }}）"
+          impact: "到期后 HTTPS 直接不可用"
+          action: "1) 确认证书续期流程 2) 在低峰完成替换 3) 替换后验证有效期"
+          owner: "运维"
+
+      # ---- 采集自身 ----
+      - alert: BlackboxDown
+        expr: up{job=~"blackbox-.*"} == 0
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "blackbox 采集器不可用，探测结果已失真"
+          impact: "所有基于 probe_success 的告警可能误报或漏报"
+          action: "1) docker ps 看 blackbox 容器 2) 重启并确认 targets 恢复"
+          owner: "运维"
+
+      - alert: NodeTargetsMissing
+        expr: absent(up{job="node"})
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "主机指标完全消失"
+          impact: "Prometheus 可能配置损坏或全部 target 失联"
+          action: "1) 检查 Prometheus 是否在跑 2) 打开 /targets 页面对账"
+          owner: "运维"
+
+      # ---- 阶段一：监控栈自身 + 证书 ----
+      - alert: MonitorComponentDown
+        expr: up{job=~"prometheus|alertmanager|grafana|cadvisor"} == 0
+        for: 3m
+        labels:
+          severity: P1
+        annotations:
+          summary: "监控组件 {{ $labels.job }} 采集失败（{{ $labels.instance }}）"
+          impact: "监控自身能力受损，可能漏报或无法查看"
+          action: "1) 在 SERVER3 执行 docker compose ps 2) 检查对应容器日志/端口 3) 确认 /metrics 可访问"
+          owner: "运维"
+
+      - alert: InternalCertExpiringSoon
+        expr: (monitoring_tls_cert_expiry_timestamp_seconds - time()) < 30*24*3600
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "内部证书 {{ $labels.cert }}（{{ $labels.host }}）将在 30 天内到期"
+          impact: "证书过期会导致 9443 采集失败或管理入口不可用"
+          action: "1) 用 deploy/certs 重新签发并替换 2) openresty -t 后 reload 3) 重启 Prometheus 验证"
+          owner: "运维"
+
+  # ===========================================================================
+  # 组 2 · 容量基线采集（只记录，不告警）—— 14 天后据此定阈值（S4）
+  # 用 recording rules 而不是 alerting rules：既不打扰人，又能积累真实基线
+  # ===========================================================================
+  - name: baseline
+    rules:
+      - record: host:cpu_usage:ratio
+        expr: 1 - avg by (host) (rate(node_cpu_seconds_total{mode="idle"}[5m]))
+
+      - record: host:mem_avail:ratio
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes
+
+      - record: host:disk_used:ratio
+        expr: 1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay",mountpoint="/"})
+
+      - record: host:load_per_core
+        expr: node_load1 / count by (host) (node_cpu_seconds_total{mode="idle"})
+
+      - record: host:context_switch:rate
+        expr: rate(node_context_switches_total[5m])
+
+      - record: host:fd_used:ratio
+        expr: node_filefd_allocated / node_filefd_maximum
+
+      - record: host:swap_io:rate
+        expr: rate(node_vmstat_pswpin[5m]) + rate(node_vmstat_pswpout[5m])
+
+      - record: probe:duration:p95
+        expr: |
+          quantile by (job, instance) (0.95, probe_duration_seconds)
+
+  # ===========================================================================
+  # 组 3 · 待 S2/S3 引入指标后才生效的规则（先注释，取消注释即启用）
+  # ===========================================================================
+  # - name: middleware
+  #   rules:
+  #     - alert: MqDlqNotEmpty
+  #       expr: sum by (queue) (rabbitmq_queue_messages_ready{queue=~".*DLQ.*"}) > 0
+  #       for: 1m
+  #       labels: {severity: P1}
+  #       annotations:
+  #         summary: "死信队列 {{ $labels.queue }} 有消息"
+  #         impact: "业务消息已投递失败，可能造成数据不一致"
+  #         action: "1) 到 RabbitMQ 控制台看消息内容 2) 确认消费者是否异常 3) 修复后重新投递"
+  #
+  #     - alert: RedisDown
+  #       expr: redis_up == 0
+  #       for: 1m
+  #       labels: {severity: P0}
+  #       annotations:
+  #         summary: "Redis 不可达"
+  #         impact: "会话与缓存失效，全站 5xx"
+  #
+  #     - alert: DruidPoolWait
+  #       # ⚠️ 指标名待确认：Druid 需通过 Actuator 的 druid 端点或 druid_exporter 暴露
+  #       #    （本项目用 Druid 不是 Hikari，指标口径不同，见 AUDIT C3）
+  #       expr: druid_pool_wait_thread_count > 0
+  #       for: 2m
+  #       labels: {severity: P1}
+  #       annotations:
+  #         summary: "Druid 连接池有线程在等待"
+  #         impact: "连接池耗尽导致请求排队；通常是 SQL 变慢或连接泄漏"
+  #         action: "1) 看 Druid 面板 Active/Pooling 2) 查慢 SQL 3) 确认 RDS 连接数是否已满"
+  #
+  #     - alert: FullGcSeen
+  #       expr: increase(jvm_gc_pause_seconds_count{action="end of major GC"}[10m]) > 0
+  #       for: 0m
+  #       labels: {severity: P1}
+  #       annotations:
+  #         summary: "{{ $labels.app }} 出现 Full GC"
+  #         impact: "1~2GB 小堆配 72 核，FullGC 出现即异常"
+  #         action: "1) 看堆使用曲线是否接近上限 2) 确认是否有大对象/全表查询 3) 评估调大 -Xmx"

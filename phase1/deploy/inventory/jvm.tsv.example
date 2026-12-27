@@ -1,0 +1,10 @@
+# JVM 应用清单（动态调整只改这里，然后 monitoring-ctl.sh apply）
+# 列：app  host  admin_port  route_path  labels  enabled  [upstream_host]
+# 说明：upstream_host 可选，默认 127.0.0.1；应用绑定内网 IP 时填内网 IP（如 192.168.1.2），
+#      监控只经所在主机 9443 固定路径代理，不修改/不代管上游主机防火墙（由上游主机自己的 ufw 控制）
+# 旧格式（6 列，无 upstream_host）仍兼容，按 127.0.0.1 处理
+# labels：JVM 仅允许 env/tier/team；env 必填（dev|test|prod）；tier 可选（gateway|backend|batch|other）；
+#         team 可选（^[a-z][a-z0-9_-]{1,31}$）；不确定/无归属的可选标签留空省略，不要写 team=-；
+#         禁止在 labels 中覆盖系统生成的 app/host
+# 示例（仅格式示例，按实际确认后填写）：app=order 之类请勿照抄
+#order	server1	18081	/metrics/jvm/order	env=prod;tier=backend;team=order	true	127.0.0.1

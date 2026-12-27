@@ -1,0 +1,8 @@
+{
+  "status": "PASS",
+  "baseline_file_count": 96,
+  "current_file_count": 96,
+  "added": [],
+  "removed": [],
+  "changed": []
+}

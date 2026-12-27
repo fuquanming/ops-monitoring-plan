@@ -1,0 +1,14 @@
+flowchart TD
+  A["准备：把整个 ops-monitoring-plan 文件夹<br/>拷到 4 台机器的同一路径"] --> B["证书机<br/>sudo bash install.sh<br/>选 1 证书签发机"]
+  B --> C["生成内部 CA 和 4 张证书<br/>打包成 phase1-certs-server1/2/3.tar.gz"]
+  C --> D["按屏幕提示复制到三台服务器 /tmp/<br/>（可自动 scp，也可手工复制）"]
+  D --> E["SERVER3 监控主机<br/>sudo bash install.sh"]
+  E --> E1["检查环境 → 装证书 → 检查基础监控栈<br/>→ 备份配置 → 替换 9091 入口<br/>→ 更新监控配置 → 重建网络<br/>→ 装 9443 网关 → 装 node_exporter<br/>→ 装证书 cron → 自检"]
+  E1 --> E2{"自检通过？"}
+  E2 -->|"否"| X["按屏幕提示处理后<br/>重新运行 sudo bash install.sh"]
+  E2 -->|"是"| F["SERVER1 业务机<br/>sudo bash install.sh"]
+  F --> F1["装证书 → 装 node_exporter<br/>→ 装 9443 网关 → 装证书 cron → 自检"]
+  F1 --> G["SERVER2 中间件机<br/>sudo bash install.sh"]
+  G --> G1["同上 + 装外部探活脚本和 cron"]
+  G1 --> H["回到 SERVER3 再运行一次 install.sh<br/>做最终自检（三台都 UP）"]
+  H --> I["打开浏览器验证<br/>https://192.168.1.2:8443/monitoring/"]

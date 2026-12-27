@@ -1,0 +1,14 @@
+# Grafana 面板自动装载：把 /var/lib/grafana/dashboards 下的 JSON 全部导入
+apiVersion: 1
+
+providers:
+  - name: et-monitoring
+    orgId: 1
+    folder: 'ET 监控'
+    type: file
+    disableDeletion: true        # 防止在界面上误删（要改就改文件）
+    allowUiUpdates: false        # 界面上的修改不落盘，避免"改了但下次重启丢失"
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

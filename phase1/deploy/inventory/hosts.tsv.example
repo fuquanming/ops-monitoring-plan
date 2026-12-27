@@ -1,0 +1,7 @@
+# 受管主机清单（主机 IP/角色/端口/证书 SAN 的唯一事实源；动态调整只改这里，然后运行 monitoring-ctl.sh apply）
+# 列：name  role(host|monitor)  ip  gateway_port  cert_cn  san_ip  enabled
+# 说明：换 IP 用 monitoring-ctl.sh host-ip-set <name> <新IP>（同步本文件与旧 prod.env 的 SERVER*_IP 行）
+#       monitor 主机的入口 IP 是 Docker 网关 IP（DOCKER_GW_IP），其余主机用自身 IP；cert_cn 默认同 name
+server1	host	192.168.1.2	9443	server1	192.168.1.2	true
+server2	host	192.168.1.1	9443	server2	192.168.1.1	true
+server3	monitor	192.168.1.3	9443	server3	172.31.240.1	true

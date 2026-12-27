@@ -1,0 +1,21 @@
+test_added_file_is_detected (test_baseline.BaselineTests.test_added_file_is_detected) ... ok
+test_modified_file_is_detected (test_baseline.BaselineTests.test_modified_file_is_detected) ... ok
+test_removed_file_is_detected (test_baseline.BaselineTests.test_removed_file_is_detected) ... ok
+test_unchanged_project_passes (test_baseline.BaselineTests.test_unchanged_project_passes) ... ok
+test_counts_files_and_extensions (test_phase1_audit.AuditToolTests.test_counts_files_and_extensions) ... ok
+test_detects_eval (test_phase1_audit.AuditToolTests.test_detects_eval) ... ok
+test_detects_function_definition (test_phase1_audit.AuditToolTests.test_detects_function_definition) ... ok
+test_detects_redirection_target (test_phase1_audit.AuditToolTests.test_detects_redirection_target) ... ok
+test_detects_side_effect_command (test_phase1_audit.AuditToolTests.test_detects_side_effect_command) ... ok
+test_detects_static_source_dependency (test_phase1_audit.AuditToolTests.test_detects_static_source_dependency) ... ok
+test_handles_empty_shell_file (test_phase1_audit.AuditToolTests.test_handles_empty_shell_file) ... ok
+test_ignores_comment_eval (test_phase1_audit.AuditToolTests.test_ignores_comment_eval) ... ok
+test_markdown_report_is_generated (test_phase1_audit.AuditToolTests.test_markdown_report_is_generated) ... ok
+test_marks_dynamic_source_unresolved (test_phase1_audit.AuditToolTests.test_marks_dynamic_source_unresolved) ... ok
+test_nonexistent_source_raises (test_phase1_audit.AuditToolTests.test_nonexistent_source_raises) ... ok
+test_syntax_check_passes_for_valid_script (test_phase1_audit.AuditToolTests.test_syntax_check_passes_for_valid_script) ... ok
+
+----------------------------------------------------------------------
+Ran 16 tests in 0.024s
+
+OK

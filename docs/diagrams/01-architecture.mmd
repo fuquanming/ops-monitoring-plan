@@ -1,0 +1,41 @@
+flowchart LR
+  subgraph U["运维人员"]
+    BROWSER["浏览器"]
+  end
+
+  subgraph S1["SERVER1 业务机 192.168.1.2"]
+    O1["OpenResty 8443<br/>页面入口（已有）"]
+    G1["OpenResty 9443<br/>指标入口（新增）"]
+    N1["node_exporter<br/>127.0.0.1:9100"]
+    G1 --> N1
+  end
+
+  subgraph S2["SERVER2 中间件机 192.168.1.1"]
+    G2["OpenResty 9443<br/>指标入口（新增）"]
+    N2["node_exporter<br/>127.0.0.1:9100"]
+    P2["外部探活脚本<br/>每 2 分钟检查一次"]
+    G2 --> N2
+  end
+
+  subgraph S3["SERVER3 监控主机 192.168.1.3"]
+    UI["OpenResty 9091<br/>管理页面（替代原 nginx）"]
+    G3["OpenResty 9443<br/>绑 Docker 网关 172.31.240.1<br/>+ 127.0.0.1 回环（仅本机自检）"]
+    N3["node_exporter<br/>127.0.0.1:9100"]
+    P["Prometheus<br/>收集指标"]
+    A["Alertmanager<br/>判断告警"]
+    G["Grafana<br/>看板"]
+    D["webhook-dingtalk<br/>转发到钉钉"]
+    G3 --> N3
+    P --> A
+    A --> D
+    UI --> G
+    UI --> P
+    UI --> A
+  end
+
+  BROWSER -->|"https://192.168.1.2:8443/monitoring/"| O1
+  O1 -->|"内网 9091"| UI
+  P -->|"mTLS 9443"| G1
+  P -->|"mTLS 9443"| G2
+  P -->|"mTLS 9443"| G3
+  P2 -->|"检查 /_probe/*"| UI

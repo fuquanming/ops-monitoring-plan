@@ -1,0 +1,108 @@
+# =============================================================================
+# 阶段二 JVM 告警与基线规则
+# 部署位置：/opt/monitoring/etc/prometheus/rules/jvm.yml（受管规则，由 render-config.sh 同步）
+# 说明：
+#   1. jvm-availability：可用性告警，上线即启用（JvmTargetDown P1、JvmHealthFail 首期 P2）
+#   2. jvm-baseline：容量基线 recording rules，只记录不告警；14 天后按实际数据校准阈值，
+#      再新增性能告警规则（JvmHeapHigh/JvmGcPauseHigh/JvmFullGcSeen/JvmThreadsHigh/JvmCpuHigh）
+#   3. 不使用 absent(up{job="jvm"})，避免全部 JVM 合法下线后持续误报
+# =============================================================================
+
+groups:
+  - name: jvm-availability
+    rules:
+      - alert: JvmTargetDown
+        expr: up{job="jvm"} == 0
+        for: 1m
+        labels:
+          severity: P1
+        annotations:
+          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）指标采集失败"
+          impact: "Prometheus 无法抓取该应用的 JVM 指标，容量与故障判断失真"
+          action: "1) 检查应用进程与端口 2) 检查本机 9443 路由 jvm-<app>.conf 与 OpenResty 3) 查看 Prometheus targets 与 OpenResty 9443 访问/错误日志"
+          owner: "运维"
+
+      - alert: JvmHealthFail
+        expr: probe_success{job="jvm-health"} == 0
+        for: 2m
+        labels:
+          severity: P2
+        annotations:
+          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）健康检查失败"
+          impact: "应用 /actuator/health 返回非 200 或状态为 DOWN，可能依赖组件异常"
+          action: "1) 通过 9443 mTLS 网关请求 /health/jvm/<app> 查看状态码 2) 检查应用健康组件（数据库/缓存等）3) 确认应用日志与依赖状态"
+          owner: "运维"
+
+  - name: jvm-baseline
+    rules:
+      - record: jvm:heap_used:ratio
+        expr: sum by (app, host, env) (jvm_memory_used_bytes{job="jvm",area="heap"}) / clamp_min(sum by (app, host, env) (jvm_memory_max_bytes{job="jvm",area="heap"} > 0), 1)
+
+      - record: jvm:gc_pause:ratio
+        expr: sum by (app, host, env) (rate(jvm_gc_pause_seconds_sum{job="jvm"}[5m]))
+
+      - record: jvm:gc_count:rate
+        expr: sum by (app, host, env) (rate(jvm_gc_pause_seconds_count{job="jvm"}[5m]))
+
+      - record: jvm:threads:live
+        expr: max by (app, host, env) (jvm_threads_live_threads{job="jvm"})
+
+      - record: jvm:cpu:ratio
+        expr: max by (app, host, env) (process_cpu_usage{job="jvm"})
+
+# =============================================================================
+# 性能告警模板（14 天基线后启用；阈值均为示例，禁止直接用于生产）
+# 启用方式：新建 deploy/monitor/rules/jvm-performance.yml 并 apply（自动热加载）
+# =============================================================================
+#  - name: jvm-performance
+#    rules:
+#      - alert: JvmHeapHigh
+#        expr: jvm:heap_used:ratio > 0.85
+#        for: 10m
+#        labels:
+#          severity: P2
+#        annotations:
+#          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）堆使用率过高"
+#          impact: "可能频繁 GC 或 OOM"
+#          action: "1) 查看 JVM 看板 Heap 趋势 2) 检查堆配置与对象分配 3) 必要时导出堆分析"
+#          owner: "运维"
+#      - alert: JvmGcPauseHigh
+#        expr: jvm:gc_pause:ratio > 0.10
+#        for: 10m
+#        labels:
+#          severity: P2
+#        annotations:
+#          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）GC 时间占比过高"
+#          impact: "GC 停顿可能影响接口 RT"
+#          action: "1) 查看 GC 次数/耗时面板 2) 检查堆与 GC 参数 3) 排查内存泄漏"
+#          owner: "运维"
+#      - alert: JvmFullGcSeen
+#        expr: increase(jvm_gc_pause_seconds_count{job="jvm",action=~".*major GC.*"}[10m]) > 0
+#        for: 0m
+#        labels:
+#          severity: P2
+#        annotations:
+#          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）出现 Full GC"
+#          impact: "Full GC 可能造成较长停顿"
+#          action: "1) 查看 GC 面板与日志 2) 检查堆大小与内存泄漏"
+#          owner: "运维"
+#      - alert: JvmThreadsHigh
+#        expr: jvm:threads:live > 500
+#        for: 10m
+#        labels:
+#          severity: P2
+#        annotations:
+#          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）线程数异常"
+#          impact: "线程持续增长可能耗尽资源"
+#          action: "1) 查看线程面板 2) 检查线程池与阻塞 3) 必要时 jstack"
+#          owner: "运维"
+#      - alert: JvmCpuHigh
+#        expr: jvm:cpu:ratio > 0.85
+#        for: 10m
+#        labels:
+#          severity: P2
+#        annotations:
+#          summary: "JVM 应用 {{ $labels.app }}（{{ $labels.host }}）进程 CPU 过高"
+#          impact: "应用处理能力可能下降"
+#          action: "1) 查看 CPU 面板 2) 排查热点线程/请求 3) 检查是否异常循环"
+#          owner: "运维"

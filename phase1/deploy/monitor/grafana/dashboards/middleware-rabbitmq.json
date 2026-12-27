@@ -1,0 +1,474 @@
+{
+  "uid": "et-middleware-rabbitmq",
+  "title": "ET 监控 · 中间件 · RabbitMQ",
+  "tags": [
+    "et",
+    "middleware"
+  ],
+  "timezone": "browser",
+  "editable": false,
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "annotations": {
+    "list": []
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "env",
+        "type": "query",
+        "label": "环境",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (env) (up{job=\"middleware\",component=\"rabbitmq\"}))",
+        "query": {
+          "query": "query_result(count by (env) (up{job=\"middleware\",component=\"rabbitmq\"}))",
+          "refId": "StandardVariableQuery"
+        },
+        "regex": "/env=\"([^\"]+)\"/",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "hide": 0
+      },
+      {
+        "name": "host",
+        "type": "query",
+        "label": "主机",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (host) (up{job=\"middleware\",env=~\"$env\",component=\"rabbitmq\"}))",
+        "query": {
+          "query": "query_result(count by (host) (up{job=\"middleware\",env=~\"$env\",component=\"rabbitmq\"}))",
+          "refId": "StandardVariableQuery"
+        },
+        "regex": "/host=\"([^\"]+)\"/",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "hide": 0
+      },
+      {
+        "name": "name",
+        "type": "query",
+        "label": "实例",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (name) (up{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\"}))",
+        "query": {
+          "query": "query_result(count by (name) (up{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\"}))",
+          "refId": "StandardVariableQuery"
+        },
+        "regex": "/name=\"([^\"]+)\"/",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "RabbitMQ 总览",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "抓取状态",
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"}",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "队列数",
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rabbitmq_queues{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "连接数",
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rabbitmq_connections{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "消费者数",
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rabbitmq_consumers{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "instant": true
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "消息积压（ready / unacked）",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (name) (rabbitmq_queue_messages_ready{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "legendFormat": "{{name}} ready"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (name) (rabbitmq_queue_messages_unacked{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "legendFormat": "{{name}} unacked"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "通道 / 队列",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (name) (rabbitmq_channels{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "legendFormat": "{{name}} channels"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (name) (rabbitmq_queues{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"})",
+          "legendFormat": "{{name}} queues"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "消息速率",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (name) (rate(rabbitmq_queue_messages_published_total{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"}[5m]))",
+          "legendFormat": "{{name}} publish/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (name) (rate(rabbitmq_queue_messages_delivered_total{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"}[5m]))",
+          "legendFormat": "{{name}} deliver/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "资源告警（1=触发）",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rabbitmq_alarms_memory_used_watermark{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"}",
+          "legendFormat": "{{name}} memory alarm"
+        },
+        {
+          "refId": "B",
+          "expr": "rabbitmq_alarms_free_disk_space_watermark{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"}",
+          "legendFormat": "{{name}} disk alarm"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "节点内存",
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rabbitmq_process_resident_memory_bytes{job=\"middleware\",env=~\"$env\",host=~\"$host\",component=\"rabbitmq\",name=~\"$name\"}",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

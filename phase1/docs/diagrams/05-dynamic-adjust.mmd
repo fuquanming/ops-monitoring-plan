@@ -1,0 +1,16 @@
+flowchart LR
+  A["运维在目标主机/监控主机编辑或新增 inventory<br/>hosts.tsv / jvm.tsv / middleware.tsv / services.tsv<br/>（或 monitoring-ctl.sh host-add/jvm-add/middleware-add）"] --> B["monitoring-ctl.sh apply<br/>（业务主机自动只渲染本机路由；监控主机更新 targets+路由）"]
+  B --> C["render-config.sh 校验清单<br/>（非法行报文件:行号）与本机主机边界"]
+  C -->|"校验失败"| D["不修改任何文件，输出原因与行号"]
+  C -->|"通过"| E["生成 targets/*.json（file_sd）"]
+  C -->|"通过"| F["生成 prometheus.yml / alerts.yml"]
+  C -->|"通过"| G["目标主机：生成 routes/*.conf<br/>（jvm/middleware 固定路径）"]
+  E --> H["原子写入 /opt/monitoring/etc/prometheus/targets/<br/>Prometheus 30 秒内自动读取（无需重启）"]
+  F --> I{"prometheus.yml/alerts 有变化？"}
+  I -->|"是"| J["校验后 docker compose restart prometheus<br/>失败自动回滚"]
+  I -->|"否"| K["不重启"]
+  G --> L["openresty -t 通过后 reload<br/>失败自动回滚路由"]
+  H --> M["monitoring-ctl.sh status / verify 查看 target UP"]
+  J --> M
+  K --> M
+  L --> M

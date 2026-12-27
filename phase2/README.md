@@ -1,0 +1,88 @@
+# 监控平台重构 Phase 2
+
+> 状态：**Phase 0.3 设计基线已冻结（FROZEN v1.0）；Phase 1（平台核心 + Linux 适配 + Exporter 首个模块）已完成并通过验收（本地 G0～G4 + G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/Phase 1测试.md`）；9443 mTLS 采集链路待后续 middleware/路由模块与现场验证，平台整体 GO 待该项完成**。
+> 旧 `phase1/` 只读保留为生产基线；`temp-exporter/` 为历史归档，不是运行时依赖。
+
+## 一、目标服务器硬约束（写死）
+
+- **禁止在目标服务器安装/依赖语言运行时**：Python、Node.js、Perl、Ruby、Go、Java 等；不得要求 `pip`/`npm` 等包管理。
+- **允许**：系统自带 Bash、GNU coreutils、awk、sed、grep、tar、gzip、curl、sha256sum、openssl、systemctl、ss、getent、useradd/groupadd 等；Exporter 允许静态二进制离线 `--bin`。
+- `phase2/deploy/` 内不得出现 `.py/.js/.pl/.rb/.go/.jar` 等运行时脚本，不得调用解释器；测试也只用 Bash/awk 或预生成 fixture。
+- 在线安装采用 **纯 Bash + GNU tar 安全校验**；无法可靠确认时 fail-closed，转离线 `--bin`。
+
+## 二、部署方式（唯一部署目录）
+
+只复制 **`phase2/deploy/`** 一个文件夹到目标机；`deploy/` 内不含文档/测试，不依赖 `phase1/` 或 `temp-exporter/`。
+
+```bash
+# 目标机（复制 deploy 文件夹后）
+sudo bash deploy/platform-ctl.sh exporter list
+sudo bash deploy/platform-ctl.sh exporter install redis [--auto|--online|--offline] [--bin <离线二进制>] [--bin-sha256 <sha256>]
+sudo bash deploy/platform-ctl.sh exporter verify redis
+sudo bash deploy/platform-ctl.sh exporter uninstall redis
+
+# 兼容薄入口（转发到 platform-ctl.sh exporter）
+sudo bash deploy/install-exporter.sh install redis [--auto|--online|--offline] [--bin <离线二进制>]
+```
+
+**`--root` 说明**：生产默认 `/opt/monitoring`，强制使用 `/etc/systemd/system` 与 `/tmp`；**非默认 `--root` 仅用于 fixture/演练**，必须同时将 `P1_SYSTEMD_UNIT_DIR`、`P1_TMP_DIR` 隔离到该根内（不能用于真实 systemd 主机自定义根）。
+
+**全过程可见输出（不静默）**：入口分发、预检查、日志/证据路径、模式探测、下载/归档校验、配置渲染、备份、systemd、自测、安全审计、manifest 登记、卸载/删除、回滚/清理每一步都打印动作与结果（`[入口]`/`[安装]`/`[预检查]`/`[备份]`/`[配置]`/`[渲染]`/`[systemd]`/`[校验]`/`[审计]`/`[记录]`/`[锁]`/`[下载]`/`[归档]`/`[删除]`/`[回滚]`/`[清理]` 等）；失败打印 `[失败]` 及原因（多数附查哪里/修复建议）。Redis 密码只写入 600 配置，**任何输出/日志/evidence 都不打印密码**。
+
+## 三、在线/离线/自动模式
+
+| 模式 | 行为 |
+|---|---|
+| `--auto`（默认） | 先探测目标下载源；可达 → 在线下载+SHA256；不可达 → 明确提示离线 `--offline --bin` |
+| `--online` | 明确要求在线；探测/下载失败直接退出，不静默降级 |
+| `--offline` | 不联网；必须提供 `--offline --bin <路径>` |
+| `--bin` | 离线优先，不进行外网探测 |
+| `--yes` | 非交互：不等待输入、不安装系统依赖；Redis 参数用环境变量 `EXPORTER_REDIS_ADDR`（默认 127.0.0.1）、`EXPORTER_REDIS_PORT`（默认 16379）、`EXPORTER_REDIS_PASSWORD`（非 dry-run 必填；不落日志/命令行） |
+| `--offline-dir` | 预留接口，第一版未实现（明确报错，使用 `--offline --bin`） |
+
+**探测**：先 `curl --noproxy '*' -fsSIL`（HEAD，连接 3s/总 5s）；HEAD 被拒时用 `Range: bytes=0-0` GET 兜底；探测结果与耗时写入日志/evidence；失败只表示**目标下载源不可达**，不等于整个外网不可用；不自动安装依赖。
+
+## 四、目录
+
+```text
+phase2/
+├── README.md
+├── docs/
+│   ├── INSTALL-UNINSTALL-PATHS.md   # 安装/卸载/路径（非专业+运维，先读这个）
+│   ├── DESIGN-AND-ACCEPTANCE.md     # 设计/契约/安全/验收/二开（专业）
+│   ├── 2026.12.26.ai-readme.md      # 历史交接提示词（Phase 1 归档）
+│   └── 2026.12.27.ai-readme.md      # 下一阶段交接提示词（Phase 2 G0 只读核对与实施计划）
+├── deploy/                          # 唯一部署目录（仅代码，无文档/测试）
+│   ├── platform-ctl.sh              # 统一入口（exporter 子命令）
+│   ├── install-exporter.sh          # 兼容薄包装
+│   ├── lib/{paths,lib,manifest,evidence}.sh
+│   ├── adapters/linux-systemd-openresty/{network.sh,archive.sh}
+│   └── modules/exporter-framework/{install-exporter.sh,lib/manifest-validation.sh,exporters/{common,redis}}
+└── tests/                           # 回归/隔离测试（不随 deploy 复制）
+```
+
+> Phase 1 适配层目前承载网络探测与 GNU tar 归档校验；systemd/用户组/权限/realpath 能力仍由 Exporter 模块公共脚本直接调用，计划在 Phase 2 模块化时下沉到 adapter（设计文档已同步）。
+
+## 五、测试
+
+> 非专业/运维操作（安装、卸载、路径清单、安全删除注意）请先读 `docs/INSTALL-UNINSTALL-PATHS.md`；专业契约/二开见 `docs/DESIGN-AND-ACCEPTANCE.md`。
+
+```bash
+cd phase2
+bash tests/run-tests.sh                          # 新平台/模块测试（7 组）
+bash tests/baseline-phase1/run-regression.sh     # phase1 原始 82 项基线（只读）
+bash tests/target-negative-selftest.sh /home/deploy   # 目标机负向安全自检（只写 /tmp，不碰 /opt/monitoring）
+```
+
+测试只读调用 phase1/临时 fixture，不碰真实 `/etc/systemd/system`、真实用户/组、宿主机 `/tmp`；Windows 不支持真实 symlink 的恶意归档 fixture 会记录 `[SKIP]` 并说明（目标 Linux 必须验证）。`target-negative-selftest.sh` 在本地 Windows 为 4 PASS + 2 SKIP（symlink 项）；目标 Linux 实测 `PASS=8 FAIL=0 SKIP=0`（证据 `docs/temp/Phase 1测试.md`）。
+
+## 六、阶段门禁（强制，详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 13 节）
+
+G0 事实核对（`文件:行号`）→ G1 安全评审（不限于监控平台）→ G2 修改+五要素清单 → G3 本地静态/配置生成/回滚测试 → G4 独立只读审计（含安全，P1/P2 关闭）→ G5 仅审计通过+明确授权后生产部署/验收；未验证标 `[待确认]/[待实机验证]`，**未完成不得判定 GO**。
+
+## 七、当前状态
+
+- Phase 0.3：FROZEN v1.0；
+- Phase 1：代码已实现，本地验证通过（phase1 基线 82/82；新测试 7 组 116 断言 PASS + 2 项 symlink 环境 SKIP；详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 14 节）；已补全全流程可见输出（密码不打印）；**G4 独立只读审计/复审通过**；
+- 目标机实机验收（G5）：**Phase 1 验收通过**——2026-12-27 目标 Linux 测试机（Linux 5.15.0-130-generic x86_64，GNU tar 1.34）在线安装、首次离线 `--offline --bin`、幂等、`verify`、`list`、`uninstall redis`、卸载后检查及负向安全自检（真实 symlink 恶意归档、根目录 symlink、PAX/GNU longname，PASS=8 FAIL=0 SKIP=0）全部通过（证据 `docs/temp/Phase 1测试.md`）；
+- 平台整体 GO：待 9443 mTLS 采集链路（需后续 middleware/路由模块生成 9443 路由后）现场验证；采集拓扑 9443 mTLS 实际抓取仍待现场验证。

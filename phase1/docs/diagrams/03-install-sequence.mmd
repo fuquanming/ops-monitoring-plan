@@ -1,0 +1,22 @@
+sequenceDiagram
+  autonumber
+  participant Op as 运维
+  participant CA as 证书机
+  participant S3 as SERVER3 监控主机
+  participant S1 as SERVER1 业务机
+  participant S2 as SERVER2 中间件机
+  Op->>CA: 上传 phase1/；sudo bash install.sh --role ca
+  CA->>CA: 生成 CA + 按 hosts.tsv 签证书（monitor 证书含业务 IP + Docker 网关 IP）
+  CA-->>S1: /root/phase1-certs-server1.tar.gz
+  CA-->>S2: /root/phase1-certs-server2.tar.gz
+  CA-->>S3: /root/phase1-certs-server3.tar.gz
+  Op->>S3: 上传 phase1/；sudo bash install.sh（monitor）
+  S3->>S3: 证书/agent → 监控栈(Docker 网络) → 9443 网关(+nat) → 路由 → 9091 HTTPS → ufw → verify(跳过 targets UP)
+  S3-->>Op: 询问清理安装包（默认 Y）
+  Op->>S1: 上传 phase1/；sudo bash install.sh（host）
+  S1->>S1: 证书/agent/9443 网关/本机路由/ufw/verify
+  Op->>S2: 上传 phase1/；sudo bash install.sh（host + 探活）
+  S2->>S2: 证书/agent/9443 网关/本机路由/探活(HTTPS)/ufw/verify
+  Op->>S3: 上传 phase1/；sudo bash monitoring-ctl.sh verify
+  S3->>S3: 独立 verify：所有启用主机 node target 全部 UP 校验
+  S3-->>Op: 验收通过（证据文件）

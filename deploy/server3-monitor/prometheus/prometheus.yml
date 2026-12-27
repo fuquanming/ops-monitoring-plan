@@ -1,0 +1,294 @@
+# =============================================================================
+# Prometheus 配置 · 3 台生产 Linux 监控（S0/S1 即可用）
+# =============================================================================
+# 部署位置：SERVER3 (192.168.1.3) → /opt/monitoring/prometheus/prometheus.yml
+#
+# ⚠️ 阶段一说明：
+#    - 阶段一仅改造 node job（三台经各机 OpenResty 9443 mTLS）与监控自身 job；
+#    - 旧应用/中间件/xxl-job/RDS/外部探测 job 暂保留原样，阶段二/三再迁移；
+#    - 旧版 RDS 地址/端口占位与 example.com 探测按现场原有部署保留/替换（见 docs/05）。
+#
+# 设计取舍（与 README/PLAN 一致）：
+#   1. 静态 target（v9 决策：现阶段不集群，不引入 file_sd）
+#      若将来集群，改 file_sd + Nacos 生成器（PLAN §3.6.1），本节替换即可
+#   2. 端口清单来自 README §2.1 实测（10 应用 + 10000 执行器）
+#   3. S0 只启用主机层 + 应用存活探测 + RDS/外部依赖
+#      S2 的 cadvisor/redis/rabbitmq、S3 的 jvm 见文件末尾"预留"段，取消注释即启用
+# =============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+  external_labels:
+    env: prod
+    site: et-3server
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+      timeout: 10s
+
+scrape_configs:
+  # ===========================================================================
+  # 0. 自监控
+  # ===========================================================================
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']
+        labels:
+          app: prometheus
+
+  # Alertmanager 自身指标 —— 用于「异常静默」告警（SECURITY G-02）
+  # 没有这个 job，SuspiciousSilence 规则永远不触发，等于"先静音再动手"没防线
+  - job_name: alertmanager
+    static_configs:
+      - targets: ['alertmanager:9093']
+        labels:
+          app: alertmanager
+
+  # 阶段一：监控栈自身（Grafana / cAdvisor，走 Docker 内部网络）
+  - job_name: grafana
+    static_configs:
+      - targets: ['grafana:3000']
+        labels:
+          app: grafana
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ['cadvisor:8080']
+        labels:
+          app: cadvisor
+          host: server3
+
+  # ===========================================================================
+  # 1. 主机层（阶段一：三台 node_exporter 只绑 127.0.0.1，经各自 OpenResty 9443 mTLS）
+  #    SERVER3 网关绑 Docker 网关 IP（DOCKER_GW_IP）+ 127.0.0.1 回环（仅本机自检）；证书挂载 /etc/prometheus-tls
+  #    （不放在 /etc/prometheus/tls：那是只读挂载内部，runc 无法在其中创建挂载点）
+  # ===========================================================================
+  - job_name: node
+    scheme: https
+    metrics_path: /metrics/node
+    tls_config:
+      ca_file: /etc/prometheus-tls/ca.crt
+      cert_file: /etc/prometheus-tls/prometheus.crt
+      key_file: /etc/prometheus-tls/prometheus.key
+    static_configs:
+      - targets: ['192.168.1.2:9443']
+        labels:
+          host: server1
+          role: business          # 10 个 JVM + Redis + OpenResty
+      - targets: ['192.168.1.1:9443']
+        labels:
+          host: server2
+          role: middleware        # Nacos + RabbitMQ + xxl-job
+      - targets: ['172.31.240.1:9443']
+        labels:
+          host: server3
+          role: monitor           # ELK + Jenkins + 监控栈
+
+  # ===========================================================================
+  # 2. 应用存活（TCP）—— 10 个应用，端口来自 README §2.1 实测
+  #    注意：blackbox 的探测结果看 probe_success，不是 up
+  # ===========================================================================
+  - job_name: blackbox-app-tcp
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets: ['192.168.1.2:8080']
+        labels: {app: ruoyi-gateway, host: server1, tier: entry}
+      - targets: ['192.168.1.2:9200']
+        labels: {app: ruoyi-auth, host: server1, tier: core}
+      - targets: ['192.168.1.2:9201']
+        labels: {app: ruoyi-system, host: server1, tier: core}
+      - targets: ['192.168.1.2:9204']
+        labels: {app: ruoyi-file, host: server1, tier: support}
+      - targets: ['192.168.1.2:9220']
+        labels: {app: sg-manage-website, host: server1, tier: support}
+      - targets: ['192.168.1.2:9610']
+        labels: {app: sg-website, host: server1, tier: business}
+      - targets: ['192.168.1.2:9613']
+        labels: {app: sg-website-member, host: server1, tier: business}
+      - targets: ['192.168.1.2:9614']
+        labels: {app: sg-app-member, host: server1, tier: business}
+      - targets: ['192.168.1.2:9621']
+        labels: {app: sg-manage-crm, host: server1, tier: business}
+      - targets: ['192.168.1.2:9622']
+        labels: {app: sg-manage-extend, host: server1, tier: support}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # ===========================================================================
+  # 3. 应用健康端点（HTTP /actuator/health）
+  #    Spring Boot 不健康时返回 503 → http_2xx 判为失败，语义正确
+  #    ⚠️ S-1 只能收敛为 health,info；不要写 prometheus（该端点需 S3 才有）
+  # ===========================================================================
+  - job_name: blackbox-app-health
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ['http://192.168.1.2:8080/actuator/health']
+        labels: {app: ruoyi-gateway, host: server1}
+      - targets: ['http://192.168.1.2:9200/actuator/health']
+        labels: {app: ruoyi-auth, host: server1}
+      - targets: ['http://192.168.1.2:9201/actuator/health']
+        labels: {app: ruoyi-system, host: server1}
+      - targets: ['http://192.168.1.2:9204/actuator/health']
+        labels: {app: ruoyi-file, host: server1}
+      - targets: ['http://192.168.1.2:9220/actuator/health']
+        labels: {app: sg-manage-website, host: server1}
+      - targets: ['http://192.168.1.2:9610/actuator/health']
+        labels: {app: sg-website, host: server1}
+      - targets: ['http://192.168.1.2:9613/actuator/health']
+        labels: {app: sg-website-member, host: server1}
+      - targets: ['http://192.168.1.2:9614/actuator/health']
+        labels: {app: sg-app-member, host: server1}
+      - targets: ['http://192.168.1.2:9621/actuator/health']
+        labels: {app: sg-manage-crm, host: server1}
+      - targets: ['http://192.168.1.2:9622/actuator/health']
+        labels: {app: sg-manage-extend, host: server1}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # ===========================================================================
+  # 4. xxl-job 执行器（10000）
+  #    执行器掉线时 Admin 页面可能仍正常，但任务实际没人执行 → 只有这里能发现
+  # ===========================================================================
+  - job_name: blackbox-xxljob
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets: ['192.168.1.2:10000']
+        labels: {app: xxl-job-executor, host: server1}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # ===========================================================================
+  # 5. 云 RDS（公网 + IP 白名单）
+  #    P0 探测：白名单与实际出口 IP 失配时，10 个服务会同时连不上库
+  #    注：blackbox 在 SERVER3，测的是"从 SERVER3 到 RDS"（阶段一旧 job 保留）
+  # ===========================================================================
+  - job_name: blackbox-rds
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets: ['<RDS_HOST>:<RDS_PORT>']
+        labels: {app: rds-mysql, host: server3}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # ===========================================================================
+  # 6. 外部依赖（3 台全绿但这里挂了，业务照样中断）
+  # ===========================================================================
+  - job_name: blackbox-external
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets: ['192.168.50.172:18089']
+        labels: {app: mt5-main, kind: trading}
+      - targets: ['192.168.50.172:28089']
+        labels: {app: mt5-max, kind: trading}
+      - targets: ['192.168.50.172:10093']
+        labels: {app: mt5-copytrade, kind: trading}
+      - targets: ['8.129.231.12:9000']
+        labels: {app: minio, kind: storage}
+      - targets: ['8.129.231.12:22122']
+        labels: {app: fastdfs-tracker, kind: storage}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # 对外域名证书到期（替换为真实域名后再启用）
+  - job_name: blackbox-cert
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ['https://example.com']     # ← 替换为真实对外域名
+        labels: {app: public-cert}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # ===========================================================================
+  # === S2：中间件与容器层（阶段二/三预留，先注释；cAdvisor 本机自监控已在上面启用）
+  # ===========================================================================
+  # - job_name: redis
+  #   static_configs:
+  #     - targets: ['redis-exporter:9121']   # exporter 在 SERVER3，远程连 SERVER1 的 Redis
+  #       labels: {app: redis, host: server1}
+  #
+  # - job_name: rabbitmq
+  #   static_configs:
+  #     - targets: ['rabbitmq-exporter:9419']
+  #       labels: {app: rabbitmq, host: server2}
+  #
+  # Nacos 指标（需确认鉴权方式 U-07；2.x 该端点可能要 accessToken）
+  # - job_name: nacos
+  #   metrics_path: /nacos/v1/ns/operator/metrics
+  #   static_configs:
+  #     - targets: ['192.168.1.1:8848']
+  #       labels: {app: nacos, host: server2}
+  #
+  # Elasticsearch
+  # - job_name: elasticsearch
+  #   static_configs:
+  #     - targets: ['elasticsearch-exporter:9114']
+  #       labels: {app: elasticsearch, host: server3}
+
+  # ===========================================================================
+  # === S3：JVM 指标（二选一，启用前先解决"重启"）===========================
+  # 方案 J-a（jmx_exporter，无侵入）：
+  #   每个应用加 -javaagent:...=1000X:config.yaml，端口 10000~10009
+  #   ⚠️ 端口必须 ufw（或 iptables）限源 SERVER3（SECURITY G-03）
+  # ===========================================================================
+  # - job_name: jvm
+  #   static_configs:
+  #     - targets: ['192.168.1.2:10000']  ... 10009
+  #       labels: {app: <对应应用名>, host: server1}
+  #
+  # 方案 J-b（micrometer，推荐）：
+  #   应用 pom 加 micrometer-registry-prometheus 后，复用下面的 job
+  #   此时 Actuator 才可放开 prometheus 端点
+  # - job_name: jvm-micrometer
+  #   metrics_path: /actuator/prometheus
+  #   static_configs:
+  #     - targets: ['192.168.1.2:9621']
+  #       labels: {app: sg-manage-crm, host: server1}

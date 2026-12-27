@@ -1,0 +1,107 @@
+# =============================================================================
+# Alertmanager 配置 · 含抑制规则（防告警风暴）与钉钉路由
+# =============================================================================
+# 部署位置：SERVER3 → /opt/monitoring/alertmanager/alertmanager.yml
+#
+# 关键设计：
+#   1. 抑制规则 3 条 —— 这是本方案防"一次故障炸出 20 条告警"的核心
+#   2. P0 与普通告警分两个钉钉机器人（P0 可单独设电话/短信网关）
+#   3. 钉钉直连 webhook，不复用业务侧的 DingTalkSender（业务库挂时正需要报警）
+# =============================================================================
+
+global:
+  resolve_timeout: 5m
+
+route:
+  # 默认：按 severity 分组，避免同一故障刷屏
+  group_by: ['alertname', 'host', 'app']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: dingtalk-default
+  routes:
+    # P0 走独立机器人（可后续接电话/短信网关）
+    - matchers: ['severity="P0"']
+      receiver: dingtalk-p0
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: false
+    # P2 降频，避免长期噪声
+    - matchers: ['severity="P2"']
+      receiver: dingtalk-default
+      repeat_interval: 12h
+
+inhibit_rules:
+  # ---------------------------------------------------------------------------
+  # 抑制 1：主机不可达时，抑制该主机上的一切告警
+  # 不做这条，SERVER1 宕机一次会炸出 10 个应用 + 若干主机的告警
+  # ---------------------------------------------------------------------------
+  - source_matchers: ['alertname="NodeDown"']
+    target_matchers: ['severity=~"P1|P2"']
+    equal: ['host']
+
+  # ---------------------------------------------------------------------------
+  # 抑制 2：数据库通路断了，抑制全部应用的健康检查失败
+  # 原因：RDS 不可达会导致 10 个服务同时 AppHealthFail，根因只有一条
+  # ---------------------------------------------------------------------------
+  - source_matchers: ['alertname="RdsUnreachable"']
+    target_matchers: ['alertname=~"AppHealthFail|AppDown"']
+    equal: []
+
+  # ---------------------------------------------------------------------------
+  # 抑制 3：入口不可用时，抑制下游业务应用的告警
+  # gateway(8080) 挂 = 全站不可用，下游的"不可用"都是它的结果
+  # ---------------------------------------------------------------------------
+  - source_matchers: ['alertname="AppDown"', 'app="ruoyi-gateway"']
+    target_matchers: ['alertname="AppHealthFail"']
+    equal: ['host']
+
+  # ---------------------------------------------------------------------------
+  # 抑制 4：sg-manage-extend(9622) 与 xxl-job 执行器(10000) 是同一个进程(pid 8067)
+  # 该应用死掉时会同时触发 AppDown 与 XxlJobExecutorDown，属于一因两果
+  # 保留 AppDown（更贴近根因），抑制执行器那条
+  # ---------------------------------------------------------------------------
+  - source_matchers: ['alertname="AppDown"', 'app="sg-manage-extend"']
+    target_matchers: ['alertname="XxlJobExecutorDown"']
+    equal: []
+
+receivers:
+  # ---------------------------------------------------------------------------
+  # 钉钉：经 prometheus-webhook-dingtalk 转格式（Alertmanager 原生不支持钉钉协议）
+  # 机器人名 default / p0 需与 dingtalk/config.yml 的 targets 键名（default / p0）一致
+  # ---------------------------------------------------------------------------
+  - name: dingtalk-default
+    webhook_configs:
+      - url: 'http://webhook-dingtalk:8060/dingtalk/default/send'
+        send_resolved: true
+        max_alerts: 0
+
+  - name: dingtalk-p0
+    webhook_configs:
+      - url: 'http://webhook-dingtalk:8060/dingtalk/p0/send'
+        send_resolved: true
+        max_alerts: 0
+
+# =============================================================================
+# 静默自监控说明（重要）
+# =============================================================================
+# Alertmanager 的 POST /api/v2/silences 可以静默全部告警 —— "先静音、再动手"
+# 是入侵者最省事的路径（SECURITY G-02）。两类防护：
+#   1. 认证：本方案把 9093 绑 127.0.0.1，只经 Nginx Basic Auth 暴露
+#   2. 异常静默告警：需 Prometheus 抓取 Alertmanager 的 /metrics
+#      在 prometheus.yml 追加以下 job 后，alerts.yml 中可启用静默自监控：
+#
+#      - job_name: alertmanager
+#        static_configs:
+#          - targets: ['alertmanager:9093']
+#
+#      对应规则（放到 alerts.yml 的 hard 组）：
+#
+#      - alert: SuspiciousSilence
+#        expr: alertmanager_silences{state="active"} > 5
+#        for: 10m
+#        labels: {severity: P2}
+#        annotations:
+#          summary: "存在 {{ $value }} 条活跃静默"
+#          impact: "大量静默可能掩盖真实故障，也可能是入侵者在压制告警"
+#          action: "1) 打开 Alertmanager 页面核对静默来源 2) 确认是否是计划内维护 3) 非计划则立即删除并排查"

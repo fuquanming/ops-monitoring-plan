@@ -1,0 +1,257 @@
+# =============================================================================
+# 监控栈编排 · 部署在 SERVER3 (192.168.1.3)
+# =============================================================================
+# 目录结构（由 deploy/server3-monitor/install.sh 创建）：
+#   /opt/monitoring/
+#   ├── docker-compose.yml        ← 本文件
+#   ├── .env                      ← 凭据/基址（chmod 600，不入 Git；含 MONITOR_BASE_URL）
+#   ├── prometheus/prometheus.yml + alerts.yml
+#   ├── alertmanager/alertmanager.yml
+#   ├── nginx/.htpasswd           ← 阶段一迁移到 /etc/monitoring-openresty/htpasswd 的源文件
+#   ├── tls/                      ← 阶段一：Prometheus 客户端证书/CA（只读挂载进容器）
+#   ├── secrets/                  ← 凭据文件（600）
+#   └── data/{prometheus,grafana,alertmanager}   ← 数据
+#
+# 安全基线（阶段一）：
+#   ✅ 镜像全部固定版本，无 latest
+#   ✅ 所有容器管理端口只绑 127.0.0.1；外部经宿主机 OpenResty 管理入口（9091）
+#   ✅ 阶段一（2026-12-20）：原 nginx 容器已移除，由宿主机 OpenResty（deploy/openresty/）替代
+#   ✅ Prometheus 默认关闭 admin API 与 lifecycle（不传开启参数；勿写 --web.enable-admin-api=false，kingpin 布尔参数不支持 =false）
+#   ✅ cAdvisor 只 :ro 挂载、显式 privileged: false、不用主机网络
+#   ✅ 凭据全部走 .env / secrets 文件，不写在 compose 里
+#   ✅ 各容器设 mem_limit，防止监控抢业务资源
+# =============================================================================
+
+# =============================================================================
+# 通用日志轮转（T-06）
+# 原本只有 prometheus 设了上限，其余 5 个容器的 json 日志会无限增长
+# 上限：50m × 3 = 150m/容器，6 个容器最多约 900MB，可接受
+# =============================================================================
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Prometheus
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.53.1
+    container_name: prometheus
+    restart: always
+    user: root                      # 只为写 /prometheus 卷；也可改 uid
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=50GB   # 硬上限，防写满（A-25/G-09）
+      - --web.listen-address=0.0.0.0:9090
+      - --web.external-url=${MONITOR_BASE_URL:-http://192.168.1.3:9091}/prometheus/   # 缺了经反代访问会白屏
+      - --web.route-prefix=/                                     # 与宿主机 OpenResty 剥前缀配合
+      # ⚠️ 不要写 --web.enable-admin-api=false / --web.enable-lifecycle=false：
+      #    Prometheus 用 kingpin 解析参数，布尔参数不支持 =false（会报 "unexpected false" 直接退出，7/7 验证超时）。
+      #    也不要只写 --web.enable-admin-api / --web.enable-lifecycle（裸布尔参数=开启，等于打开危险接口）。
+      #    这两个参数默认就是 false（关闭），**不传**即满足安全基线（delete_series 不可用、无 lifecycle 接口）；
+      #    install.sh / verify.sh 会通过 /api/v1/status/flags 复核 web.enable-admin-api 与 web.enable-lifecycle 均为 false。
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      # 注意：TLS 不能挂到 /etc/prometheus/tls（在只读挂载 /etc/prometheus 下面）：
+      # 容器启动时 runc 需要在只读父挂载内创建挂载点，会报
+      # "mkdirat .../merged/etc/prometheus/tls: read-only file system"。
+      # 因此挂到独立的 /etc/prometheus-tls（prometheus.yml 的 tls_config 同步指向该目录）。
+      - ./tls:/etc/prometheus-tls:ro    # 阶段一：mTLS 客户端证书/CA（600/644，来自 deploy/certs）
+      - ./data/prometheus:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"       # 仅本机，外部经宿主机 OpenResty 9091
+    networks: [monitoring]
+    mem_limit: 2g
+    cpus: 2.0
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Alertmanager
+  # ---------------------------------------------------------------------------
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    restart: always
+    # 镜像默认以 nobody(65534) 运行，写 root 属主的 bind mount 会 permission denied
+    user: root
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=0.0.0.0:9093
+      - --web.external-url=${MONITOR_BASE_URL:-http://192.168.1.3:9091}/alertmanager/
+      - --web.route-prefix=/
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - ./data/alertmanager:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"       # 必须仅本机：silences 可静默全部告警（G-02）
+    networks: [monitoring]
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Grafana
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.1.4
+    container_name: grafana
+    restart: always
+    # 镜像默认 uid=472，写 root 属主的 bind mount 会 permission denied
+    user: root
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # 口令走文件，不走 environment —— 否则 docker inspect 能直接看到明文
+      # 文件由 install.sh 从 .env 生成，权限 600
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      # 由 .env 的 MONITOR_BASE_URL 决定：
+      #   直连   → http://192.168.1.3:9091
+      #   TLS 反代 → https://你的域名/monitoring   （SERVER1 OpenResty 提供 HTTPS）
+      GF_SERVER_ROOT_URL: "${MONITOR_BASE_URL:-http://192.168.1.3:9091}/grafana/"
+      # 必须 false：宿主机 OpenResty 已经剥掉 /grafana 前缀（proxy_pass 末尾带 /）
+      GF_SERVER_SERVE_FROM_SUB_PATH: "false"
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - ./data/grafana:/var/lib/grafana
+      # 数据源与面板自动装载（不用手工在界面上建）
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [monitoring]
+    mem_limit: 512m
+    cpus: 1.0
+    logging: *default-logging
+    depends_on: [prometheus]
+
+  # ---------------------------------------------------------------------------
+  # 钉钉转格式（Alertmanager 原生不支持钉钉协议）
+  # ---------------------------------------------------------------------------
+  webhook-dingtalk:
+    image: timonwong/prometheus-webhook-dingtalk:v2.1.0
+    container_name: webhook-dingtalk
+    restart: always
+    # 镜像 Dockerfile 为 USER nobody（distroless nonroot，uid/gid 65534）；显式固定为非 root 65534:65534。
+    # config.yml 含 webhook access_token/加签 secret，由 install.sh 生成为 root:65534(0:65534)、440：
+    # 容器（gid 65534）只读可读；宿主 uid 65534 不是属主，不能 chmod/改写该文件。
+    # 若仍是 root:root 600，容器会报 permission denied（阶段一真机踩坑）。
+    user: "65534:65534"
+    # 加固：只读根文件系统 + 去掉全部 capabilities + no-new-privileges；仅给镜像声明的 WORKDIR/VOLUME 一个受限 tmpfs
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /prometheus-webhook-dingtalk:rw,noexec,nosuid,size=16m
+    # 凭据走挂载的 config 文件，不再用 --ding.profile 命令行参数
+    # 原因：命令行参数会出现在 ps -ef / docker inspect 里，等于明文泄露 webhook
+    command:
+      - --config.file=/etc/prometheus-webhook-dingtalk/config.yml
+      - --log.level=info
+    volumes:
+      - ./dingtalk/config.yml:/etc/prometheus-webhook-dingtalk/config.yml:ro
+    ports:
+      - "127.0.0.1:8060:8060"
+    networks: [monitoring]
+    mem_limit: 128m
+    cpus: 0.3
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Blackbox（探测应用端口 / RDS / MT5 / MinIO / 证书）
+  # ---------------------------------------------------------------------------
+  blackbox:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: blackbox
+    restart: always
+    command:
+      - --config.file=/etc/blackbox_exporter/config.yml
+      - --web.listen-address=0.0.0.0:9115
+    volumes:
+      - ./blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro   # 见本目录 blackbox/blackbox.yml
+    ports:
+      - "127.0.0.1:9115:9115"
+    networks: [monitoring]
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # cAdvisor（仅 SERVER3 本机，阶段一自监控）
+  # 安全：只读挂载、显式非特权。若指标不全，宁可放弃容器层，也不要开 privileged
+  # ---------------------------------------------------------------------------
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    restart: always
+    privileged: false                # 显式声明（G-05）
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      # ⚠️ 本机 docker data-root 实际在 /data/docker（df -h 可见 overlay 挂载点为
+      #    /data/docker/overlay2/...），不是默认的 /var/lib/docker。
+      #    挂错路径 cAdvisor 会起来但采不到任何容器指标。
+      #    核对命令：docker info | grep -i "docker root dir"
+      - /data/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    # 注意：cAdvisor 只由 Prometheus 走 Docker 内部网络抓取（cadvisor:8080），
+    # 不发布到宿主机端口（原 127.0.0.1:18080 会与宿主 192.168.1.3:18080 的 Jenkins 混淆，且无实际用途）
+    networks: [monitoring]
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Redis exporter（S2 启用；部署在这里而不是 SERVER1，避免在业务机新开无认证端口）
+  # 密码走文件，禁止命令行明文（G-04）
+  # ---------------------------------------------------------------------------
+  # redis-exporter:
+  #   image: oliver006/redis_exporter:v1.62.0
+  #   container_name: redis-exporter
+  #   restart: always
+  #   command:
+  #     - --redis.addr=redis://192.168.1.2:6379
+  #     - --redis.password-file=/etc/redis_exporter/pw
+  #   volumes:
+  #     - ./secrets/redis_password:/etc/redis_exporter/pw:ro
+  #   ports:
+  #     - "127.0.0.1:9121:9121"
+  #   networks: [monitoring]
+  #   mem_limit: 128m
+
+  # ---------------------------------------------------------------------------
+  # 阶段一（2026-12-20）：原 nginx 容器已移除；管理入口 9091 由宿主机 OpenResty 提供
+  # 配置与安装：deploy/openresty/install-s3-ui.sh + templates/openresty-s3-ui-9091.conf.tpl
+  # /opt/monitoring/nginx/.htpasswd 仍由 install.sh 生成，迁移到 /etc/monitoring-openresty/htpasswd
+  # ---------------------------------------------------------------------------
+
+networks:
+  monitoring:
+    driver: bridge
+    name: monitoring
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
+          gateway: 172.31.240.1
+
+# =============================================================================
+# Secrets：容器内挂到 /run/secrets/<name>（只读）
+# 由 install.sh 从 .env 生成，权限 600，且已在 .gitignore 中排除
+# =============================================================================
+secrets:
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password

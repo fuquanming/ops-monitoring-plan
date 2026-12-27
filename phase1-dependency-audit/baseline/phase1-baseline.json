@@ -1,0 +1,391 @@
+{
+  "schema_version": 1,
+  "description": "phase1 源码资产初始快照；用于检测文件新增、删除和内容变化。",
+  "file_count": 96,
+  "files": {
+    "README.md": {
+      "size": 7337,
+      "sha256": "7a207f373d493c032e9c6fcec79bd2a630ea49300a56fe63f78403f663c18a8f"
+    },
+    "deploy/certs/cert-expiry-textfile.sh": {
+      "size": 1982,
+      "sha256": "4de6ef21b59a47b67de93a697df91a47c24ccfe12b56c8e36dae8cea7eca8cd1"
+    },
+    "deploy/certs/init-ca.sh": {
+      "size": 1128,
+      "sha256": "181211e3ce65aa74f72635a424e6e5ffe0d705d62fa93d184809be935a6ea929"
+    },
+    "deploy/certs/issue-client.sh": {
+      "size": 1728,
+      "sha256": "c9a4dc772f3df82f2cc01d52990a1196da4833a5d052f0f2b4ec40b0a5154819"
+    },
+    "deploy/certs/issue-server.sh": {
+      "size": 2095,
+      "sha256": "0aeee6e4a7f75af9e57b684790c4d4861f8d44056271e2718db6133527ed69e7"
+    },
+    "deploy/common/evidence.sh": {
+      "size": 1463,
+      "sha256": "4be868a5c7688817ab4e79b961ff62026413970abdead83e91cf0a6c7c523c34"
+    },
+    "deploy/common/lib.sh": {
+      "size": 10515,
+      "sha256": "6fc7c433886781277075e888dd702bf0eb2019f398fc5c3b828775d1b36ebcfb"
+    },
+    "deploy/common/load-config.sh": {
+      "size": 7724,
+      "sha256": "9820bf3e1870083bd7a066e9aa00a33427a78c5dc44e251c2868785445c5a1d6"
+    },
+    "deploy/common/manifest.sh": {
+      "size": 2609,
+      "sha256": "f15c1c1816b46bf612d706dcf82a510a6fe9703b2dd313ba5567ed349e62cd81"
+    },
+    "deploy/common/paths.sh": {
+      "size": 2571,
+      "sha256": "4446f502cdf2a0b041319186cd4dca6c96a6279c59dc2c926c34d8657bbf0da6"
+    },
+    "deploy/install/clean.sh": {
+      "size": 5753,
+      "sha256": "76ed71c7b3c2305b4363d25acd34d3727c9b394b5a25ecd930e149f0f728de2b"
+    },
+    "deploy/install/exporters/common/artifact.sh": {
+      "size": 3600,
+      "sha256": "5ba3587318f58f3aab8169689b4263234c1b49a91c7b330da1e00134ceea2b3a"
+    },
+    "deploy/install/exporters/common/backup.sh": {
+      "size": 5390,
+      "sha256": "8d67992ec67ea67e2b24e3695b85656fba5a26d7a31f8a622a8cc864897a9c6e"
+    },
+    "deploy/install/exporters/common/preflight.sh": {
+      "size": 4866,
+      "sha256": "e96e331cc8c8ad72b39b6832cbd1f53c14cd43b8fac9a6251364c421f3d55772"
+    },
+    "deploy/install/exporters/common/security.sh": {
+      "size": 3622,
+      "sha256": "aa261e2485a7a6e364ad4cce7d8972d248cd82a2332ce2137ab7726dba37613e"
+    },
+    "deploy/install/exporters/common/systemd.sh": {
+      "size": 1151,
+      "sha256": "e153fed2223b04a39cecfe99d6e0d3eb89619dfdc9d7f02e0c568985fc49be25"
+    },
+    "deploy/install/exporters/redis/install.sh": {
+      "size": 2766,
+      "sha256": "20828fb63fe1bd2e6c49e27bac4fc2aab74ceab16add6d1193bb6a6545e68d3c"
+    },
+    "deploy/install/exporters/redis/module.conf": {
+      "size": 1192,
+      "sha256": "583a7f27c437d45a1536e5f2d40e41495a601d1a4da67f09c40b6600fa64e2a8"
+    },
+    "deploy/install/exporters/redis/redis_exporter.env.tpl": {
+      "size": 120,
+      "sha256": "8e0b97c759ae35420b5ab81e8d9d9949664cd3be1f734a34dc89082de34cf9c1"
+    },
+    "deploy/install/exporters/redis/redis_exporter.service.tpl": {
+      "size": 467,
+      "sha256": "c9834f2a8f0679dc20653cd24f9577c3282c6a7b31c046ed4a6fe29f6c9b0ffc"
+    },
+    "deploy/install/exporters/redis/uninstall.sh": {
+      "size": 248,
+      "sha256": "f916baed4bd104e9e297d13c06fa9574c785dfe73852a8d8272a7578fe8ce360"
+    },
+    "deploy/install/exporters/redis/verify.sh": {
+      "size": 1507,
+      "sha256": "80043257d480c647088d0e8de8f4d171141b95773a1a062c36f000c46444a848"
+    },
+    "deploy/install/install-agent.sh": {
+      "size": 6960,
+      "sha256": "eaf6486fa4ad72f0609b6a1f6d0dec81445c73241008af5b67ca616acc6bca13"
+    },
+    "deploy/install/install-certs.sh": {
+      "size": 9186,
+      "sha256": "06e7eb00ad1b9b4b2db2db53123d8a3ec536252278c4fccd87b6d8d520c4538d"
+    },
+    "deploy/install/install-exporter.sh": {
+      "size": 14639,
+      "sha256": "02da026c3f977e841af941c4e33526c32091831c8bff4506c604c2b1d7f62dc1"
+    },
+    "deploy/install/install-gateway.sh": {
+      "size": 9273,
+      "sha256": "747d49bbe54e54bcfdc50c08392fe9565b344534d3d326b589b11756a62f017c"
+    },
+    "deploy/install/install-monitor-stack.sh": {
+      "size": 13962,
+      "sha256": "7caf05db9fc00d9686b27fa428bcc5d47d9482b712f461934c7bd7ef08e3089b"
+    },
+    "deploy/install/install-probe.sh": {
+      "size": 2688,
+      "sha256": "135457e78fb13652d2e8a676689a536d46fcb5f29b919a0189bf13e12108de63"
+    },
+    "deploy/install/install-ui.sh": {
+      "size": 6397,
+      "sha256": "b1aab4a5ef0d1dfaa257b7ba4d4b060db86af14bfcbb5738d8ae0790cfdf8ce4"
+    },
+    "deploy/inventory/hosts.tsv.example": {
+      "size": 640,
+      "sha256": "74544bd2a2dc66ecfa0d828be53020646ce37ed7185882b9b2701e274f5fe4aa"
+    },
+    "deploy/inventory/jvm.tsv.example": {
+      "size": 968,
+      "sha256": "21b791be91740c284f0533b89b58af12101d683095fdddd3f6e53a0b423eaf97"
+    },
+    "deploy/inventory/middleware.tsv.example": {
+      "size": 1225,
+      "sha256": "3bdcdecdf2351fcbcdb9695b6655c60a73a84b26ec8e068609ee8c437a6f4929"
+    },
+    "deploy/inventory/prod.env.example": {
+      "size": 1497,
+      "sha256": "154aecb4bfa48abf39f899a4feae57c2b85c7be25c9602494e26c546139b32ef"
+    },
+    "deploy/inventory/services.tsv.example": {
+      "size": 312,
+      "sha256": "5342783c76c668a3481e56f597c124acd3578810489b7bebd43729be96bd43c6"
+    },
+    "deploy/monitor/alertmanager.yml": {
+      "size": 3122,
+      "sha256": "f4a3c4ed0e98686e1516149663db68107d2f1db7f4997db978610559db64a795"
+    },
+    "deploy/monitor/alerts.yml": {
+      "size": 8525,
+      "sha256": "b04d9ae64a92f3cbff6898d0bb2022c911f249beb4a3784284c0a97feb997238"
+    },
+    "deploy/monitor/blackbox.yml": {
+      "size": 1308,
+      "sha256": "fa37cc1cd4c17440d6e318508dc0c9c560c15bf512f99f7d36629e4e75f76e81"
+    },
+    "deploy/monitor/dingtalk-config.yml.tpl": {
+      "size": 1834,
+      "sha256": "8fe4af76d7ddfbaf4c33ac65b6ca5e10a79e68273aeb8a30599c28819f882078"
+    },
+    "deploy/monitor/docker-compose.yml": {
+      "size": 5633,
+      "sha256": "2bcb2e4c9d8fb3b064023d1c9821de4e592d9171a0b152f11516f2d7cf128fd0"
+    },
+    "deploy/monitor/grafana/dashboards/hosts.json": {
+      "size": 8412,
+      "sha256": "f3d2002124970548f42b1ae1688b85e304d4080c149579fb95fccca7a01ed146"
+    },
+    "deploy/monitor/grafana/dashboards/jvm.json": {
+      "size": 24284,
+      "sha256": "b8b2bd6ba0beb267e77424794f87119f8cb6046353af7c8b62b045040d655b5f"
+    },
+    "deploy/monitor/grafana/dashboards/middleware-nacos.json": {
+      "size": 9627,
+      "sha256": "7d840a604ef98fc5a5c3cf068d8c1ab23973a081a1f53b8fd48bf5f109110a34"
+    },
+    "deploy/monitor/grafana/dashboards/middleware-rabbitmq.json": {
+      "size": 11531,
+      "sha256": "695e18ddc467eb1a50a7991f85b5d2c5baf4f93aebc9e93b03806dc72ba326ec"
+    },
+    "deploy/monitor/grafana/dashboards/middleware-redis.json": {
+      "size": 12748,
+      "sha256": "0bea1a6b177f035ed7d0b7731f2bf80088f07f826fd45e9807162903e78f9f46"
+    },
+    "deploy/monitor/grafana/dashboards/middleware-xxl-job.json": {
+      "size": 9661,
+      "sha256": "185db9996112913fc3f5ef896b08e3b4f7bb7b86f750bd9b3631ca7f37a04bc4"
+    },
+    "deploy/monitor/grafana/dashboards/middleware.json": {
+      "size": 16386,
+      "sha256": "900b627d058f67f210e18cc8dd15ba8006d11570a743d13a1b6eaecd58ba06b8"
+    },
+    "deploy/monitor/grafana/dashboards/overview.json": {
+      "size": 3601,
+      "sha256": "0562b2f007092e1033f643ff85ad6f0b5b0b817a23f12b2dfb9e47c0315993b7"
+    },
+    "deploy/monitor/grafana/provisioning/dashboards/default.yml": {
+      "size": 497,
+      "sha256": "f39c926771980e718881df353491964b3bc3d94eb411e1086f281486b46ac363"
+    },
+    "deploy/monitor/grafana/provisioning/datasources/prometheus.yml": {
+      "size": 412,
+      "sha256": "4e4dd7d6ec976b4c4d60a9236bfc77ee37c2de3126b486a464c24edabbcab9fc"
+    },
+    "deploy/monitor/rules/jvm.yml": {
+      "size": 5109,
+      "sha256": "e92061f46093b89954d617339adf9abdafb25aee3f2c035bf15e6e5a3b941b1d"
+    },
+    "deploy/monitor/rules/middleware.yml": {
+      "size": 1868,
+      "sha256": "24931a0e9e61394a958d7e20ba64e2bcbf00fae722f73ca2a9adc8adf91f95e1"
+    },
+    "deploy/ops/backup.sh": {
+      "size": 1517,
+      "sha256": "9554e69b693c5d59c2d0009fa7524950128f3c7159cb8e8b8d93909c574723e7"
+    },
+    "deploy/ops/verify.sh": {
+      "size": 32321,
+      "sha256": "81ea55e6da1be120994fc17f91c3187525bf755866f9ff29bc669b004d7dbd13"
+    },
+    "deploy/probe/probe-monitoring.sh": {
+      "size": 5451,
+      "sha256": "d2b18680b76614b0f36c5ba3aa72be86a40fa3468a511d6bbaf1afb40d8a65c1"
+    },
+    "deploy/render/render-config.sh": {
+      "size": 47645,
+      "sha256": "ad4fe687b188691953d8f8bffddcef63d21d3931dc0ee9c1bf34077ab55bdb30"
+    },
+    "deploy/render/templates/gateway-9443.conf.tpl": {
+      "size": 2105,
+      "sha256": "2aa0274021f24e599f6402fea531f29945d9f3d6f537b0e0979a1808dbbd2d0f"
+    },
+    "deploy/render/templates/node_exporter.service.tpl": {
+      "size": 517,
+      "sha256": "85defdab5cbd3e9820966b235e5391c62d0e44a3f9fc7f33df947dcdabaa64b4"
+    },
+    "deploy/render/templates/prometheus.yml.tpl": {
+      "size": 3458,
+      "sha256": "6ac1f9dab274429a2387c70e48cb1438d724d1f68e462d7995ad24985f0150c4"
+    },
+    "deploy/render/templates/route-jvm.conf.tpl": {
+      "size": 784,
+      "sha256": "5f7cf064c107eddec1c1a436b705cb9e662a8a7973a38ab30111eb405d5f3942"
+    },
+    "deploy/render/templates/route-middleware-health.conf.tpl": {
+      "size": 432,
+      "sha256": "c1025d90346208603b1a741b78b25458b710939f3e43ea396bd87b71a23509d8"
+    },
+    "deploy/render/templates/route-middleware.conf.tpl": {
+      "size": 444,
+      "sha256": "940bf35f74e39e364fb5694c26c5f5598c03f26e14cf12a52ea042d72c2a2033"
+    },
+    "deploy/render/templates/s3-ui-9091.conf.tpl": {
+      "size": 2941,
+      "sha256": "98c7a25fe64c9deeb37f301539ac0567baf264c755578e7c7933691d3554fb4c"
+    },
+    "deploy/uninstall/uninstall-core.sh": {
+      "size": 29681,
+      "sha256": "8dae6c0c18cf817044984ac00a0adde7465633f15636345e4a51b1632c883633"
+    },
+    "docs/00-小白总览与架构.md": {
+      "size": 5787,
+      "sha256": "54582ee7b8c45747848bb5d43aa99c4a3b6b39993fa8fcf1209cbe6c0d84387b"
+    },
+    "docs/01-安装流程与必须文件清单.md": {
+      "size": 14324,
+      "sha256": "55b02f24b8bd449a2adfa20c1cdce3d9d7fc3545a44890a99fd20ff61cf5beb5"
+    },
+    "docs/02-清理安装文件说明.md": {
+      "size": 2201,
+      "sha256": "d75bdd71ce068e998906dedf953189f7f0bdec98e56dc3d47de98521cf1cfd03"
+    },
+    "docs/03-卸载与残留校验.md": {
+      "size": 4233,
+      "sha256": "525c2631d78238a9d7441dcededebfb3e47a8aafdc5946dbec572157afc67174"
+    },
+    "docs/04-动态调整操作手册.md": {
+      "size": 26427,
+      "sha256": "2fe55224c4e6407414fb3fdd4bfe386edee356537d43b9c142de724f5edce974"
+    },
+    "docs/05-端口与防火墙清单.md": {
+      "size": 3822,
+      "sha256": "fc27bfdd40a7440d13791fb0e7612e43f5ea78827341a39e21deec7d86564f83"
+    },
+    "docs/06-异常定位与证据速查.md": {
+      "size": 15074,
+      "sha256": "050b5d88d27998b30fba74277ec299462eef887a1b0e48530df15fcad60752a0"
+    },
+    "docs/07-验收测试计划.md": {
+      "size": 17005,
+      "sha256": "532ef6186be361254289f105a35084a343f3c9fbaaf38b81fe35b1e9ca909808"
+    },
+    "docs/08-后续强化-方案C与授权体系.md": {
+      "size": 2761,
+      "sha256": "285e60c5cc2f206b08bbf4398f7fd1c081e81954ffe9131464d0428a2e965ed6"
+    },
+    "docs/09-安全与运维强化基线.md": {
+      "size": 8067,
+      "sha256": "757c7deea1a3c387f61e4403dd5c3eb3dc12e0ee014bfe36dfbfe8baaa42f12d"
+    },
+    "docs/10-阶段二-JVM监控.md": {
+      "size": 118771,
+      "sha256": "41463b17b06148f375a73e5c8b4f2d9db2030792b41556080312d145442b1087"
+    },
+    "docs/11-阶段三-中间件监控需求分析.md": {
+      "size": 69732,
+      "sha256": "24894907a7bf191929acc0e61454086ed2b6dfc7a9a808e3c88246e4bc2392c8"
+    },
+    "docs/12-阶段三-中间件监控方案.md": {
+      "size": 80980,
+      "sha256": "57d0a15b0bcf44f61a628b39114f804a9359a6d92bc337520fb2ea5c10f74bef"
+    },
+    "docs/diagrams/01-architecture.mmd": {
+      "size": 1303,
+      "sha256": "0b8a9165fbd44b513539fbe8cd3218672018f5c87662fdf22c0a26d0c450ccf9"
+    },
+    "docs/diagrams/01-architecture.png": {
+      "size": 31069,
+      "sha256": "c8a7504e44cbbe2c986d8b56463345110938d76eeab2e7b121fc8125e2453b4b"
+    },
+    "docs/diagrams/02-install-flow.mmd": {
+      "size": 1879,
+      "sha256": "2e3fd3ddb65c16dea28a037d5a9855004c32f09c4e7801cfb1a64e8c165538c6"
+    },
+    "docs/diagrams/02-install-flow.png": {
+      "size": 126293,
+      "sha256": "e8fc3bb86f02db783cf3ceb487167ef68830845b81d161fd6f5c76b376479034"
+    },
+    "docs/diagrams/03-install-sequence.mmd": {
+      "size": 1192,
+      "sha256": "5acc5f9e97011d2d3f838ee94a0ec9aee7210f0fc44b767c0b84be9e32a79a90"
+    },
+    "docs/diagrams/03-install-sequence.png": {
+      "size": 47379,
+      "sha256": "c440cb7c5b298a6740480cb634b6537d8b9478cb1109f794ca4621821df0fbd2"
+    },
+    "docs/diagrams/04-uninstall-flow.mmd": {
+      "size": 1223,
+      "sha256": "fa2fb0867da27ffc05043ed64b223e9999b7444474a8006e190977e43c11fc7d"
+    },
+    "docs/diagrams/04-uninstall-flow.png": {
+      "size": 115544,
+      "sha256": "be73ba9b437fdee95d98a626762316ca75aff5d871c969bda9f6ec9477eb53da"
+    },
+    "docs/diagrams/05-dynamic-adjust.mmd": {
+      "size": 1159,
+      "sha256": "1b19e1395e9f53082bbfea16a9b45f79d47511397578fe44f9aa2c4e469466e2"
+    },
+    "docs/diagrams/05-dynamic-adjust.png": {
+      "size": 30779,
+      "sha256": "6308152ab229425e8443c263caee4e249ad272f98416843ed711e8de7c1d9e3b"
+    },
+    "docs/diagrams/06-architecture-full.png": {
+      "size": 110077,
+      "sha256": "579f292a4540e351f2159b70500090bb783e05ab33602e604f31f9e762ea526e"
+    },
+    "docs/diagrams/07-business-call.png": {
+      "size": 58381,
+      "sha256": "8db3d2dfd2067f45dbc4e531a8c17533a888cd53ebcc11f0206eba6b2b95db5d"
+    },
+    "docs/diagrams/08-jvm-add-sync-sequence.png": {
+      "size": 64469,
+      "sha256": "8b6333cdec295312637410b94b98e0f1b2ad863ac2f6b00d4924742e79f65eb6"
+    },
+    "docs/diagrams/09-install-flow.png": {
+      "size": 88272,
+      "sha256": "4fa6c94e2659a158577b195ddd52851df5f6b31bcd316f8184822c9100c9583f"
+    },
+    "docs/diagrams/10-security-boundary.png": {
+      "size": 55677,
+      "sha256": "3d2a371db9ddb36dfdb741ce1219339399fce745d5499147d500ac0eb0b38271"
+    },
+    "install.sh": {
+      "size": 17566,
+      "sha256": "358c9260121ddca7892cef8213ff52ddd7c57d44258448a914500e9993495543"
+    },
+    "jvm-batch-add.sh": {
+      "size": 15505,
+      "sha256": "d27342b6fbe0528cc9e9873b96159370a3c816aa93b998ffeb0e81a8eb013226"
+    },
+    "monitoring-ctl.sh": {
+      "size": 112827,
+      "sha256": "15ead83f8fa4f54700b3039105f3d28af366c7856739d04a79167bfee49c4ddb"
+    },
+    "pack.sh": {
+      "size": 1392,
+      "sha256": "724974501f2d5bd47ab2379fb8817252cc7a2a709315190253e5a040430e1d90"
+    },
+    "uninstall.sh": {
+      "size": 879,
+      "sha256": "98e89c11bbc43f2c9a0475c50e53ff873ae712a7f9bd8303ea249d64d867ce83"
+    }
+  }
+}

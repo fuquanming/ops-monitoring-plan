@@ -1,0 +1,33 @@
+# =============================================================================
+# 阶段三 中间件告警规则
+# 部署位置：/opt/monitoring/etc/prometheus/rules/middleware.yml（受管规则）
+# 说明：
+#   1. 可用性告警：MiddlewareTargetDown（P1，抓取失败）、MiddlewareHealthFail（P2，健康探测失败）
+#   2. 不使用 absent()，全部中间件合法下线后不持续误报
+#   3. 组件性能/容量告警待 14 天基线后按实际指标启用（另加受管规则文件）
+# =============================================================================
+
+groups:
+  - name: middleware-availability
+    rules:
+      - alert: MiddlewareTargetDown
+        expr: up{job="middleware"} == 0
+        for: 2m
+        labels:
+          severity: P1
+        annotations:
+          summary: "中间件 {{ $labels.name }}（{{ $labels.host }} / {{ $labels.component }}）指标抓取失败"
+          impact: "Prometheus 无法抓取该中间件指标，容量与故障判断失真"
+          action: "1) 检查目标机 OpenResty 9443 路由 middleware-<name>.conf 与 upstream_path/upstream_host 2) 检查 Exporter/中间件指标端点本机可访问性 3) 查看 Prometheus targets 与目标机 OpenResty 9443 日志"
+          owner: "运维"
+
+      - alert: MiddlewareHealthFail
+        expr: probe_success{job="middleware-health"} == 0
+        for: 2m
+        labels:
+          severity: P2
+        annotations:
+          summary: "中间件 {{ $labels.name }}（{{ $labels.host }} / {{ $labels.component }}）健康检查失败"
+          impact: "中间件健康端点返回非预期状态或经 9443 健康路由不可达"
+          action: "1) 检查目标机 9443 /health/mw/<name> 与 upstream health_path 2) 查看 Blackbox 探测结果与目标机 OpenResty 日志 3) 检查中间件自身健康状态"
+          owner: "运维"

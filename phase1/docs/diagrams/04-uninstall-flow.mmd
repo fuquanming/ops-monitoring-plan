@@ -1,0 +1,17 @@
+flowchart TD
+  A["上传 phase1/；sudo bash uninstall.sh"] --> B["校验根目录与 manifest<br/>（缺失/为空/截断/越界 → 拒绝卸载）"]
+  B --> C{"证书机有 CA？"}
+  C -->|"是"| D["询问：是否同时删除 CA？<br/>默认保留 N；--purge-ca 才删"]
+  C -->|"否"| E["确认卸载"]
+  D --> E
+  E --> F["1) compose down + 删 manifest 记录的镜像/网络"]
+  F --> G["2) 停用/删 systemd 单元与符号链接<br/>cron/OpenResty conf 链接 → reload OpenResty"]
+  G --> H["3) 删系统用户/组 node_exporter（仅记录过的）"]
+  H --> I["4) 按记录删 ufw 规则（格式校验，失败中止）"]
+  I --> J["5) 按记录删 nat POSTROUTING 排除规则"]
+  J --> K["6) 按 manifest 删 /opt/monitoring 下文件/目录<br/>state/ 最后删；--keep-data/--keep-backups/--keep-certs 例外"]
+  K --> L["7) 删 /root 与 /tmp 下 phase1 临时文件"]
+  L --> M["8) 残留检查：根目录/链接/用户/组/ufw/nat/镜像/网络/systemd/reload<br/>缺工具或失败按 fail-closed 计入残留；旧版路径只提示"]
+  M --> N{"残留=0？"}
+  N -->|"是"| O["完成（输出 /tmp 日志与证据路径）"]
+  N -->|"否"| P["列出残留项，退出码 1，按提示处理"]

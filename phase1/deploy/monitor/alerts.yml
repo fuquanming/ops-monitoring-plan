@@ -1,0 +1,183 @@
+# =============================================================================
+# 告警规则 · 分两类（对应 READINESS §3-④ 的取舍）
+# =============================================================================
+# 组 1  hard      → S0 上线即生效。都是"与基線无关、不需要标定阈值"的确定性故障
+# 组 2  baseline  → recording rules，只记录不告警。跑满 14 天后再据此定阈值（S4）
+#
+# 为什么这么分：S4 要求"影子模式 14 天后定阈值"，但 S0 上线若不出任何告警
+# 等于装了不看。区分点在于"该现象是否与业务基线有关"——
+#   进程死没死 = 客观事实，可以立刻告警；
+#   CPU 到 85% 算不算事 = 取决于业务，必须看基线。
+# =============================================================================
+
+groups:
+  # ===========================================================================
+  # 组 1 · 硬阈值告警（S0 即生效）
+  # ===========================================================================
+  - name: hard
+    rules:
+      # ---- 主机 ----
+      - alert: NodeDown
+        expr: up{job="node"} == 0
+        for: 1m
+        labels:
+          severity: P0
+        annotations:
+          summary: "主机 {{ $labels.host }} ({{ $labels.instance }}) 不可达"
+          impact: "该机上全部服务与采集中断{{ if eq $labels.role \"host\" }}；注意此机承载业务/中间件服务{{ end }}"
+          action: "1) ping 该机 2) 检查是否整机宕/网络断 3) 若是 SERVER1，立即通知业务方并启动应急"
+          owner: "运维"
+
+      - alert: DiskFull
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay",mountpoint="/"}) < 0.05
+        for: 2m
+        labels:
+          severity: P0
+        annotations:
+          summary: "{{ $labels.host }} 根分区可用空间 <5%"
+          impact: "日志与临时文件将写失败，应用可能异常退出"
+          action: "1) df -h 确认 2) 清理旧日志/临时文件 3) 检查是否有异常大文件"
+          owner: "运维"
+
+      - alert: DiskWillFillIn4h
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"}[4h], 4*3600) < 0
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 预计 4 小时内写满"
+          impact: "按当前增速将耗尽磁盘；常见于日志级别被改成 debug"
+          action: "1) du -sh 找增长最快的目录 2) 检查 logback 级别与 ELK 索引 3) 必要时临时清理"
+          owner: "运维"
+
+      - alert: ClockDrift
+        expr: abs(node_timex_offset_seconds) > 1
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 时钟偏移 {{ $value }}s"
+          impact: "跨机日志与指标无法对齐，告警关联失效"
+          action: "1) systemctl status chrony 2) chronyc sources 3) 校正后观察 10 分钟"
+          owner: "运维"
+
+      # inode 耗尽：17 个应用写日志的机器上，它比磁盘满更早发生
+      - alert: InodeLow
+        expr: (node_filesystem_files_free{fstype!~"tmpfs|overlay",mountpoint="/"} / node_filesystem_files{fstype!~"tmpfs|overlay",mountpoint="/"}) < 0.15
+        for: 5m
+        labels:
+          severity: P2
+        annotations:
+          summary: "{{ $labels.host }} inode 可用 <15%"
+          impact: "无法创建新文件，日志与上传会失败，但 df -h 看起来还有空间"
+          action: "1) df -i 确认 2) 找小文件多的目录 3) 清理过期日志/临时文件"
+          owner: "运维"
+
+      - alert: FdExhaust
+        expr: node_filefd_allocated / node_filefd_maximum > 0.85
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 文件句柄使用 >85%"
+          impact: "10 个 JVM 同机，句柄耗尽会直接报 Too many open files，服务假死"
+          action: "1) lsof | wc -l 看占用 2) 检查 limits.conf 与进程实际 limit 3) 排查句柄泄漏"
+          owner: "运维"
+
+      # 内存余量：128GB 下正常不会低，留这条是为了防泄漏与防页缓存被挤空
+      - alert: MemLow
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.10
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "{{ $labels.host }} 可用内存 <10%"
+          impact: "页缓存被挤空会导致磁盘读放大、RT 抖动；继续恶化可能触发 OOM"
+          action: "1) free -g 与 top 看谁在涨 2) 检查 JVM 堆是否被调大 3) 确认无内存泄漏"
+          owner: "运维"
+
+      # 异常静默：依赖 prometheus.yml 的 alertmanager job（已添加）
+      - alert: SuspiciousSilence
+        expr: alertmanager_silences{state="active"} > 5
+        for: 10m
+        labels:
+          severity: P2
+        annotations:
+          summary: "存在 {{ $value }} 条活跃静默"
+          impact: "大量静默可能掩盖真实故障，也可能是入侵者在压制告警（SECURITY G-02）"
+          action: "1) 打开 /alertmanager/ 核对静默来源与创建人 2) 确认是否计划内维护 3) 非计划则立即删除并排查"
+          owner: "运维"
+
+      # ---- 采集自身 ----
+      - alert: BlackboxDown
+        expr: up{job="blackbox"} == 0
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "blackbox 采集器不可用（阶段一监控栈自身）"
+          impact: "后续阶段二/三若使用 blackbox 探测，探测结果将失真"
+          action: "1) docker ps 看 blackbox 容器 2) 重启并确认 targets 恢复"
+          owner: "运维"
+
+      - alert: NodeTargetsMissing
+        expr: absent(up{job="node"})
+        for: 5m
+        labels:
+          severity: P1
+        annotations:
+          summary: "主机指标完全消失"
+          impact: "Prometheus 可能配置损坏或全部 target 失联"
+          action: "1) 检查 Prometheus 是否在跑 2) 打开 /targets 页面对账"
+          owner: "运维"
+
+      # ---- 阶段一：监控栈自身 + 证书 ----
+      - alert: MonitorComponentDown
+        expr: up{job=~"prometheus|alertmanager|grafana|cadvisor"} == 0
+        for: 3m
+        labels:
+          severity: P1
+        annotations:
+          summary: "监控组件 {{ $labels.job }} 采集失败（{{ $labels.instance }}）"
+          impact: "监控自身能力受损，可能漏报或无法查看"
+          action: "1) 在 SERVER3 执行 docker compose ps 2) 检查对应容器日志/端口 3) 确认 /metrics 可访问"
+          owner: "运维"
+
+      - alert: InternalCertExpiringSoon
+        expr: (monitoring_tls_cert_expiry_timestamp_seconds - time()) < 30*24*3600
+        for: 10m
+        labels:
+          severity: P1
+        annotations:
+          summary: "内部证书 {{ $labels.cert }}（{{ $labels.host }}）将在 30 天内到期"
+          impact: "证书过期会导致 9443 采集失败或管理入口不可用"
+          action: "1) 用 deploy/certs 重新签发并替换 2) openresty -t 后 reload 3) 重启 Prometheus 验证"
+          owner: "运维"
+
+  # ===========================================================================
+  # 组 2 · 容量基线采集（只记录，不告警）—— 14 天后据此定阈值（S4）
+  # 用 recording rules 而不是 alerting rules：既不打扰人，又能积累真实基线
+  # ===========================================================================
+  - name: baseline
+    rules:
+      - record: host:cpu_usage:ratio
+        expr: 1 - avg by (host) (rate(node_cpu_seconds_total{mode="idle"}[5m]))
+
+      - record: host:mem_avail:ratio
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes
+
+      - record: host:disk_used:ratio
+        expr: 1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay",mountpoint="/"})
+
+      - record: host:load_per_core
+        expr: node_load1 / on(host) count by (host) (node_cpu_seconds_total{mode="idle"})
+
+      - record: host:context_switch:rate
+        expr: rate(node_context_switches_total[5m])
+
+      - record: host:fd_used:ratio
+        expr: node_filefd_allocated / node_filefd_maximum
+
+      - record: host:swap_io:rate
+        expr: rate(node_vmstat_pswpin[5m]) + rate(node_vmstat_pswpout[5m])

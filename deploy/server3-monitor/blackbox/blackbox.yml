@@ -1,0 +1,22 @@
+# blackbox_exporter 探测模块定义
+# 挂载到容器 /etc/blackbox_exporter/config.yml
+modules:
+  # 用于 /actuator/health、证书探测
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http:
+      valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+      valid_status_codes: [200, 204]
+      method: GET
+      follow_redirects: true
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: false
+
+  # 用于应用端口、RDS 3306、MT5、MinIO 等纯端口连通性
+  tcp_connect:
+    prober: tcp
+    timeout: 5s
+    tcp:
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: false

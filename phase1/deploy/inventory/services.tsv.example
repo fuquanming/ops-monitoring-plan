@@ -1,0 +1,3 @@
+# blackbox/服务探测清单（阶段三/按需启用；阶段一默认不配置旧 blackbox 探测）
+# 列：job(blackbox-tcp|blackbox-http|blackbox-cert)  name  target  host  enabled
+# 需要时按阶段三模块新增行并设置 enabled=true；阶段一默认保持无数据行（避免误报/空面板）

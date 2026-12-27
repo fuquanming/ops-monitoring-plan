@@ -1,0 +1,25 @@
+flowchart TD
+  A["上传 phase1/ 到服务器（如 /tmp/phase1）<br/>sudo bash install.sh"] --> B{"角色？"}
+  B -->|"ca 证书机"| C["生成 CA /opt/monitoring/ca<br/>按 hosts.tsv 签发证书包<br/>/opt/monitoring/ca/out/bundles/phase1-certs-*.tar.gz"]
+  C --> C1["复制证书包到各主机 /root/"]
+  B -->|"host / monitor"| D["预检：root/依赖/旧版残留（不静默）"]
+  D --> E["创建 /opt/monitoring 目录<br/>复制 inventory + prod.env(600)"]
+  E --> F["1) 部署证书（校验 CN/SAN/CA）→ tls/"]
+  F --> G["2) 安装 node_exporter → runtime/<br/>+ systemd/cron 锚点 + 证书到期 cron"]
+  G --> I{"monitor？"}
+  I -->|"是"| J["3) 监控栈：secrets + 渲染 targets/路由<br/>+ docker compose up -d（创建 Docker 网络）+ 安全基线检查"]
+  J --> K["4) 9443 网关 + nat 排除 systemd 单元"]
+  K --> K1["5) 生成监控主机自身模块路由（routes/*.conf）"]
+  K1 --> L["6) 9091 HTTPS 页面入口<br/>（htpasswd + 模板 + TLS + 401 自检）"]
+  I -->|"否"| H["3) 9443 网关 → etc/openresty/<br/>+ conf.d 符号链接 + openresty -t/reload"]
+  H --> H1["4) 生成本机模块路由（routes/*.conf，按 inventory）"]
+  L --> M["（server2 额外）安装外部探活（HTTPS + CA）"]
+  H1 --> M
+  M --> N["ufw 放行（询问/--apply-ufw，失败不静默）"]
+  N --> O["verify.sh 体检（[PASS]/[FAIL]+证据）<br/>安装当次跳过 node targets UP"]
+  O -->|"有 FAIL"| P["[失败] 打印原因/查哪里/证据文件<br/>退出码 1，修复后重跑"]
+  O -->|"全部通过"| Q["询问：清理上传安装包与临时文件？[Y/n]"]
+  Q -->|"Y（--clean）"| R["删除 /root 证书包/临时目录/上传包副本<br/>保留 /opt/monitoring 必须文件与 state/"]
+  Q -->|"N"| S["保留安装包；可事后 install.sh --clean"]
+  R --> T["安装完成：打印日志/证据/下一步"]
+  S --> T
