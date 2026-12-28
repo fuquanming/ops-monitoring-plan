@@ -1715,7 +1715,7 @@ else
 fi
 chmod 644 "$R_LINK/modules/exporter-framework/exporters/redis/module.conf"
 
-# R-32：四格（① module.conf 符号链接；② MODULE_DIR 末级链接；②′ 祖先链接）
+# R-32：四格（① module.conf 符号链接；①′ Manifest 放行集实体判定；② MODULE_DIR 末级链接；②′ 祖先链接）
 mkdir -p -- "$WORK/support-link"
 if symlink_supported "$WORK/support-link"; then
     # ①：module.conf 换成符号链接（指向同一 deploy 根内真实脚本）
@@ -1730,6 +1730,22 @@ if symlink_supported "$WORK/support-link"; then
     r_run "$R_LINK" 'registry_load; registry_resolve exporter install redis'
     r_rc 'R-32① 解析该单元 → 76' 76
     r_err_has 'R-32① 提示单元配置无效' '该单元配置无效：redis'
+
+    # ①′：同一夹具下，module.conf 为符号链接时 Manifest 放行集必须判该行无效
+    #     期望：stderr 有 [注意]「按无效跳过」；MANIFEST_ALLOW_UNITS 不含 redis_exporter.service
+    r_make_copy "$R_LINK"
+    write_registry_fixture "$R_LINK" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
+    mv -- "$R_LINK/modules/exporter-framework/exporters/redis/module.conf" \
+        "$R_LINK/modules/exporter-framework/exporters/redis/module.conf.real"
+    ln -s "$R_LINK/modules/exporter-framework/install-exporter.sh" \
+        "$R_LINK/modules/exporter-framework/exporters/redis/module.conf"
+    r_run "$R_LINK" 'source "$REGROOT/lib/lib.sh"
+source "$REGROOT/modules/exporter-framework/lib/manifest-validation.sh"
+manifest_allowlists_load >/dev/null
+if [[ -n "${MANIFEST_ALLOW_UNITS[redis_exporter.service]+x}" ]]; then echo ALLOWED; else echo BLOCKED; fi'
+    r_rc 'R-32①′ module.conf 是符号链接时放行集加载返回 0' 0
+    r_err_has 'R-32①′ 提示该行按无效跳过' '按无效跳过'
+    r_out_has 'R-32①′ redis_exporter.service 未进放行集' 'BLOCKED'
 
     # ②：MODULE_DIR 最后一级是符号链接 → 整表拒绝
     r_make_copy "$R_LINK"
@@ -1753,7 +1769,7 @@ if symlink_supported "$WORK/support-link"; then
     r_rc 'R-32②′ 解析该单元仍成功' 0
     r_out_has 'R-32②′ 解析结果含 redis' 'redis'
 else
-    skip "R-32①②②′ 本机不支持符号链接（symlink_supported 为假），无法取证；Linux 实机必须真跑（A10）"
+    skip "R-32①①′②②′ 本机不支持符号链接（symlink_supported 为假），无法取证；Linux 实机必须真跑（A10）"
 fi
 
 # ===========================================================================
