@@ -23,6 +23,7 @@ unset BASH_ENV 2>/dev/null || true
 
 PASS_COUNT=0
 FAIL_COUNT=0
+SKIP_COUNT=0
 TEST_WORKSPACE=""
 TEST_TMP_BASE="$TESTS_DIR/.tmp"
 
@@ -47,7 +48,9 @@ pass() {
     printf '  [PASS] %s\n' "$*"
 }
 
+# 跳过断言：必须打印原因（SKIP 不当 PASS 计，但要在 [RESULT] 里报数量）
 skip() {
+    SKIP_COUNT=$((SKIP_COUNT + 1))
     printf '  [SKIP] %s\n' "$*"
 }
 
@@ -171,10 +174,15 @@ disable_root_check_in_render() {
 }
 
 # 探测当前环境是否支持真实符号链接与可执行位（Windows Git Bash 通常不支持）
+# 探测该目录能否创建符号链接。
+# 为什么用带进程号的临时名并在成功后删除：早先固定用 <dir>/.symlink-test，
+# 第一次探测留下该链接后，同一目录的第二次探测会因「目标已存在」使 ln -s 失败，
+# 从而把「支持符号链接」误判成不支持（Linux 上表现为 D-15③/D-16 假 SKIP）。
 symlink_supported() {
-    local dir="$1"
-    printf 'x\n' > "$dir/.symlink-target"
-    if ln -s "$dir/.symlink-target" "$dir/.symlink-test" 2>/dev/null && [[ -L "$dir/.symlink-test" ]]; then
+    local dir="$1" probe="$1/.symlink-test.$$"
+    printf 'x\n' > "$dir/.symlink-target" 2>/dev/null || return 1
+    if ln -s "$dir/.symlink-target" "$probe" 2>/dev/null && [[ -L "$probe" ]]; then
+        rm -f -- "$probe" 2>/dev/null || true
         return 0
     fi
     return 1
@@ -218,38 +226,153 @@ prepare_exporter_test_copy() {
 #   - 禁用 root 检查（测试以普通用户运行；真实 root 检查由实机验收覆盖）；
 #   - Windows 无真实 symlink/-x 时，仅对临时副本做测试适配（不修改 phase2/deploy 源文件）；
 #   - 返回副本根目录路径（与 deploy/ 布局一致，COMMON_DIR=副本/lib）。
+# 断言某条 sed 补丁确实命中了目标文件
+#   $1=目标文件  $2=补丁后必须出现的字面量（取替换结果里的典型片段）
+#   为什么需要它：sed -i 匹配不到时仍返回 0，补丁会「静默失效」；
+#   失效后测试跑的是未削弱版本，MSYS 上表现为假红，排查时会误指向被测实现。
+#   未命中直接终止测试：这是测试夹具的问题，不是被测代码的问题。
+patch_must_hit() {
+    local file="$1" literal="$2"
+    if [[ -z "$file" || -z "$literal" ]]; then
+        printf '[失败] patch_must_hit 参数为空（file=<%s> literal=<%s>）\n' "$file" "$literal" >&2
+        exit 1
+    fi
+    if grep -Fq -- "$literal" "$file" 2>/dev/null; then
+        return 0
+    fi
+    printf '[失败] 补丁未命中，需更新 sed 规则：%s\n' "$file" >&2
+    printf '       期望出现：%s\n' "$literal" >&2
+    exit 1
+}
+
 prepare_phase2_test_copy() {
     local copy="$1" support_dir="$2"
     rm -rf "$copy"
     mkdir -p "$copy" "$support_dir"
     cp -a "$PHASE2_DIR/deploy/." "$copy/"
     sed -i 's/^need_root() {.*$/need_root() { :; }/' "$copy/lib/lib.sh"
+    patch_must_hit "$copy/lib/lib.sh" 'need_root() { :; }'
 
     if ! symlink_supported "$support_dir"; then
         # systemd.sh：用普通文件模拟 systemd 锚点
         sed -i 's|ln -sfn "$unit" "$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"|mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"|' \
             "$copy/modules/exporter-framework/exporters/common/systemd.sh"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/common/systemd.sh" 'mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit"'
         # security.sh：锚点用普通文件替代符号链接校验
         sed -i 's|if \[\[ ! -L "$anchor" \]\]; then|if [[ ! -f "$anchor" ]]; then|' \
             "$copy/modules/exporter-framework/exporters/common/security.sh"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/common/security.sh" 'if [[ ! -f "$anchor" ]]; then'
         sed -i 's#elif \[\[ "$(readlink "$anchor" 2>/dev/null || true)" != "$unit" \]\]; then#elif false; then#' \
             "$copy/modules/exporter-framework/exporters/common/security.sh"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/common/security.sh" 'elif false; then'
         # manifest-validation.sh：symlink 记录在 Windows fixture 下允许普通文件锚点
         sed -i 's#\[\[ -L "$path" \]\] || die "Manifest symlink 锚点不是符号链接：$path"#[[ -f "$path" || -L "$path" ]] || die "Manifest symlink 锚点不是符号链接：$path"#' \
             "$copy/modules/exporter-framework/lib/manifest-validation.sh"
+        patch_must_hit "$copy/modules/exporter-framework/lib/manifest-validation.sh" '[[ -f "$path" || -L "$path" ]] || die "Manifest symlink 锚点不是符号链接：$path"'
         sed -i 's#\[\[ "$(readlink "$path" 2>/dev/null || true)" == "$extra" \]\] || die "Manifest symlink 实际目标与记录不一致：$path"#true || die "Manifest symlink 实际目标与记录不一致：$path"#' \
             "$copy/modules/exporter-framework/lib/manifest-validation.sh"
+        patch_must_hit "$copy/modules/exporter-framework/lib/manifest-validation.sh" 'true || die "Manifest symlink 实际目标与记录不一致：$path"'
         sed -i 's#^[[:space:]]*\[\[ -L "\$expected_anchor" && .*#        [[ -f "$expected_anchor" || -L "$expected_anchor" ]] || die "本模块 systemd 锚点与 Manifest 不一致：$expected_anchor"#' \
             "$copy/modules/exporter-framework/lib/manifest-validation.sh"
-        # install-exporter.sh：锚点存在性检查（symlink 记录）与 readlink 精确匹配
-        sed -i 's#^[[:space:]]*\[\[ -L "\$expected_anchor" && .*#            [[ -f "$expected_anchor" || -L "$expected_anchor" ]] || die "本模块 systemd 锚点与 Manifest 不一致：$expected_anchor"#' \
-            "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/lib/manifest-validation.sh" '[[ -f "$expected_anchor" || -L "$expected_anchor" ]] || die "本模块 systemd 锚点与 Manifest 不一致：$expected_anchor"'
         # Windows fixture 用普通文件模拟锚点：卸载时记录目标、回滚用复制恢复
         sed -i 's#\[\[ -L "$symlink" \]\] && UNINSTALL_SYMLINK_TARGET="$(readlink "$symlink" 2>/dev/null || true)"#if [[ -L "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$(readlink "$symlink" 2>/dev/null || true)"; elif [[ -f "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$unit"; fi#' \
             "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'elif [[ -f "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$unit"; fi'
         sed -i 's#ln -sfn "$UNINSTALL_SYMLINK_TARGET" "$symlink" 2>/dev/null || errs="$errs restore-symlink"#mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$symlink" 2>/dev/null || errs="$errs restore-symlink"#' \
             "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'cp -f "$unit" "$symlink" 2>/dev/null || errs="$errs restore-symlink"'
     fi
+}
+
+# 写注册表夹具：覆盖 <deploy 副本根>/registry/modules.conf
+#   参数：$1=deploy 副本根（必填）；其余参数为记录行（每条一个参数，按顺序写入）
+#   为什么失败要立刻 exit：夹具写坏会让「注册表缺失/为空」被误当成被测逻辑的结果，
+#   整组用例会变成假绿，因此宁可当场终止测试。
+write_registry_fixture() {
+    local root="${1:-}"
+    local registry_file
+    shift || true
+    if [[ -z "$root" ]]; then
+        printf '[失败] write_registry_fixture 缺少 deploy 副本根参数\n' >&2
+        exit 1
+    fi
+    if [[ ! -d "$root" ]]; then
+        printf '[失败] write_registry_fixture 的 deploy 副本根不存在：%s\n' "$root" >&2
+        exit 1
+    fi
+    if [[ $# -eq 0 ]]; then
+        printf '[失败] write_registry_fixture 至少需要一条记录行\n' >&2
+        exit 1
+    fi
+    mkdir -p -- "$root/registry"
+    registry_file="$root/registry/modules.conf"
+    : > "$registry_file"
+    printf '%s\n' \
+        '# 测试注册表夹具（由 write_registry_fixture 生成）' \
+        '# 格式：MODULE_ID|MODULE_DIR|CLI_CMD|CLI_SUB|MODULE_CONF|ACTIONS|STATE' \
+        >> "$registry_file"
+    local row
+    for row in "$@"; do
+        printf '%s\n' "$row" >> "$registry_file"
+    done
+    printf '%s\n' "$registry_file"
+}
+
+# 造一个"另一模块"：<deploy 副本根>/modules/exporter-framework/exporters/another/
+#   用途：R-24（目录一致性）、R-28～R-31（注册表负向）、M-08b/M-14（放行集枚举）、
+#         T15（真实入口 install another 必须过 load_module）
+#   因此除 module.conf 外还要给齐 load_module 强制要求的文件与函数：
+#         install.sh（module_prompts/module_write_config/module_render_config/module_render_unit）、
+#         verify.sh（module_verify_extra）、两个模板文件、一份合法 resources.conf。
+#         少任何一个，T15 都会在 load_module 里以「模块缺少必需文件」失败，而不是验证注册表判定。
+make_another_module() {
+    local root="${1:-}"
+    local module_dir
+    if [[ -z "$root" ]]; then
+        printf '[失败] make_another_module 缺少 deploy 副本根参数\n' >&2
+        exit 1
+    fi
+    if [[ ! -d "$root/modules/exporter-framework/exporters" ]]; then
+        printf '[失败] make_another_module 的 exporters 目录不存在：%s\n' "$root/modules/exporter-framework/exporters" >&2
+        exit 1
+    fi
+    module_dir="$root/modules/exporter-framework/exporters/another"
+    mkdir -p -- "$module_dir"
+    cat > "$module_dir/module.conf" <<'ANOTHERCONF'
+# 测试专用模块元数据（make_another_module 生成；不参与任何真实安装）
+MODULE_ID="another"
+MODULE_TITLE="Another"
+EXPORTER_BIN="another_exporter"
+EXPORTER_VERSION="0.0.1"
+LISTEN_ADDR="127.0.0.1"
+LISTEN_PORT="9199"
+SERVICE_NAME="another_exporter"
+SERVICE_USER="another"
+SERVICE_GROUP="another"
+CONFIG_FILE="$P1_SECRETS/another_exporter.env"
+UNIT_TEMPLATE="another_exporter.service.tpl"
+ENV_TEMPLATE="another_exporter.env.tpl"
+ANOTHERCONF
+    cat > "$module_dir/install.sh" <<'ANOTHERINSTALL'
+# 测试专用模块（make_another_module 生成；不参与任何真实安装）
+module_prompts() { return 0; }
+module_write_config() { return 0; }
+module_render_config() { return 0; }
+module_render_unit() { return 0; }
+ANOTHERINSTALL
+    cat > "$module_dir/verify.sh" <<'ANOTHERVERIFY'
+# 测试专用模块（make_another_module 生成；不参与任何真实安装）
+module_verify_extra() { return 0; }
+ANOTHERVERIFY
+    printf '# 测试专用模板（make_another_module 生成；不参与任何真实安装）\n' > "$module_dir/another_exporter.service.tpl"
+    printf '# 测试专用模板（make_another_module 生成；不参与任何真实安装）\n' > "$module_dir/another_exporter.env.tpl"
+    # create+exact 是 §9.2.1 允许的组合（与 redis 的 re_conf 同形），保证 resources_load 返回 0
+    cat > "$module_dir/resources.conf" <<'ANOTHERRES'
+# 测试专用资源声明（make_another_module 生成；不参与任何真实安装）
+an_bin|file|$P1_RUNTIME/another_exporter|-|create|exact|-
+ANOTHERRES
+    printf '%s\n' "$module_dir"
 }
 
 # 生成 Exporter 测试用桩命令（systemctl/ss/curl/stat/id/getent/useradd/groupadd/userdel/groupdel/flock）
@@ -640,9 +763,9 @@ on_exit() {
 finish_case() {
     local name="$1"
     if [[ "$FAIL_COUNT" -eq 0 ]]; then
-        printf '\n[RESULT] %s：PASS=%d FAIL=0\n' "$name" "$PASS_COUNT"
+        printf '\n[RESULT] %s：PASS=%d FAIL=0 SKIP=%d\n' "$name" "$PASS_COUNT" "$SKIP_COUNT"
         return 0
     fi
-    printf '\n[RESULT] %s：PASS=%d FAIL=%d\n' "$name" "$PASS_COUNT" "$FAIL_COUNT" >&2
+    printf '\n[RESULT] %s：PASS=%d FAIL=%d SKIP=%d\n' "$name" "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT" >&2
     return 1
 }

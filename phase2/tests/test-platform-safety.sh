@@ -1468,4 +1468,674 @@ for r in ${T2_ROOTS[@]+"${T2_ROOTS[@]}"}; do
     rm -rf -- "$r" 2>/dev/null || true
 done
 
+# ===========================================================================
+# 模块注册表（R 段）：加载期 60–65、判定期 70–76、目录一致性
+#   形态：直接 source <deploy 副本>/lib/registry.sh 调函数，不经过任何入口；
+#         CLI 形态（R-01/R-02/R-03/R-23/R-27）在下面的「入口路由」段。
+#   为什么单独建副本：注册表用例要反复覆写 registry/modules.conf 与造符号链接，
+#        绝不能碰真实 deploy/ 里的那张表。
+# ===========================================================================
+echo
+echo "== 模块注册表（R 段） =="
+
+R_BASE="$WORK/registry-base"
+R_LINK="$WORK/registry-link"
+R_ERR_FILE="$WORK/.registry.err"
+R_OUT=""
+R_RC=0
+R_ERRTXT=""
+
+R_ROW_EXPORTER='exporter|modules/exporter-framework|exporter|-|-|list|enabled'
+R_ROW_REDIS='redis|modules/exporter-framework/exporters/redis|exporter|redis|modules/exporter-framework/exporters/redis/module.conf|install,verify,uninstall|enabled'
+R_ROW_MON='monitored-host|modules/monitored-host-base|monitored-host|-|-|install,verify,uninstall|reserved'
+# 注意：R 段用的 R_ROW_MON 是「无组件行 + MODULE_CONF=-」的合成形状（R-11 要两条都是 -），
+# 与 G0 §6.3 的 node_exporter 行不同；T 段夹具用 G0 原样两行（T_ROW_NODE / T_ROW_GATEWAY）。
+R_ROW_ANOTHER='another|modules/exporter-framework/exporters/another|exporter|another|modules/exporter-framework/exporters/another/module.conf|install|enabled'
+
+# 重建一个干净的 deploy 副本（含真实注册表）
+r_make_copy() {
+    local d="$1"
+    rm -rf -- "$d"
+    mkdir -p -- "$d"
+    cp -a "$REAL_DEPLOY/." "$d/"
+}
+
+# 在副本里执行一段脚本：脚本内可直接调用 registry_* / pkg_resolve_rel
+r_run() {
+    local root="$1"
+    local body="$2"
+    R_OUT="$( env -u P1_PACKAGE_DIR REGROOT="$root" bash -c "set -u
+source \"\$REGROOT/lib/registry.sh\"
+$body" 2>"$R_ERR_FILE" )"
+    R_RC=$?
+    R_ERRTXT="$(cat -- "$R_ERR_FILE" 2>/dev/null || true)"
+}
+
+r_rc() {
+    local label="$1" want="$2"
+    if [[ "$R_RC" == "$want" ]]; then
+        pass "$label"
+    else
+        fail "$label（期望 rc=$want，实际 rc=$R_RC）：$(printf '%s' "$R_ERRTXT" | tail -2 | tr '\n' ' ')"
+    fi
+}
+
+r_err_has() {
+    local label="$1" pat="$2"
+    if printf '%s' "$R_ERRTXT" | grep -Fq -- "$pat"; then
+        pass "$label"
+    else
+        fail "$label（stderr 缺「$pat」）：$(printf '%s' "$R_ERRTXT" | tail -2 | tr '\n' ' ')"
+    fi
+}
+
+r_out_has() {
+    local label="$1" pat="$2"
+    if printf '%s' "$R_OUT" | grep -Fq -- "$pat"; then
+        pass "$label"
+    else
+        fail "$label（stdout 缺「$pat」）：$(printf '%s' "$R_OUT" | tr '\n' ' ')"
+    fi
+}
+
+# 一条加载期用例：写夹具 → 调 registry_load → 断言返回码
+r_load_case() {
+    local label="$1" want="$2"
+    shift 2
+    write_registry_fixture "$R_BASE" "$@" >/dev/null
+    r_run "$R_BASE" 'registry_load'
+    r_rc "$label" "$want"
+}
+
+r_make_copy "$R_BASE"
+
+# R-04：字段数不是 7
+r_load_case 'R-04 字段数 6 → 62' 62 'exporter|modules/exporter-framework|exporter|-|-|list'
+r_load_case 'R-04 字段数 8 → 62' 62 'exporter|modules/exporter-framework|exporter|-|-|list|enabled|x'
+r_err_has 'R-04 报出行号' '行语法错误'
+
+# R-05：空字段
+r_load_case 'R-05 空字段 → 62' 62 'exporter||exporter|-|-|list|enabled'
+
+# R-06：行尾 CR（CRLF 表）
+printf '%s\r\n' "$R_ROW_EXPORTER" > "$R_BASE/registry/modules.conf"
+r_run "$R_BASE" 'registry_load'
+r_rc 'R-06 行尾 CR → 62' 62
+r_err_has 'R-06 提示控制字符' '控制字符'
+
+# R-07：重复 MODULE_ID
+r_load_case 'R-07 重复 MODULE_ID → 63' 63 \
+    'redis|modules/exporter-framework/exporters/redis|exporter|redis|modules/exporter-framework/exporters/redis/module.conf|install|enabled' \
+    'redis|modules/exporter-framework|exporter|redisx|modules/exporter-framework/module.conf|install|enabled'
+r_err_has 'R-07 报出两个行号' '行与第'
+
+# R-08：重复 (CLI_CMD, CLI_SUB)
+r_load_case 'R-08 重复 CLI_CMD|CLI_SUB → 63' 63 \
+    "$R_ROW_EXPORTER" \
+    "$R_ROW_EXPORTER"
+
+# R-09：重复 MODULE_DIR
+r_make_copy "$R_BASE"
+r_load_case 'R-09 重复 MODULE_DIR → 63' 63 \
+    "$R_ROW_EXPORTER" \
+    'redis|modules/exporter-framework|exporter|redis|modules/exporter-framework/module.conf|install|enabled'
+
+# R-10：两行不同 ID、同一非 - MODULE_CONF（CR-2 下必伴随同一 MODULE_DIR）
+r_make_copy "$R_BASE"
+r_load_case 'R-10 重复 MODULE_CONF → 63（键为 MODULE_DIR）' 63 \
+    "$R_ROW_REDIS" \
+    'redis2|modules/exporter-framework/exporters/redis|exporter|redis2|modules/exporter-framework/exporters/redis/module.conf|install|enabled'
+r_err_has 'R-10 文案键为 MODULE_DIR' 'MODULE_DIR='
+
+# R-11：两个不同 CLI_CMD 的无组件行都写 MODULE_CONF=- → 合法
+r_load_case 'R-11 两个无组件行 MODULE_CONF=- → 0' 0 \
+    "$R_ROW_EXPORTER" \
+    "$R_ROW_MON"
+
+# R-12：未知 STATE
+r_load_case 'R-12 STATE=draft → 64' 64 'exporter|modules/exporter-framework|exporter|-|-|list|draft'
+
+# R-13：ACTIONS 含未知动作
+r_load_case 'R-13 ACTIONS=install,deploy → 64' 64 'exporter|modules/exporter-framework|exporter|-|-|list,deploy|enabled'
+
+# R-14：MODULE_ID 大写
+r_load_case 'R-14 MODULE_ID=Redis → 64' 64 'Redis|modules/exporter-framework|exporter|-|-|list|enabled'
+
+# R-15：enabled 但模块目录不存在
+r_load_case 'R-15 enabled 目录不存在 → 64' 64 \
+    'ghost|modules/ghost|exporter|ghost|modules/ghost/module.conf|install|enabled'
+
+# R-16：MODULE_DIR 非法（.. / 绝对 / 反斜杠）
+r_load_case 'R-16 MODULE_DIR=../ghost → 64' 64 \
+    'ghost|../ghost|exporter|ghost|../ghost/module.conf|install|enabled'
+r_load_case 'R-16 MODULE_DIR 绝对路径 → 64' 64 \
+    'ghost|/etc|exporter|ghost|/etc/module.conf|install|enabled'
+r_load_case 'R-16 MODULE_DIR 含反斜杠 → 64' 64 \
+    'ghost|modules\ghost|exporter|ghost|modules\ghost/module.conf|install|enabled'
+
+# R-17：reserved 且目录不存在 → 合法
+r_load_case 'R-17 reserved 目录不存在 → 0' 0 "$R_ROW_MON"
+
+# R-18/R-19/R-20：形状冲突
+r_load_case 'R-18 同一动作同时出现在两种形状 → 65' 65 \
+    'exporter|modules/exporter-framework|exporter|-|modules/exporter-framework/module.conf|list,install|enabled' \
+    "$R_ROW_REDIS"
+r_load_case 'R-19 exporter 的 list 出现在组件行 → 65' 65 \
+    'redis|modules/exporter-framework/exporters/redis|exporter|redis|modules/exporter-framework/exporters/redis/module.conf|list,install|enabled'
+r_load_case 'R-20 exporter 的 install 出现在无组件行 → 65' 65 \
+    'exporter|modules/exporter-framework|exporter|-|-|install|enabled'
+
+# R-21：不同命令之间同名动作互不影响
+r_make_copy "$R_BASE"
+r_load_case 'R-21 不同 CLI_CMD 同名动作 → 0' 0 \
+    "$R_ROW_EXPORTER" \
+    "$R_ROW_REDIS" \
+    "$R_ROW_MON"
+
+# R-22：enabled 行 module.conf 缺失 → 加载 0，解析 76
+r_make_copy "$R_BASE"
+rm -f -- "$R_BASE/modules/exporter-framework/exporters/redis/module.conf"
+write_registry_fixture "$R_BASE" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
+r_run "$R_BASE" 'registry_load'
+r_rc 'R-22 module.conf 缺失时加载仍成功' 0
+r_run "$R_BASE" 'registry_load; registry_resolve exporter install redis'
+r_rc 'R-22 解析该单元 → 76' 76
+r_err_has 'R-22 提示单元配置无效' '该单元配置无效：redis'
+r_make_copy "$R_BASE"
+
+# R-24：目录一致性（只覆盖 CLI_SUB != - 且 enabled 的行：redis、another 两条）
+make_another_module "$R_BASE" >/dev/null
+write_registry_fixture "$R_BASE" "$R_ROW_EXPORTER" "$R_ROW_REDIS" "$R_ROW_ANOTHER" >/dev/null
+r_run "$R_BASE" '
+checked=0
+bad=0
+while IFS=$'"'"'\t'"'"' read -r id dir cmd sub conf acts state; do
+    [ "$sub" = "-" ] && continue
+    [ "$state" = "enabled" ] || continue
+    checked=$((checked + 1))
+    [ "$dir" = "modules/exporter-framework/exporters/$sub" ] || bad=1
+    [ "$id" = "$sub" ] || bad=1
+done < <(registry_units --cmd exporter)
+printf "checked=%s bad=%s\n" "$checked" "$bad"'
+r_out_has 'R-24 被检查条数=2' 'checked=2'
+r_out_has 'R-24 目录与 ID 全部一致' 'bad=0'
+
+# R-28：ACTIONS 重复 token
+r_load_case 'R-28 ACTIONS=install,install → 64' 64 \
+    'redis|modules/exporter-framework/exporters/redis|exporter|redis|modules/exporter-framework/exporters/redis/module.conf|install,install|enabled'
+r_err_has 'R-28 文案含 ACTIONS' 'ACTIONS='
+
+# R-30：带组件行写 MODULE_CONF=-
+r_load_case 'R-30 带组件行 MODULE_CONF=- → 64' 64 \
+    'redis|modules/exporter-framework/exporters/redis|exporter|redis|-|install|enabled'
+r_err_has 'R-30 文案含 MODULE_CONF' 'MODULE_CONF='
+r_err_has 'R-30 报出行号' '行字段值非法'
+
+# R-31：MODULE_CONF 指向同目录其他文件（必须逐字等于 <MODULE_DIR>/module.conf）
+r_load_case 'R-31 MODULE_CONF 指向别的文件 → 64' 64 \
+    'redis|modules/exporter-framework/exporters/redis|exporter|redis|modules/exporter-framework/install-exporter.sh|install|enabled'
+r_err_has 'R-31 文案要求等于 <MODULE_DIR>/module.conf' '必须等于'
+
+# R-26：RES_P1_ALLOWED 与 paths.sh 的 P1_* 集合逐名相等（与 D-13 互为双检）
+#   为什么要双向比：拼错一个名字不会报错，只会让该占位符永远不匹配 → 静默失效。
+r26_paths="$(grep -oE '^P1_[A-Z0-9_]+' "$REAL_DEPLOY/lib/paths.sh" | sort -u)"
+r26_res="$(bash -c 'source "$1"; printf "%s\n" "${RES_P1_ALLOWED[@]}"' _ "$REAL_DEPLOY/lib/resources.sh" | sort -u)"
+if [[ -n "$r26_paths" && "$r26_paths" == "$r26_res" ]]; then
+    pass "R-26 RES_P1_ALLOWED 与 paths.sh 逐名相等"
+else
+    fail "R-26 RES_P1_ALLOWED 与 paths.sh 不相等：paths=[$(printf '%s' "$r26_paths" | tr '\n' ' ')] res=[$(printf '%s' "$r26_res" | tr '\n' ' ')]"
+fi
+if [[ "$(printf '%s\n' "$r26_res" | wc -l)" -eq 45 ]]; then
+    pass "R-26 RES_P1_ALLOWED 共 45 名"
+else
+    fail "R-26 RES_P1_ALLOWED 不是 45 名：$(printf '%s\n' "$r26_res" | wc -l)"
+fi
+
+# R-03 / R-29：权限类用例（root 的 DAC 覆盖与 MSYS 权限模拟都会让 chmod 000 仍可读 → SKIP）
+R_UID="$(id -u 2>/dev/null || printf 'unknown')"
+r_make_copy "$R_LINK"
+write_registry_fixture "$R_LINK" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
+chmod 000 "$R_LINK/registry/modules.conf"
+if [[ -r "$R_LINK/registry/modules.conf" ]]; then
+    skip "R-03 注册表 chmod 000 → 61（当前环境 chmod 000 未生效：uid=$R_UID 的 DAC 覆盖或 MSYS 权限模拟；Linux 非 root 必须命中 61）"
+else
+    r_run "$R_LINK" 'registry_load'
+    r_rc 'R-03 注册表 chmod 000 → 61' 61
+fi
+chmod 644 "$R_LINK/registry/modules.conf"
+
+chmod 000 "$R_LINK/modules/exporter-framework/exporters/redis/module.conf"
+r_run "$R_LINK" 'registry_load'
+r_rc 'R-29 module.conf chmod 000 时加载仍成功' 0
+if [[ -r "$R_LINK/modules/exporter-framework/exporters/redis/module.conf" ]]; then
+    skip "R-29 解析该单元 → 76（当前环境 chmod 000 未生效：uid=$R_UID 的 DAC 覆盖或 MSYS 权限模拟；Linux 非 root 必须命中 76）"
+else
+    r_run "$R_LINK" 'registry_load; registry_resolve exporter install redis'
+    r_rc 'R-29 解析该单元 → 76' 76
+fi
+chmod 644 "$R_LINK/modules/exporter-framework/exporters/redis/module.conf"
+
+# R-32：四格（① module.conf 符号链接；② MODULE_DIR 末级链接；②′ 祖先链接）
+mkdir -p -- "$WORK/support-link"
+if symlink_supported "$WORK/support-link"; then
+    # ①：module.conf 换成符号链接（指向同一 deploy 根内真实脚本）
+    r_make_copy "$R_LINK"
+    write_registry_fixture "$R_LINK" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
+    mv -- "$R_LINK/modules/exporter-framework/exporters/redis/module.conf" \
+        "$R_LINK/modules/exporter-framework/exporters/redis/module.conf.real"
+    ln -s "$R_LINK/modules/exporter-framework/install-exporter.sh" \
+        "$R_LINK/modules/exporter-framework/exporters/redis/module.conf"
+    r_run "$R_LINK" 'registry_load'
+    r_rc 'R-32① module.conf 是符号链接时加载成功' 0
+    r_run "$R_LINK" 'registry_load; registry_resolve exporter install redis'
+    r_rc 'R-32① 解析该单元 → 76' 76
+    r_err_has 'R-32① 提示单元配置无效' '该单元配置无效：redis'
+
+    # ②：MODULE_DIR 最后一级是符号链接 → 整表拒绝
+    r_make_copy "$R_LINK"
+    write_registry_fixture "$R_LINK" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
+    mv -- "$R_LINK/modules/exporter-framework/exporters/redis" \
+        "$R_LINK/modules/exporter-framework/exporters/real-redis"
+    ln -s real-redis "$R_LINK/modules/exporter-framework/exporters/redis"
+    r_run "$R_LINK" 'registry_load'
+    r_rc 'R-32② MODULE_DIR 末级是符号链接 → 64' 64
+    r_err_has 'R-32② 指出必须是实体目录' 'MODULE_DIR='
+
+    # ②′：MODULE_DIR 的祖先分量是符号链接（指向同一 deploy 根内）→ 明确接受
+    r_make_copy "$R_LINK"
+    write_registry_fixture "$R_LINK" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
+    mv -- "$R_LINK/modules/exporter-framework/exporters" \
+        "$R_LINK/modules/exporter-framework/exporters-real"
+    ln -s exporters-real "$R_LINK/modules/exporter-framework/exporters"
+    r_run "$R_LINK" 'registry_load'
+    r_rc 'R-32②′ MODULE_DIR 祖先分量是根内符号链接 → 0' 0
+    r_run "$R_LINK" 'registry_load; registry_resolve exporter install redis'
+    r_rc 'R-32②′ 解析该单元仍成功' 0
+    r_out_has 'R-32②′ 解析结果含 redis' 'redis'
+else
+    skip "R-32①②②′ 本机不支持符号链接（symlink_supported 为假），无法取证；Linux 实机必须真跑（A10）"
+fi
+
+# ===========================================================================
+# T 段：判定期（70–76）与入口路由 → 走真实入口 platform-ctl.sh
+#   夹具 = G0 §6.3 全部 4 行 + another（enabled，ACTIONS=install），
+#   与生产注册表（2 行，§4.1）区分开；monitored-host/gateway 的目录故意不存在。
+#   接受类只断言 load_module 之后的标记（[安装]/[校验]/[卸载] 已加载模块）：
+#   这些标记打印在 need_root 之前，只断言「标记出现」本身无法证明没被注册表拒绝，
+#   所以必须同时断言隔离根（--root 落到 phase2/tests/.tmp/ 下的空目录）。
+# ===========================================================================
+echo
+echo "== 入口判定期（T 段：platform-ctl.sh 走真实入口） =="
+
+T_ROW_NODE='node_exporter|modules/monitored-host-base|monitored-host|-|modules/monitored-host-base/module.conf|install,verify,uninstall|reserved'
+T_ROW_GATEWAY='gateway_9443|modules/gateway-9443|gateway|-|modules/gateway-9443/module.conf|install,verify,uninstall|reserved'
+T_BASE="$WORK/entry-base"
+T_OUT=""
+T_RC=0
+
+# t_make_fixture <目录>：deploy 副本 + G0 全部 4 行 + another
+t_make_fixture() {
+    local d="$1"
+    r_make_copy "$d"
+    make_another_module "$d" >/dev/null
+    write_registry_fixture "$d" "$R_ROW_EXPORTER" "$R_ROW_REDIS" "$T_ROW_NODE" "$T_ROW_GATEWAY" "$R_ROW_ANOTHER" >/dev/null
+}
+
+# t_new_root <标签>：在测试工作根下建隔离安装根（含 systemd/tmp 子目录）
+t_new_root() {
+    local dir
+    dir="$(mktemp -d "$WORK/t-root-$1.XXXXXX")" || return 1
+    mkdir -p -- "$dir/systemd-anchor" "$dir/tmp"
+    printf '%s\n' "$dir"
+}
+
+# t_run <deploy 副本根> <安装根或 -> <标准输入文本> [参数...]
+#   安装根为 - 时不注入隔离环境变量；否则注入 P1_SYSTEMD_UNIT_DIR/P1_TMP_DIR
+#   （--root 非默认时入口强制要求这两个目录也在根内，见 install-exporter.sh:146）。
+t_run() {
+    local droot="$1" iroot="$2" stdin_text="$3"
+    shift 3
+    if [[ "$iroot" == "-" ]]; then
+        T_OUT="$( printf '%b' "$stdin_text" | env -u P1_PACKAGE_DIR bash "$droot/platform-ctl.sh" "$@" 2>&1 )"
+    else
+        T_OUT="$( printf '%b' "$stdin_text" | env -u P1_PACKAGE_DIR \
+            P1_SYSTEMD_UNIT_DIR="$iroot/systemd-anchor" P1_TMP_DIR="$iroot/tmp" \
+            bash "$droot/platform-ctl.sh" "$@" 2>&1 )"
+    fi
+    T_RC=$?
+}
+
+t_expect_rc() {
+    local label="$1" want="$2"
+    if [[ "$T_RC" == "$want" ]]; then
+        pass "$label"
+    else
+        fail "$label（期望 rc=$want，实际 rc=$T_RC）：$(printf '%s' "$T_OUT" | tail -3 | tr '\n' ' ')"
+    fi
+}
+
+t_out_has() {
+    local label="$1" pat="$2"
+    if printf '%s' "$T_OUT" | grep -Fq -- "$pat"; then
+        pass "$label"
+    else
+        fail "$label（输出缺「$pat」）：$(printf '%s' "$T_OUT" | tail -3 | tr '\n' ' ')"
+    fi
+}
+
+t_out_lacks() {
+    local label="$1" pat="$2"
+    if printf '%s' "$T_OUT" | grep -Fq -- "$pat"; then
+        fail "$label（输出不应含「$pat」）：$(printf '%s' "$T_OUT" | tail -3 | tr '\n' ' ')"
+    else
+        pass "$label"
+    fi
+}
+
+t_make_fixture "$T_BASE"
+
+# T1：exporter list 接受
+t_run "$T_BASE" - '' exporter list
+T1_OUT="$T_OUT"
+t_expect_rc 'T1 exporter list → 0' 0
+t_out_has 'T1 输出含 [列表]' '[列表]'
+t_out_has 'T1 输出含 redis_exporter' 'redis_exporter'
+
+# T2：exporter list redis —— 组件参数被忽略，输出与 T1 逐字节相同
+t_run "$T_BASE" - '' exporter list redis
+t_expect_rc 'T2 exporter list redis → 0' 0
+if [[ "$T_OUT" == "$T1_OUT" ]]; then
+    pass 'T2 list redis 输出与 list 逐字节相同（组件被忽略）'
+else
+    fail 'T2 list redis 输出与 list 不一致（组件未被忽略）'
+fi
+
+# T3：install redis --dry-run（无 --bin）——只证明过了判定期与 load_module
+T_R3="$(t_new_root t3)"
+t_run "$T_BASE" "$T_R3" '1\n16379\n' exporter install redis --root "$T_R3" --dry-run
+t_expect_rc 'T3 install redis --dry-run → 0' 0
+t_out_has 'T3 含 [安装] 已加载模块' '[安装] 已加载模块'
+t_out_lacks 'T3 不含 registry rc=' 'registry rc='
+if [[ ! -e "$T_R3/runtime/redis_exporter" && ! -e "$T_R3/secrets/redis_exporter.env" && ! -e "$T_R3/etc/systemd/redis_exporter.service" ]]; then
+    pass 'T3 dry-run 未在隔离根写入'
+else
+    fail 'T3 dry-run 在隔离根产生了写入'
+fi
+
+# T4：verify redis —— 只断言判定期通过，不断言 rc（need_root/审计由环境决定）
+T_R4="$(t_new_root t4)"
+t_run "$T_BASE" "$T_R4" '' exporter verify redis --root "$T_R4"
+t_out_has 'T4 含 [校验] 已加载模块' '[校验] 已加载模块'
+t_out_lacks 'T4 不含 registry rc=' 'registry rc='
+
+# T5：uninstall redis --dry-run
+T_R5="$(t_new_root t5)"
+t_run "$T_BASE" "$T_R5" '' exporter uninstall redis --root "$T_R5" --dry-run
+t_expect_rc 'T5 uninstall redis --dry-run → 0' 0
+t_out_has 'T5 含 [卸载] 已加载模块' '[卸载] 已加载模块'
+t_out_has 'T5 含卸载计划' '[DRY-RUN] 仅打印卸载计划'
+t_out_lacks 'T5 不含 registry rc=' 'registry rc='
+if [[ ! -e "$T_R5/runtime/redis_exporter" || ! -e "$T_R5/secrets/redis_exporter.env" ]]; then
+    pass 'T5 dry-run 没有删除任何文件（目标本就不存在）'
+else
+    fail 'T5 dry-run 后隔离根出现异常状态'
+fi
+
+# T6：exporter install（缺组件）→ 72
+t_run "$T_BASE" - '' exporter install
+t_expect_rc 'T6 exporter install → 1' 1
+t_out_has 'T6 文案含 registry rc=72' 'registry rc=72'
+t_out_has 'T6 列出已登记组件' '缺少组件；已登记：redis, another'
+
+# T7：exporter install nosuch → 73
+t_run "$T_BASE" - '' exporter install nosuch
+t_expect_rc 'T7 exporter install nosuch → 1' 1
+t_out_has 'T7 文案含 registry rc=73' 'registry rc=73'
+t_out_has 'T7 报出未登记组件' '未登记组件 nosuch；已登记：redis, another'
+
+# T8：exporter uninstall another → 74（逐行授权，不按 redis 行的 uninstall 放行）
+t_run "$T_BASE" - '' exporter uninstall another
+t_expect_rc 'T8 exporter uninstall another → 1' 1
+t_out_has 'T8 文案含 registry rc=74' 'registry rc=74'
+t_out_has 'T8 文案含该组件不支持 uninstall' '该组件不支持 uninstall'
+t_out_lacks 'T8 未进入卸载动作' '[卸载] 已加载模块'
+
+# T9：exporter install node_exporter → 73（node_exporter 是 monitored-host 的单元，不是 exporter 的组件）
+t_run "$T_BASE" - '' exporter install node_exporter
+t_expect_rc 'T9 exporter install node_exporter → 1' 1
+t_out_has 'T9 文案含 registry rc=73' 'registry rc=73'
+t_out_has 'T9 报出未登记组件 node_exporter' '未登记组件 node_exporter'
+
+# T10：monitored-host install → 75（预留）
+t_run "$T_BASE" - '' monitored-host install
+t_expect_rc 'T10 monitored-host install → 1' 1
+t_out_has 'T10 文案含 registry rc=75' 'registry rc=75'
+t_out_has 'T10 提示单元处于预留状态' '模块 node_exporter 处于预留状态'
+
+# T11：gateway verify → 75（预留）
+t_run "$T_BASE" - '' gateway verify
+t_expect_rc 'T11 gateway verify → 1' 1
+t_out_has 'T11 文案含 registry rc=75' 'registry rc=75'
+t_out_has 'T11 提示单元处于预留状态' '模块 gateway_9443 处于预留状态'
+
+# T12：exporter（无动作）→ 打印本入口 usage，rc=0
+t_run "$T_BASE" - '' exporter
+t_expect_rc 'T12 exporter（无动作）→ 0' 0
+t_out_has 'T12 打印 platform-ctl 用法' 'platform-ctl.sh'
+
+# T13：exporter restart redis → 71
+t_run "$T_BASE" - '' exporter restart redis
+t_expect_rc 'T13 exporter restart redis → 1' 1
+t_out_has 'T13 文案含 registry rc=71' 'registry rc=71'
+t_out_has 'T13 报出不支持的动作' '该命令不支持动作：restart'
+
+# T14：unknown-cmd install → 70
+t_run "$T_BASE" - '' unknown-cmd install
+t_expect_rc 'T14 unknown-cmd install → 1' 1
+t_out_has 'T14 文案含 registry rc=70' 'registry rc=70'
+t_out_has 'T14 报出未知命令' '未知命令：unknown-cmd'
+
+# T12/T14 优先级：未知命令即使没有动作也是 70，不能退化成 usage
+t_run "$T_BASE" - '' unknown-cmd
+t_expect_rc 'T14 补充 unknown-cmd 无动作 → 1' 1
+t_out_has 'T14 补充文案含 registry rc=70' 'registry rc=70'
+t_out_lacks 'T14 补充不打印本入口用法' '用法：'
+
+# T15：redis 行 enabled 但 module.conf 删除 → 76；同夹具 another 仍过 load_module
+T15="$WORK/entry-invalid-conf"
+t_make_fixture "$T15"
+rm -f -- "$T15/modules/exporter-framework/exporters/redis/module.conf"
+t_run "$T15" - '' exporter install redis
+t_expect_rc 'T15 install redis（module.conf 删除）→ 1' 1
+t_out_has 'T15 文案含 registry rc=76' 'registry rc=76'
+t_out_has 'T15 提示该单元配置无效' '该单元配置无效：redis'
+t_out_lacks 'T15 未进入安装动作' '[安装] 已加载模块'
+T_R15="$(t_new_root t15)"
+t_run "$T15" "$T_R15" '' exporter install another --root "$T_R15" --dry-run
+t_out_has 'T15 another 仍通过 load_module' '[安装] 已加载模块'
+t_out_lacks 'T15 another 未被判为单元配置无效' '该单元配置无效'
+
+# T16：注册表损坏（字段数 6）时 --help 仍可用（帮助透传在 registry_load 之前）
+T16="$WORK/entry-broken"
+r_make_copy "$T16"
+write_registry_fixture "$T16" 'exporter|modules/exporter-framework|exporter|-|-|list' >/dev/null
+t_run "$T16" - '' exporter --help
+t_expect_rc 'T16 损坏注册表下 exporter --help → 0' 0
+t_out_has 'T16 打印入口帮助' 'Exporter Framework'
+t_out_lacks 'T16 不含 registry rc=' 'registry rc='
+
+# T17：追加 reserved 单元（目录与 module.conf 都不存在）→ list 接受、install 拒绝 75
+T17="$WORK/entry-reserved"
+t_make_fixture "$T17"
+write_registry_fixture "$T17" "$R_ROW_EXPORTER" "$R_ROW_REDIS" "$T_ROW_NODE" "$T_ROW_GATEWAY" "$R_ROW_ANOTHER" \
+    'redisfuture|modules/exporter-framework/exporters/redisfuture|exporter|redisfuture|modules/exporter-framework/exporters/redisfuture/module.conf|install,verify,uninstall|reserved' >/dev/null
+t_run "$T17" - '' exporter list
+t_expect_rc 'T17 list 含 reserved 单元 → 0' 0
+t_out_has 'T17 list 标出预留状态' '预留（reserved）'
+t_out_has 'T17 list 仍列出已启用单元' 'redis_exporter'
+t_out_lacks 'T17 list 不报配置无效' '配置无效'
+t_run "$T17" - '' exporter install redisfuture
+t_expect_rc 'T17 install redisfuture → 1' 1
+t_out_has 'T17 文案含 registry rc=75' 'registry rc=75'
+t_out_has 'T17 提示预留状态' '模块 redisfuture 处于预留状态'
+
+# T18：选项在组件名之前 → 73，且不得执行安装
+t_run "$T_BASE" - '' exporter install --bin /tmp/x redis
+t_expect_rc 'T18 exporter install --bin /tmp/x redis → 1' 1
+t_out_has 'T18 文案含 registry rc=73' 'registry rc=73'
+t_out_has 'T18 把 --bin 当作未登记组件' '未登记组件 --bin'
+t_out_has 'T18 提示选项须放在组件名之后' '选项须放在组件名之后'
+t_out_lacks 'T18 未进入安装动作' '[安装]'
+
+# R-01：真实 deploy 的 CLI 形态（断言进程退出码 0）
+t_run "$REAL_DEPLOY" - '' exporter list
+t_expect_rc 'R-01 真实 deploy exporter list → 0' 0
+t_out_has 'R-01 列出 redis_exporter' 'redis_exporter'
+
+# R-02：注册表文件缺失（CLI 形态，退出码 1 + 内部码 60）
+R02="$WORK/entry-noreg"
+r_make_copy "$R02"
+rm -f -- "$R02/registry/modules.conf"
+t_run "$R02" - '' exporter list
+t_expect_rc 'R-02 注册表缺失 → 1' 1
+t_out_has 'R-02 报出缺失路径' '模块注册表缺失：'
+t_out_has 'R-02 文案含 registry rc=60' 'registry rc=60'
+
+# R-27：同一份「无注册表」夹具下，帮助路径不依赖注册表
+t_run "$R02" - '' --help
+t_expect_rc 'R-27 --help → 0' 0
+t_out_has 'R-27 --help 打印用法' '用法'
+t_out_lacks 'R-27 --help 不含 registry rc=' 'registry rc='
+t_run "$R02" - ''
+t_expect_rc 'R-27 无参数 → 0' 0
+t_out_has 'R-27 无参数打印用法' '用法'
+t_out_lacks 'R-27 无参数不含 registry rc=' 'registry rc='
+t_run "$R02" - '' exporter --help
+t_expect_rc 'R-27 exporter --help → 0' 0
+t_out_has 'R-27 exporter --help 打印入口帮助' 'Exporter Framework'
+t_out_lacks 'R-27 exporter --help 不含 registry rc=' 'registry rc='
+
+# R-23：三方一致（usage 命令集 == 注册表 CLI_CMD 集 == route_exec 分支集；动作/组件一致）
+r23_usage_cmds="$(sed -n 's/^  platform-ctl\.sh \([a-z][a-z0-9-]*\) <.*/\1/p' "$REAL_DEPLOY/platform-ctl.sh" | sort -u)"
+r23_route_cmds="$(sed -n '/^route_exec() {/,/^}/p' "$REAL_DEPLOY/platform-ctl.sh" | sed -n 's/^        \([a-z][a-z0-9-]*\))$/\1/p' | sort -u)"
+r23_reg_dump="$(env -u P1_PACKAGE_DIR bash -c 'source "$1/lib/registry.sh" || exit 1; registry_load || exit $?; registry_units' _ "$REAL_DEPLOY" 2>/dev/null)"
+r23_reg_cmds="$(printf '%s\n' "$r23_reg_dump" | cut -f3 | sort -u)"
+if [[ -n "$r23_usage_cmds" && "$r23_usage_cmds" == "$r23_route_cmds" && "$r23_route_cmds" == "$r23_reg_cmds" ]]; then
+    pass "R-23 命令集三方一致（usage==route_exec==注册表）：$(printf '%s' "$r23_usage_cmds" | tr '\n' ' ')"
+else
+    fail "R-23 命令集不一致：usage=[$(printf '%s' "$r23_usage_cmds" | tr '\n' ' ')] route=[$(printf '%s' "$r23_route_cmds" | tr '\n' ' ')] reg=[$(printf '%s' "$r23_reg_cmds" | tr '\n' ' ')]"
+fi
+r23_usage_acts="$(sed -n 's/^  platform-ctl\.sh exporter <\([^>]*\)>.*/\1/p' "$REAL_DEPLOY/platform-ctl.sh" | tr '|' '\n' | sort -u | tr '\n' ',')"
+r23_reg_acts="$(printf '%s\n' "$r23_reg_dump" | cut -f6 | tr ',' '\n' | sort -u | tr '\n' ',')"
+if [[ -n "$r23_usage_acts" && "$r23_usage_acts" == "$r23_reg_acts" ]]; then
+    pass 'R-23 动作集一致（usage==注册表 ACTIONS 并集）'
+else
+    fail "R-23 动作集不一致：usage=[$r23_usage_acts] reg=[$r23_reg_acts]"
+fi
+r23_usage_comps="$(sed -n '/^当前组件（exporter）：/,/^$/p' "$REAL_DEPLOY/platform-ctl.sh" | sed -n 's/^  \([a-z][a-z0-9_-]*\)$/\1/p' | sort -u)"
+r23_reg_comps="$(printf '%s\n' "$r23_reg_dump" | awk -F'\t' '$4 != "-" {print $4}' | sort -u)"
+if [[ -n "$r23_reg_comps" && "$r23_usage_comps" == "$r23_reg_comps" ]]; then
+    pass 'R-23 组件集一致（usage==注册表 CLI_SUB）'
+else
+    fail "R-23 组件集不一致：usage=[$(printf '%s' "$r23_usage_comps" | tr '\n' ' ')] reg=[$(printf '%s' "$r23_reg_comps" | tr '\n' ' ')]"
+fi
+
+# R-25：发布清单（M2-1 §7.4 的 M2-2 子集）+ deploy/registry/ 之外无注册表副本
+r25_missing=""
+for f in \
+    lib/paths.sh lib/lib.sh lib/manifest.sh lib/evidence.sh lib/registry.sh lib/allowlist.sh lib/resources.sh \
+    platform-ctl.sh install-exporter.sh modules/exporter-framework/install-exporter.sh \
+    registry/modules.conf \
+    adapters/linux-systemd-openresty/network.sh adapters/linux-systemd-openresty/archive.sh \
+    modules/exporter-framework/exporters/redis/install.sh \
+    modules/exporter-framework/exporters/redis/verify.sh \
+    modules/exporter-framework/exporters/redis/uninstall.sh \
+    modules/exporter-framework/exporters/redis/module.conf \
+    modules/exporter-framework/exporters/redis/resources.conf \
+    modules/exporter-framework/exporters/redis/redis_exporter.service.tpl \
+    modules/exporter-framework/exporters/redis/redis_exporter.env.tpl; do
+    [[ -f "$REAL_DEPLOY/$f" ]] || r25_missing="$r25_missing $f"
+done
+if [[ -z "$r25_missing" ]]; then
+    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 2 + redis 模块 7）'
+else
+    fail "R-25 发布清单缺文件：$r25_missing"
+fi
+r25_copies="$(find "$REAL_DEPLOY" -name 'modules.conf' -not -path "$REAL_DEPLOY/registry/*" -print 2>/dev/null)"
+if [[ -z "$r25_copies" ]]; then
+    pass 'R-25 deploy/registry/ 之外无注册表副本'
+else
+    fail "R-25 deploy/registry/ 之外存在注册表副本：$r25_copies"
+fi
+
+# ===========================================================================
+# S6 / A14 守门：manifest_validate_record 的调用点必须「既判返回码、又不静默忽略失败」
+#   判据本体与设计 §13 的代码块逐字一致（唯一实现即本函数，改任一侧必须同步另一侧）。
+#   放在测试文件里而不是验收时手工粘贴，是为了让每条测试运行都真实执行它。
+#   函数体整块用子 shell：末尾 `exit $fail` 把聚合结果变成函数返回码，
+#   避免「末条 echo 成功」把前面的失败掩盖掉。
+# ===========================================================================
+a14_gate() {
+(
+fail=0
+
+# 1) 取出调用行。尾随空格排除函数定义 `manifest_validate_record() {`
+calls="$(grep -rn 'manifest_validate_record ' phase2/deploy | grep -vE ':[[:space:]]*#')"
+
+# 2) 每行都必须命中「单行 + else 收口」；matched 必须等于 total 且 total > 0
+#    收口只认两种：die …  或  rc=<非零十进制>; break
+#    return 任何形式都不匹配（return 4 会跳过 resources_load 的恢复路径，D-19 必红）
+printf '%s\n' "$calls" | awk 'NF == 0 { next } { n++
+    if ($0 ~ /if manifest_validate_record .*; then :; else (die |rc=[1-9][0-9]*; break)/) ok++; else bad = bad "\n  " $0 }
+  END { printf "A14-1 total=%d matched=%d%s\n", n, ok+0, bad; exit (n > 0 && n == ok) ? 0 : 1 }' || fail=1
+
+# 3) 同一批行里这些形态必须 0 命中：|| 、命令替换吞码、[[ $(...) ]] 内调用
+if printf '%s\n' "$calls" | grep -qE '\|\||local [A-Za-z_]+="?\$\(|\[\[ \$\(.*manifest_validate_record'; then
+    echo "A14-3 FAIL"; fail=1
+else
+    echo "A14-3 0 命中"
+fi
+
+# 3b) 单独点名「把失败变成功 / 藏起状态码 / 跳过恢复」的写法（与 2) 重复但报错时可直接定位）
+if printf '%s\n' "$calls" | grep -qE 'else return'; then
+    echo "A14-3b FAIL：else 分支禁止 return 任何形式（含 return 4 / return 0 / 裸 return）"; fail=1
+else
+    echo "A14-3b 0 命中"
+fi
+
+# 4) 判据自检：正样例必须全命中、负样例与「转义竖线」必须 0 命中
+pos=('if manifest_validate_record "$t" "$p" "$e"; then :; else die "非法" "原因"; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else rc=4; break; fi')
+neg=('if manifest_validate_record "$t" "$p"; then :; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else :; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else true; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else ; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else return 0; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else return; fi'
+     'if manifest_validate_record "$t" "$p"; then :; else return 4; fi'
+     'manifest_validate_record "$t" "$p" || die "非法"')
+for l in "${pos[@]}"; do printf '%s\n' "$l" | grep -qE 'if manifest_validate_record .*; then :; else (die |rc=[1-9][0-9]*; break)' || { echo "A14-4 正样例未命中：$l"; fail=1; }; done
+for l in "${neg[@]}"; do printf '%s\n' "$l" | grep -qE 'if manifest_validate_record .*; then :; else (die |rc=[1-9][0-9]*; break)' && { echo "A14-4 负样例误命中：$l"; fail=1; }; done
+printf '%s\n' "${pos[0]}" | grep -qE 'if manifest_validate_record .*; then :; else (die\|return )' \
+    && { echo "A14-4 转义竖线式应 0 命中"; fail=1; } \
+    || echo "A14-4 破法样张确认：转义竖线式 0 命中"
+
+[[ $fail -eq 0 ]] && echo "A14 PASS" || echo "A14 FAIL"
+exit $fail
+)
+}
+
+echo "== A14：manifest_validate_record 调用点守门（S6） =="
+# 判据块内用相对路径 phase2/deploy（与设计 §13 逐字一致），故先切到仓库根；
+# 调用必须直接、不收输出、不加前缀，S6 依赖行首即 `A14 PASS`。
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+cd "$REPO_ROOT" || exit 1
+a14_gate
+a14_rc=$?
+if [[ $a14_rc -eq 0 ]]; then
+    pass "A14 守门：调用点判返回码且不吞失败（rc=0）"
+else
+    fail "A14 守门未通过（rc=$a14_rc）：见上方 A14-* 行"
+fi
+
 finish_case "platform-safety"

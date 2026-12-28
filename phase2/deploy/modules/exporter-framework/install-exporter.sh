@@ -34,7 +34,7 @@ COMMON_DIR="$PLATFORM_ROOT/lib"
 ADAPTER_DIR="$PLATFORM_ROOT/adapters/linux-systemd-openresty"
 
 [[ -d "$COMMON_DIR" ]] || { printf '[失败] 公共库目录不存在：%s\n' "$COMMON_DIR" >&2; exit 1; }
-for _lib in paths.sh lib.sh manifest.sh evidence.sh; do
+for _lib in paths.sh lib.sh manifest.sh evidence.sh registry.sh allowlist.sh resources.sh; do
     [[ -f "$COMMON_DIR/$_lib" ]] || { printf '[失败] 缺少公共库：%s\n' "$COMMON_DIR/$_lib" >&2; exit 1; }
 done
 for _adapter in network.sh archive.sh; do
@@ -59,6 +59,12 @@ source "$COMMON_DIR/evidence.sh"
 source "$ADAPTER_DIR/network.sh"
 source "$ADAPTER_DIR/archive.sh"
 
+# 注册表/白名单/资源声明三个库只定义函数，装配时不加载注册表：
+# 帮助与参数错误路径（validate_* / --help）必须不依赖 registry/modules.conf 是否存在。
+source "$COMMON_DIR/registry.sh"
+source "$COMMON_DIR/allowlist.sh"
+source "$COMMON_DIR/resources.sh"
+
 P1_ACTION="exporter"
 P1_ROLE="${P1_ROLE:-}"
 P1_HOST_NAME="${P1_HOST_NAME:-$(hostname 2>/dev/null || true)}"
@@ -71,6 +77,8 @@ OFFLINE_DIR_OPT=""
 MODE_ONLINE=0
 MODE_OFFLINE=0
 INSTALL_MODE=""
+# EXPORTERS_DIR 只用于加载框架公共代码（common/*.sh）：模块发现一律走注册表，
+# 不再沿目录枚举 exporters/<组件>/module.conf（否则等于第二份模块名单，§11 冻结 B）。
 EXPORTERS_DIR="$SCRIPT_DIR/exporters"
 MODULE_DIR=""
 BK_EXPORTER=""
@@ -111,6 +119,15 @@ done
 
 [[ $MODE_ONLINE -eq 1 && $MODE_OFFLINE -eq 1 ]] && die "--online 与 --offline 不能同时使用" "每次只选一种安装模式"
 [[ -n "$OFFLINE_DIR_OPT" ]] && die "--offline-dir 为预留接口，第一版未实现；请使用 --offline --bin <离线二进制>" "检查参数"
+
+# E05：--bin-sha256 必须是 64 位十六进制，且在任何写入/探测之前校验（--dry-run 同样校验）。
+# 为什么要归一化成小写：sha256sum 输出小写，artifact.sh 用字符串相等比较，
+# 大写输入必然不相等，且报错只写「校验失败」，很难看出是大小写问题。
+if [[ -n "${EXPORTER_BIN_SHA_EXPECTED:-}" ]]; then
+    [[ "$EXPORTER_BIN_SHA_EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]] \
+        || die "--bin-sha256 必须是 64 位十六进制 SHA256：$EXPORTER_BIN_SHA_EXPECTED" "sha256sum <离线二进制>"
+    EXPORTER_BIN_SHA_EXPECTED="$(printf '%s' "$EXPORTER_BIN_SHA_EXPECTED" | tr 'A-F' 'a-f')"
+fi
 
 P1_ROOT="$(normalize_root "${P1_ROOT:-}")" || die "--root 非法或危险：${P1_ROOT:-空}" "检查 --root 参数"
 export P1_ROOT
@@ -157,6 +174,11 @@ load_module() {
     [[ "$MODULE" =~ ^[a-z][a-z0-9_-]{1,31}$ ]] || die "组件名非法：$MODULE" "仅允许小写字母/数字/_/-"
     MODULE_DIR="$EXPORTERS_DIR/$MODULE"
     [[ -f "$MODULE_DIR/module.conf" ]] || die "未找到 Exporter 模块：$MODULE" "ls $EXPORTERS_DIR" "可用组件：bash $0 list"
+    # (a) 必须在 source 之前判定「普通文件、非符号链接、可读」：
+    #   source 不可读文件时由 bash 自己报错，文案随版本不同；而资源放行集要用 module.conf 里的
+    #   SERVICE_*，拿不到就必须在这里就停，不能等到后面出现「放行集只含内置名」的怪拒绝（§9.6 (a)）。
+    [[ -f "$MODULE_DIR/module.conf" && ! -L "$MODULE_DIR/module.conf" && -r "$MODULE_DIR/module.conf" ]] \
+        || die "模块元数据不可读、为符号链接或不是普通文件，无法构建资源放行集：$MODULE_DIR/module.conf" "检查文件类型与权限（不得为符号链接）"
     [[ -f "$MODULE_DIR/install.sh" ]] || die "模块缺少必需文件 install.sh：$MODULE_DIR"
     [[ -f "$MODULE_DIR/verify.sh" ]] || die "模块缺少必需文件 verify.sh：$MODULE_DIR"
 
@@ -181,6 +203,26 @@ load_module() {
     [[ "${CONFIG_FILE:-}" == "$P1_ROOT/"* ]] || die "CONFIG_FILE 必须位于 P1_ROOT 内：${CONFIG_FILE:-空}"
     [[ "${UNIT_TEMPLATE:-}" != */* && -f "$MODULE_DIR/$UNIT_TEMPLATE" ]] || die "UNIT_TEMPLATE 必须指向模块目录内现存模板"
     [[ "${ENV_TEMPLATE:-}" != */* && -f "$MODULE_DIR/$ENV_TEMPLATE" ]] || die "ENV_TEMPLATE 必须指向模块目录内现存模板"
+
+    # (b) 资源声明校验：只读，位于 load_module 末尾、任何写操作之前（§9.6 (b)）。
+    #   缺文件/形态不可用（rc=5）对 uninstall 是致命的：没有声明就无法证明「只删自己登记的东西」；
+    #   install/verify 只告警，保持 M2-1:644 的可达性。其余失败码一律终止。
+    local rc=0 why="" fix=""
+    if resources_load "$MODULE_DIR" "$MODULE"; then rc=0; else rc=$?; fi
+    if [[ $rc -eq 5 ]]; then
+        if [[ "${RES_ERROR:-}" == RES_EMPTY ]]; then
+            why="资源声明为 0 条"; fix="确认 $MODULE_DIR/resources.conf 未被截断"
+        else
+            why="资源声明缺失或形态不可用（须为实体普通文件，不得是符号链接）"
+            fix="恢复 $MODULE_DIR/resources.conf 为实体普通文件后重试"
+        fi
+        if [[ "$ACTION" == uninstall ]]; then
+            die "模块${why}，拒绝卸载：$MODULE_DIR" "$fix"
+        fi
+        warn "模块${why}：安装/校验可继续，卸载将被拒绝（$MODULE_DIR）"
+    elif [[ $rc -ne 0 ]]; then
+        die "模块资源声明非法：$MODULE_DIR/resources.conf（rc=$rc）" "见上一条 [失败] 原因"
+    fi
 }
 
 # 加载模块公共能力与 Manifest 校验库
@@ -382,24 +424,59 @@ trap 'handle_signal INT' INT
 trap 'handle_signal TERM' TERM
 
 # ---------- 8. 子命令：list ----------
+# 模块名单唯一来源是注册表（不再扫 exporters 目录）：目录里残留的已注销模块不得出现在列表里。
+# 输出列宽/字段/「未安装」判定与原实现逐字一致（tests/test-exporter-framework.sh 断言依赖它）。
 cmd_list() {
-    local mf
-    say "  [列表] 扫描 Exporter 模块目录：$EXPORTERS_DIR"
+    local rc=0 rows="" id="" dir="" cmd="" sub="" conf="" actions="" state=""
+    local abs="" raw="" st="" n_enabled=0 n_reserved=0
+    if registry_ensure_loaded; then rc=0; else rc=$?; fi
+    if [[ $rc -ne 0 ]]; then
+        die "读取模块注册表失败（registry rc=$rc）：$(registry_default_path)" "见上一条 [失败] 原因"
+    fi
+    # 打印必须在加载之后：加载失败时 $REG_FILE 是空的，先打印会给出误导路径（P2-04）
+    say "  [列表] 读取模块注册表：$REG_FILE"
     say "可用 Exporter 模块（安装目录：$P1_ROOT/runtime；配置：$P1_ROOT/secrets；unit：$P1_ROOT/etc/systemd）："
-    shopt -s nullglob
-    local found=0
-    for mf in "$EXPORTERS_DIR"/*/module.conf; do
-        found=1
+    if rows="$(registry_units --cmd exporter)"; then rc=0; else rc=$?; fi
+    if [[ $rc -ne 0 ]]; then
+        die "读取模块注册表失败（registry rc=$rc）：$REG_FILE" "见上一条 [失败] 原因"
+    fi
+    while IFS=$'\t' read -r id dir cmd sub conf actions state; do
+        [[ -n "$id" ]] || continue
+        [[ "$sub" != "-" ]] || continue          # 无组件行不是可安装组件
+        if [[ "$state" == reserved ]]; then
+            # 预留单元不读 module.conf：目录与配置允许不存在（G0:686）
+            n_reserved=$((n_reserved + 1))
+            printf '  %-10s %s\n' "$id" "预留（reserved）"
+            continue
+        fi
+        n_enabled=$((n_enabled + 1))
+        # 以下两个分支只处理「加载后文件被换掉」的 TOCTOU，不构成第二套字段判定
+        if abs="$(pkg_resolve_rel "$conf")"; then :; else
+            printf '  %-10s %s\n' "$id" "配置无效（MODULE_CONF 路径非法）"
+            continue
+        fi
+        raw="$(pkg_deploy_root)/$conf"           # 未解析拼接：-L 只能在这里判
+        if [[ ! -f "$raw" || -L "$raw" || ! -r "$raw" ]]; then
+            printf '  %-10s %s\n' "$id" "配置无效（module.conf 缺失、不可读、为符号链接或非普通文件）"
+            continue
+        fi
         (
+            # module.conf 是随包受信代码；用 source 而不是 awk -F=，
+            # 因为 EXPORTER_VERSION 行带行内注释，拆字段会把注释带进列表输出
             # shellcheck disable=SC1090
-            source "$mf"
+            source "$raw"
             st="未安装"
             [[ -x "$P1_RUNTIME/$EXPORTER_BIN" ]] && st="已安装"
             printf '  %-10s %-8s %-12s %s:%s  %s\n' "$MODULE_ID" "$EXPORTER_VERSION" "$EXPORTER_BIN" "$LISTEN_ADDR" "$LISTEN_PORT" "$st"
         )
-    done
-    shopt -u nullglob
-    [[ $found -eq 1 ]] || die "未发现任何 Exporter 模块：$EXPORTERS_DIR" "ls $EXPORTERS_DIR"
+    done <<< "$rows"
+    if [[ $n_enabled -eq 0 ]]; then
+        if [[ $n_reserved -gt 0 ]]; then
+            say "  [列表] 无已启用单元（$n_reserved 个预留）"
+            return 0
+        fi
+        die "未发现任何 Exporter 模块：$REG_FILE" "检查注册表"
+    fi
 }
 
 # ---------- 9. 子命令：install ----------
