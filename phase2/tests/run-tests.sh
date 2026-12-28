@@ -8,12 +8,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PHASE2_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 DEPLOY="$PHASE2_DIR/deploy"
 
-cleanup_leftovers() {
-    rm -rf "$SCRIPT_DIR/.tmp" "$SCRIPT_DIR"/.tar-test.* "$SCRIPT_DIR"/.test-tmp.* \
-        "$SCRIPT_DIR/baseline-phase1/.tmp" 2>/dev/null || true
-}
-cleanup_leftovers
-trap cleanup_leftovers EXIT
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/workroot.sh"
+
+WORKROOT_CANON="$(workroot_require)" || exit $?
+workroot_lock || exit $?
+trap on_suite_exit EXIT
+
+# 启动清理：只处理「上一轮留下、已批准删除」的目录；不做任何「本轮退出时清理」
+workroot_cleanup_leftovers
 
 total=0
 failed=0
@@ -31,6 +34,35 @@ run_group() {
     fi
 }
 
+# 既有页脚的提取：七组汇总 + 启动清理告警数 + 证据位置提示
+print_footer() {
+    printf '\n==============================================================\n'
+    printf '失败现场保留在 phase2/tests/.evidence/\n'
+    printf '需要保留成功现场：PHASE2_TEST_KEEP=1\n'
+    if (( ${STARTUP_CLEAN_WARN:-0} > 0 )); then
+        printf '启动清理告警：%d 项（见上方 [告警]）\n' "$STARTUP_CLEAN_WARN"
+    else
+        printf '启动清理：无告警\n'
+    fi
+    if [[ $failed -eq 0 ]]; then
+        printf '全部测试组通过：%d/%d\n' "$total" "$total"
+        printf '提示：phase1 原始 82 项基线请另跑 bash tests/baseline-phase1/run-regression.sh\n'
+    else
+        printf '存在失败测试组：%d/%d 失败\n' "$failed" "$total"
+    fi
+    printf '==============================================================\n'
+}
+
+# 套件退出：只释放锁 + 打页脚；不调用任何清理函数，失败也不覆盖 rc
+on_suite_exit() {
+    local rc=$?
+    if ! workroot_unlock; then
+        printf '[告警] 锁释放失败，下次运行可能返回 31；确认无并发后人工删除锁目录\n' >&2
+    fi
+    print_footer
+    exit "$rc"
+}
+
 echo "== 语法检查（deploy/ 与 tests/） =="
 syntax_ok=1
 while IFS= read -r f; do
@@ -38,7 +70,7 @@ while IFS= read -r f; do
         echo "[FAIL] bash -n $f" >&2
         syntax_ok=0
     fi
-done < <(find "$DEPLOY" "$SCRIPT_DIR" \( -name '.tmp' -o -name '.tar-test.*' -o -name '.test-tmp.*' -o -name 'baseline-phase1' \) -prune -o -type f -name '*.sh' -print | sort)
+done < <(find "$DEPLOY" "$SCRIPT_DIR" \( -name '.tmp' -o -name '.tar-test.*' -o -name '.test-tmp.*' -o -name 'baseline-phase1' -o -name '.evidence' \) -prune -o -type f -name '*.sh' -print | sort)
 if [[ $syntax_ok -eq 1 ]]; then
     echo "[PASS] 所有 .sh 语法通过"
 else
@@ -53,13 +85,7 @@ run_group "signals（INT/TERM/HUP 回滚）" bash "$SCRIPT_DIR/test-signals.sh"
 run_group "exporter-framework（28 项行为）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
 
-printf '\n==============================================================\n'
 if [[ $failed -eq 0 ]]; then
-    printf '全部测试组通过：%d/%d\n' "$total" "$total"
-    printf '提示：phase1 原始 82 项基线请另跑 bash tests/baseline-phase1/run-regression.sh\n'
-    printf '==============================================================\n'
     exit 0
 fi
-printf '存在失败测试组：%d/%d 失败\n' "$failed" "$total" >&2
-printf '==============================================================\n'
 exit 1

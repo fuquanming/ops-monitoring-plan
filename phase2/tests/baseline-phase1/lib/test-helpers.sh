@@ -14,15 +14,39 @@ TESTS_DIR="$(cd "$HELPERS_DIR/.." && pwd)"
 PHASE2_DIR="$(cd "$TESTS_DIR/../.." && pwd)"
 PHASE1_DIR="${PHASE1_DIR:-$(cd "$PHASE2_DIR/../phase1" && pwd)}"
 
+# 某些执行环境会注入 rm/rmdir shell 函数或通过 BASH_ENV 注入 shim，覆盖 PATH 中的测试桩；
+# 测试只在临时 fixture 内操作，这里取消函数与 BASH_ENV，保证桩命令/真实命令行为可预期。
+unset -f rm rmdir 2>/dev/null || true
+unset BASH_ENV 2>/dev/null || true
+
 PASS_COUNT=0
 FAIL_COUNT=0
 TEST_WORKSPACE=""
 TEST_TMP_BASE="$TESTS_DIR/.tmp"
 
+# ---------------------------------------------------------------------------
+# T2：工作根与清理协议（唯一实现见 lib/workroot.sh）
+# ---------------------------------------------------------------------------
+# shellcheck source=/dev/null
+source "$TESTS_DIR/../lib/workroot.sh"
+
+TESTS_CANON="$(cd "$TESTS_DIR" && pwd -P)"
+EVIDENCE_ROOT="$TESTS_DIR/.evidence"
+KEEP_EVIDENCE_DST=""
+TEST_WORKSPACE_OWNED=0
+__EXIT_TRAP_INSTALLED="${__EXIT_TRAP_INSTALLED:-0}"
+__EXIT_RUNNING="${__EXIT_RUNNING:-0}"
+OWNED_DIRS="${OWNED_DIRS:-}"
+WORKROOT_CANON="${WORKROOT_CANON:-}"
+
 # 断言通过：打印 [PASS] 并计数
 pass() {
     PASS_COUNT=$((PASS_COUNT + 1))
     printf '  [PASS] %s\n' "$*"
+}
+
+skip() {
+    printf '  [SKIP] %s\n' "$*"
 }
 
 # 断言失败：打印 [FAIL] 并计数（不退出，继续跑后续断言）
@@ -75,16 +99,38 @@ assert_dir_exists() {
     if [[ -d "$1" ]]; then pass "$2"; else fail "$2（目录不存在：$1）"; fi
 }
 
-# 创建本次用例的临时工作目录，并在退出时清理（只清理本工具创建的临时目录）
-# 注意：不能直接用系统 /tmp 作为 --root（phase1 的 normalize_root 禁止 /tmp 顶层目录）；
-#       这里放在 phase2/tests/.tmp 下，路径为 POSIX 形式（Git Bash 也返回 /c/...）。
+# 创建本次用例的临时工作区，并登记到工作根（清理由 on_exit 统一负责）
+# A 预检取根（默认根才创建）→ B 建区 → C 装 trap → D 规范化 → E 登记
+# 注意：此处强杀 B→C 之间会留下一个空目录且无标记，只能人工删（已在设计里声明）。
 new_workspace() {
-    mkdir -p "$TEST_TMP_BASE"
-    TEST_WORKSPACE="$(mktemp -d "$TEST_TMP_BASE/regression.XXXXXX")" || {
-        echo "无法创建临时目录" >&2
+    WORKROOT_CANON="$(workroot_require)" || {
+        printf '[失败] 工作根不可用（rc=%s），无法创建测试工作区\n' "$?" >&2
         exit 1
     }
-    trap 'rm -rf "${TEST_WORKSPACE:-}" 2>/dev/null || true; rmdir "${TEST_TMP_BASE:-}" 2>/dev/null || true' EXIT
+    TEST_WORKSPACE="$(mktemp -d "$WORKROOT_CANON/regression.XXXXXX")" || {
+        printf '[失败] 无法创建临时目录：%s/regression.XXXXXX\n' "$WORKROOT_CANON" >&2
+        exit 12
+    }
+    TEST_WORKSPACE_OWNED=1
+    if [[ "${__EXIT_TRAP_INSTALLED:-0}" != 1 ]]; then
+        trap on_exit EXIT
+        __EXIT_TRAP_INSTALLED=1
+    fi
+    TEST_WORKSPACE_CANON="$( cd -- "$TEST_WORKSPACE" 2>/dev/null && pwd -P )" || {
+        printf '[失败] 无法规范化工作区：%s\n' "$TEST_WORKSPACE" >&2
+        exit 12
+    }
+    if owned_dir_register "$TEST_WORKSPACE"; then
+        :
+    else
+        rc=$?
+        if [[ $rc -eq 14 ]]; then
+            printf '[警告] 归属标记写入失败（rc=14），仍按注册表授权清理：%s\n' "$TEST_WORKSPACE" >&2
+        else
+            printf '[失败] 工作区登记失败（rc=%s），拒绝继续（未登记则清理必拒）：%s\n' "$rc" "$TEST_WORKSPACE" >&2
+            exit 10
+        fi
+    fi
     printf '%s\n' "$TEST_WORKSPACE"
 }
 
@@ -228,6 +274,302 @@ state="${STUB_STATE:-/tmp/phase2-stub-state}"; u="${@: -1}"; rm -f "$state/user_
 state="${STUB_STATE:-/tmp/phase2-stub-state}"; g="${@: -1}"; rm -f "$state/group_$g"; exit 0'
     stub "$stub_dir/flock" '#!/usr/bin/env bash
 exit 0'
+}
+
+# ---------------------------------------------------------------------------
+# T2：清理 / 证据保留 / EXIT 尾部
+# ---------------------------------------------------------------------------
+
+# 只保留 [A-Za-z0-9._-]，其余字符逐个替换为 -
+sanitize_label() {
+    local s="${1:-}" out="" ch i
+    for (( i = 0; i < ${#s}; i++ )); do
+        ch="${s:i:1}"
+        case "$ch" in
+            [A-Za-z0-9._-]) out="$out$ch" ;;
+            *) out="$out-" ;;
+        esac
+    done
+    printf '%s\n' "$out"
+}
+
+write_keep_marker() {
+    [[ -n "${TEST_WORKSPACE:-}" ]] || return 1
+    printf 'phase2-tests: 该目录因证据保留/清理失败而保留，请人工处理后删除。\n' \
+        > "$TEST_WORKSPACE/.phase2-test-keep" 2>/dev/null || return 1
+    return 0
+}
+
+# cleanup_workspace：五阶段唯一顺序（转态 → A → B → 删除 → 失败即先撤 A+B 再回滚）
+cleanup_workspace() {
+    local rc
+    if [[ -z "${TEST_WORKSPACE:-}" ]]; then
+        printf '[拒绝] 工作区变量为空\n' >&2
+        return 10
+    fi
+    if [[ -z "${TEST_WORKSPACE_CANON:-}" ]]; then
+        printf '[拒绝] 工作区 canonical 为空（登记或规范化未完成）：%s\n' "$TEST_WORKSPACE" >&2
+        return 10
+    fi
+    if [[ ! -e "$TEST_WORKSPACE" && ! -L "$TEST_WORKSPACE" ]]; then
+        return 0
+    fi
+
+    if mark_cleanup_allowed "$TEST_WORKSPACE"; then
+        :
+    else
+        rc=$?
+        return "$rc"
+    fi
+
+    if workroot_pending_add "$TEST_WORKSPACE_CANON"; then
+        :
+    else
+        mark_active "$TEST_WORKSPACE" \
+            || printf '[告警] 状态回滚失败：%s\n' "$TEST_WORKSPACE" >&2
+        printf '[拒绝] 未能写入删除凭据 A，工作区保留（账本无 A，跨轮次不会删）：%s\n' "$TEST_WORKSPACE" >&2
+        return 10
+    fi
+
+    if workroot_busy_add "$TEST_WORKSPACE_CANON"; then
+        :
+    else
+        printf '[拒绝] 未能写入 busy 凭据，本轮不删除；下次启动清理会继续：%s\n' "$TEST_WORKSPACE" >&2
+        return 10
+    fi
+
+    if cleanup_owned_dir "$TEST_WORKSPACE" inproc; then
+        return 0
+    else
+        rc=$?
+    fi
+
+    if workroot_pending_drop "$TEST_WORKSPACE_CANON"; then
+        mark_active "$TEST_WORKSPACE" \
+            || printf '[告警] 状态回滚失败，但账本已撤销，跨轮次仍会拒绝：%s\n' "$TEST_WORKSPACE" >&2
+    else
+        printf '[严重] 账本未能撤销，busy 记录仍在，跨轮次不会删：%s\n' "$TEST_WORKSPACE" >&2
+        printf '[严重] 二选一：\n' >&2
+        printf '       ① 保留现场：从 %s/.phase2-test-pending 删掉下面两整行（精确匹配，勿用正则）\n' "${WORKROOT_CANON:-}" >&2
+        printf '          A %s\n' "$TEST_WORKSPACE_CANON" >&2
+        printf '          B %s\n' "$TEST_WORKSPACE_CANON" >&2
+        printf '       ② 不再需要现场：rm -rf -- %s（下一轮 prune 会自动剔除这两行）\n' "$TEST_WORKSPACE" >&2
+        mark_active "$TEST_WORKSPACE" \
+            || printf '[告警] 状态回滚失败：%s\n' "$TEST_WORKSPACE" >&2
+    fi
+    return "$rc"
+}
+
+# evidence_complete <src> <dst>：四张清单 + 逐链接字节比对；只证明内容级一致
+evidence_complete() (
+    local src="$1" dst="$2" o="" n1 n2 p
+    o="$(mktemp -d "${TMPDIR:-/tmp}/t2-evidence.XXXXXX")" || return 20
+    trap 'rm -rf -- "${o:-}" || printf "[告警] evidence_complete 临时目录未清理：%s\n" "$o" >&2' EXIT
+
+    manifest_wc() {
+        local n
+        if n="$(wc -l < "$1")"; then printf '%s\n' "$n"; else
+            printf '[证据校验失败] reason=manifest-wc\n' >&2
+            return 20
+        fi
+    }
+    list_to() {
+        local dir="$1" out="$2"; shift 2
+        if ( cd "$dir" && find . "$@" -print ) > "$out"; then :; else
+            printf '[证据校验失败] reason=manifest-find\n' >&2
+            return 20
+        fi
+        if LC_ALL=C sort -o "$out" "$out"; then :; else
+            printf '[证据校验失败] reason=manifest-sort\n' >&2
+            return 20
+        fi
+    }
+    list_same() {
+        if cmp -s -- "$1" "$2"; then return 0; fi
+        printf '[证据校验失败] manifest=%s\n' "$3" >&2
+        return 20
+    }
+
+    # 0a/0b：生成任何清单之前先拒绝含换行路径与特殊文件
+    if ( cd "$src" && find . -name $'*\n*' -print -quit ) > "$o/nl"; then :; else return 20; fi
+    if [[ -s "$o/nl" ]]; then
+        printf '[证据校验失败] reason=newline-in-path path=%s\n' "$(cat -- "$o/nl")" >&2
+        return 20
+    fi
+    if ( cd "$src" && find . ! -type f ! -type d ! -type l -print -quit ) > "$o/sf"; then :; else return 20; fi
+    if [[ -s "$o/sf" ]]; then
+        printf '[证据校验失败] reason=special-file path=%s\n' "$(cat -- "$o/sf")" >&2
+        return 20
+    fi
+
+    list_to "$src" "$o/1a" -type f || return 20
+    list_to "$dst" "$o/1b" -type f || return 20
+    list_same "$o/1a" "$o/1b" files || return 20
+
+    list_to "$src" "$o/2a" -type d || return 20
+    list_to "$dst" "$o/2b" -type d || return 20
+    list_same "$o/2a" "$o/2b" dirs || return 20
+
+    list_to "$src" "$o/3a" -type l || return 20
+    list_to "$dst" "$o/3b" -type l || return 20
+    list_same "$o/3a" "$o/3b" symlinks || return 20
+
+    if ( cd "$src" && find . -type f -exec sha256sum -- {} + ) > "$o/4a"; then :; else return 20; fi
+    if ( cd "$dst" && find . -type f -exec sha256sum -- {} + ) > "$o/4b"; then :; else return 20; fi
+    if LC_ALL=C sort -o "$o/4a" "$o/4a"; then :; else printf '[证据校验失败] reason=manifest-sort\n' >&2; return 20; fi
+    if LC_ALL=C sort -o "$o/4b" "$o/4b"; then :; else printf '[证据校验失败] reason=manifest-sort\n' >&2; return 20; fi
+    list_same "$o/4a" "$o/4b" contents || return 20
+
+    while IFS= read -r p; do
+        if readlink -- "$src/$p" > "$o/t1.raw"; then :; else
+            printf '[证据校验失败] reason=readlink path=%s\n' "$p" >&2
+            return 20
+        fi
+        if readlink -- "$dst/$p" > "$o/t2.raw"; then :; else
+            printf '[证据校验失败] reason=readlink path=%s\n' "$p" >&2
+            return 20
+        fi
+        n1="$(manifest_wc "$o/t1.raw")" || return 20
+        n2="$(manifest_wc "$o/t2.raw")" || return 20
+        if (( n1 >= 2 || n2 >= 2 )); then
+            printf '[证据校验失败] reason=newline-in-symlink-target path=%s\n' "$p" >&2
+            return 20
+        fi
+        if cmp -s -- "$o/t1.raw" "$o/t2.raw"; then :; else
+            printf '[证据校验失败] manifest=symlink-targets path=%s\n' "$p" >&2
+            return 20
+        fi
+    done < "$o/3a"
+    return 0
+)
+
+# keep_evidence <rc>：只在 FAIL_COUNT>0 / rc≠0 / PHASE2_TEST_KEEP=1 时调用
+keep_evidence() {
+    local rc="${1:-0}" ev dst label suffix utc cp_rc
+    # 工作区为空时绝不复制：否则 cp -a "$TEST_WORKSPACE/." 会变成 cp -a "/."（整盘复制）
+    if [[ -z "${TEST_WORKSPACE:-}" ]]; then
+        printf '[证据校验失败] reason=workspace-empty\n' >&2
+        return 30
+    fi
+    # canonical 必须非空且在工作根之下：拦住「变量被改成 /」这类夹具，哪怕它已经装了 trap
+    if [[ -z "${TEST_WORKSPACE_CANON:-}" ]] || ! path_within "$TEST_WORKSPACE_CANON" "${WORKROOT_CANON:-}"; then
+        printf '[证据校验失败] reason=workspace-outside path=%s\n' "${TEST_WORKSPACE_CANON:-}" >&2
+        return 30
+    fi
+    if [[ -L "$EVIDENCE_ROOT" ]]; then
+        printf '[证据校验失败] reason=evidence-escape path=%s\n' "$EVIDENCE_ROOT" >&2
+        return 30
+    fi
+    if ! mkdir -p -- "$EVIDENCE_ROOT" 2>/dev/null; then
+        printf '[证据失败] 未能创建证据目录（EVIDENCE_ROOT=%s）\n' "$EVIDENCE_ROOT" >&2
+        return 30
+    fi
+    ev="$( cd -- "$EVIDENCE_ROOT" 2>/dev/null && pwd -P )" || {
+        printf '[证据校验失败] reason=evidence-escape path=%s\n' "$EVIDENCE_ROOT" >&2
+        return 30
+    }
+    if ! path_within "$ev" "$TESTS_CANON" || [[ "${ev##*/}" != ".evidence" ]]; then
+        printf '[证据校验失败] reason=evidence-escape path=%s\n' "$ev" >&2
+        return 30
+    fi
+    label="$(sanitize_label "${PHASE2_TEST_LABEL:-test}")"
+    [[ -n "$label" ]] || label="test"
+    if (( ${FAIL_COUNT:-0} > 0 )); then
+        suffix="fail"
+    elif (( rc != 0 )); then
+        suffix="error"
+    else
+        suffix="keep"
+    fi
+    suffix="$(sanitize_label "$suffix")"
+    [[ -n "$suffix" ]] || suffix="evidence"
+    utc="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null)"
+    [[ -n "$utc" ]] || utc="19700101T000000Z"
+    dst="$(mktemp -d "$ev/$label-$suffix-$utc-XXXXXX")" || {
+        printf '[证据失败] 未能创建证据目录（EVIDENCE_ROOT=%s）\n' "$ev" >&2
+        return 30
+    }
+    KEEP_EVIDENCE_DST="$dst"
+    if ! mkdir -p -- "$dst/workspace" 2>/dev/null; then
+        printf '[证据失败] 证据目录=<%s>\n' "$dst" >&2
+        return 30
+    fi
+    if cp -a "$TEST_WORKSPACE/." "$dst/workspace/"; then cp_rc=0; else cp_rc=$?; fi
+    if ! evidence_complete "$TEST_WORKSPACE" "$dst/workspace"; then
+        printf '[证据失败] 证据目录=<%s>\n' "$dst" >&2
+        return 30
+    fi
+    if ! write_meta "$dst" "$WORKROOT_CANON" "$TEST_WORKSPACE_CANON" "${FAIL_COUNT:-0}" "$rc" "${PHASE2_TEST_KEEP:-0}" "$cp_rc"; then
+        printf '[证据失败] 证据目录=<%s>\n' "$dst" >&2
+        return 30
+    fi
+    printf '[保留] %s\n' "$dst"
+    printf '[保留] %s\n' "$dst" >&2
+    return 0
+}
+
+# 尽力保护现场：先回滚状态（keep 标记会让授权直接拒绝），再补 keep 标记
+protect_workspace() {
+    if ! mark_active "${TEST_WORKSPACE:-}" 2>/dev/null; then
+        printf '[警告] 保护标记未完全写入：%s\n' "${TEST_WORKSPACE:-}" >&2
+        return 0
+    fi
+    if ! write_keep_marker; then
+        printf '[警告] 保护标记未完全写入：%s\n' "${TEST_WORKSPACE:-}" >&2
+        return 0
+    fi
+    return 0
+}
+
+on_exit() {
+    local rc=$?
+    if [[ "${__EXIT_RUNNING:-0}" == 1 ]]; then exit "$rc"; fi
+    __EXIT_RUNNING=1
+
+    local want=0 keep_rc=0 clean_rc=0
+    if (( ${FAIL_COUNT:-0} > 0 )) || (( rc != 0 )) || [[ "${PHASE2_TEST_KEEP:-0}" == 1 ]]; then
+        want=1
+    fi
+
+    if (( want )); then
+        if keep_evidence "$rc"; then keep_rc=0; else keep_rc=$?; fi
+    fi
+
+    if (( keep_rc == 30 )); then
+        protect_workspace
+        printf '[证据失败] 证据目录=%s\n' "${KEEP_EVIDENCE_DST:-（未创建）}" >&2
+        printf '[保留] 证据复制失败，原工作区不删除：%s\n' "${TEST_WORKSPACE:-}" >&2
+        printf '[保留] 原始退出码=%s（因证据保留失败，最终退出码=30）\n' "$rc" >&2
+        exit 30
+    fi
+
+    if cleanup_workspace; then clean_rc=0; else clean_rc=$?; fi
+
+    case "$clean_rc" in
+        0)  ;;
+        10|14)
+            if (( clean_rc == 14 )); then
+                printf '[拒绝] 状态转换失败（标记仍为 ACTIVE），现场保留：%s\n' "${TEST_WORKSPACE:-}" >&2
+            fi
+            printf '[拒绝] 工作区未清理（授权不成立，或删除凭据 A/B 写不进），现场保留：%s\n' "${TEST_WORKSPACE:-}" >&2
+            printf '[拒绝] 原始退出码=%s（因清理被拒，最终退出码=%s）\n' "$rc" "$(workroot_exit_code_map "$clean_rc" "$rc")" >&2
+            exit "$(workroot_exit_code_map "$clean_rc" "$rc")"
+            ;;
+        20)
+            protect_workspace
+            printf '[失败] 清理失败：%s\n' "${TEST_WORKSPACE:-}" >&2
+            printf '[失败] 原始退出码=%s（因清理失败，最终退出码=%s）\n' "$rc" "$(workroot_exit_code_map "$clean_rc" "$rc")" >&2
+            exit "$(workroot_exit_code_map "$clean_rc" "$rc")"
+            ;;
+        *)
+            protect_workspace
+            printf '[失败] 未知清理返回码=%s，现场保留：%s\n' "$clean_rc" "${TEST_WORKSPACE:-}" >&2
+            printf '[失败] 原始退出码=%s（最终退出码=%s）\n' "$rc" "$(workroot_exit_code_map "$clean_rc" "$rc")" >&2
+            exit "$(workroot_exit_code_map "$clean_rc" "$rc")"
+            ;;
+    esac
+
+    exit "$rc"
 }
 
 # 用例结束：汇总并返回退出码

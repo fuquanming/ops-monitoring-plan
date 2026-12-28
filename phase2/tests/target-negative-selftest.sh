@@ -5,7 +5,7 @@
 #   1) 真实 symlink 恶意归档成员拒绝
 #   2) 根目录 symlink（--root 指向符号链接）拒绝
 #   3) GNU tar PAX / GNU longname 恶意长路径归档拒绝
-# 依赖：Bash、GNU tar、gzip、GNU coreutils（mktemp/ln/find/realpath 等）
+# 依赖：Bash、GNU tar、gzip、GNU coreutils（mktemp/ln/find/rm/rmdir 等；不依赖 realpath）
 # 用法：
 #   bash target-negative-selftest.sh [deploy目录]
 #   默认：优先使用脚本所在仓库的 ../deploy；否则尝试 /home/deploy
@@ -36,6 +36,8 @@ PLATFORM_CTL="$DEPLOY_DIR/platform-ctl.sh"
 
 # shellcheck source=/dev/null
 source "$ARCHIVE_SH"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/workroot.sh"
 
 PASS=0
 FAIL=0
@@ -44,12 +46,24 @@ pass() { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL + 1)); printf '  [FAIL] %s\n' "$*" >&2; }
 skip() { SKIP=$((SKIP + 1)); printf '  [SKIP] %s\n' "$*"; }
 
-TMP="$(mktemp -d /tmp/phase2-negative-selftest.XXXXXX)" || {
-    printf '[失败] 无法在 /tmp 创建临时目录\n' >&2
-    exit 1
+# 取锁 → 建目录 → 装 trap → 登记（与 test-tar-safety.sh 同构）
+WORKROOT_CANON="$(workroot_require)" || { printf '[失败] 工作根不可用\n' >&2; exit $?; }
+WR="$WORKROOT_CANON"
+workroot_lock || exit $?
+TMP="$(mktemp -d "$WR/negative-selftest.XXXXXX")" || {
+    printf '[失败] 无法创建临时目录：%s/negative-selftest.XXXXXX\n' "$WR" >&2
+    workroot_unlock
+    exit 12
 }
-cleanup() { rm -rf "$TMP" 2>/dev/null || true; }
-trap cleanup EXIT
+trap 'rc=$?
+      unset -f rm rmdir 2>/dev/null
+      workroot_script_exit "$TMP" "$rc"' EXIT
+owned_dir_register "$TMP" || {
+    rc=$?
+    printf '[失败] 临时目录登记失败（rc=%s），已尽力清理\n' "$rc" >&2
+    printf '[失败] 临时目录未清理，请人工删除：%s\n' "$TMP" >&2
+    exit "$rc"
+}
 
 printf '目标机负向安全自检\n'
 printf '  deploy 目录：%s\n' "$DEPLOY_DIR"

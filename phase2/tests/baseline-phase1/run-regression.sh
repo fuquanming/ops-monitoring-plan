@@ -23,9 +23,21 @@ case_selected() {
     return 1
 }
 
+# phase1 必须与 phase2 同级：缺失时直接给出可操作提示，
+# 否则每个用例会各自撞一次「cd: .../phase1: 没有那个文件或目录」而看不出该补什么
+if [[ -z "${PHASE1_DIR:-}" ]]; then
+    PHASE1_DIR="$(cd "$SCRIPT_DIR/../../../phase1" 2>/dev/null && pwd -P || true)"
+fi
+if [[ -z "$PHASE1_DIR" || ! -d "$PHASE1_DIR" ]]; then
+    printf '[失败] 找不到 phase1：%s 不存在（phase1 需与 phase2 同级，或用 PHASE1_DIR 指定）\n' \
+        "$SCRIPT_DIR/../../../phase1" >&2
+    exit 2
+fi
+export PHASE1_DIR
+
 printf '==============================================================\n'
 printf ' Phase 2 回归测试基线（只读调用 phase1）\n'
-printf ' phase1 路径：%s\n' "${PHASE1_DIR:-$SCRIPT_DIR/../../../phase1}"
+printf ' phase1 路径：%s\n' "$PHASE1_DIR"
 printf '==============================================================\n'
 
 total=0

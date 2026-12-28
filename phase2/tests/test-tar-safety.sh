@@ -7,6 +7,8 @@ unset BASH_ENV 2>/dev/null || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 DEPLOY="$(cd "$SCRIPT_DIR/../deploy" && pwd -P)"
 source "$DEPLOY/adapters/linux-systemd-openresty/archive.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/workroot.sh"
 
 PASS=0
 FAIL=0
@@ -15,8 +17,24 @@ pass() { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL+1)); printf '  [FAIL] %s\n' "$*" >&2; }
 skip() { SKIP=$((SKIP+1)); printf '  [SKIP] %s\n' "$*"; }
 
-TMP="$(mktemp -d "$SCRIPT_DIR/.tar-test.XXXXXX")" || { echo "无法创建临时目录" >&2; exit 1; }
-trap 'unset -f rm rmdir 2>/dev/null || true; rm -rf "$TMP" 2>/dev/null || true' EXIT
+# 取锁 → 建目录 → 装 trap → 登记（顺序不可换：锁早于建区防启动清理互删，trap 早于登记防无人回收）
+WORKROOT_CANON="$(workroot_require)" || exit $?
+WR="$WORKROOT_CANON"
+workroot_lock || exit $?
+TMP="$(mktemp -d "$WR/.tar-test.XXXXXX")" || {
+    printf '[失败] 无法创建临时目录：%s/.tar-test.XXXXXX\n' "$WR" >&2
+    workroot_unlock
+    exit 12
+}
+trap 'trap_rc=$?
+      unset -f rm rmdir 2>/dev/null
+      workroot_script_exit "$TMP" "$trap_rc"' EXIT
+owned_dir_register "$TMP" || {
+    rc=$?
+    printf '[失败] 临时目录登记失败（rc=%s），已尽力清理\n' "$rc" >&2
+    printf '[失败] 临时目录未清理，请人工删除：%s\n' "$TMP" >&2
+    exit "$rc"
+}
 
 SRC="$TMP/src"
 mkdir -p "$SRC/redis_exporter-v1"
