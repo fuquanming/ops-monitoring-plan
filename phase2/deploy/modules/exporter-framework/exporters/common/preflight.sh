@@ -59,7 +59,7 @@ exporter_preflight() {
     if [[ -e "$anchor" || -L "$anchor" || -e "$unit" || -L "$unit" ||
         -e "$P1_RUNTIME/$EXPORTER_BIN" || -L "$P1_RUNTIME/$EXPORTER_BIN" ||
         -e "$CONFIG_FILE" || -L "$CONFIG_FILE" ]] ||
-        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        exporter_systemd_is_active "$SERVICE_NAME"; then
         if [[ $managed -eq 0 ]]; then
             die "检测到同名 Exporter 产物/服务（$SERVICE_NAME）但不在本工具 manifest 中，拒绝覆盖/停用" \
                 "ls -l $unit $anchor $P1_RUNTIME/$EXPORTER_BIN $CONFIG_FILE 2>/dev/null; systemctl status $SERVICE_NAME --no-pager" \
@@ -69,9 +69,9 @@ exporter_preflight() {
 
     if [[ $managed -eq 0 ]]; then
         local frag=""
-        if command -v systemctl >/dev/null 2>&1; then
-            frag="$(systemctl show -p FragmentPath --value "$SERVICE_NAME.service" 2>/dev/null || true)"
-            if [[ -n "$frag" ]] || systemctl is-enabled --quiet "$SERVICE_NAME.service" 2>/dev/null; then
+        if linux_systemd_available; then
+            frag="$(linux_systemd_fragment_path "$SERVICE_NAME.service" 2>/dev/null || true)"
+            if [[ -n "$frag" ]] || exporter_systemd_is_enabled "$SERVICE_NAME.service"; then
                 die "检测到系统已存在同名单元/已启用服务：$SERVICE_NAME.service（FragmentPath=${frag:-未知}），且不在本工具 manifest 中，拒绝覆盖/停用" \
                     "systemctl status $SERVICE_NAME --no-pager; systemctl show -p FragmentPath $SERVICE_NAME.service" \
                     "如为其他工具/人工部署，请先改名/移出或人工确认后再安装"
@@ -96,7 +96,7 @@ exporter_preflight() {
     # 端口占用检查（已存在的本工具服务允许占用）
     say "  [预检查] 检查端口占用：$LISTEN_PORT"
     if command -v ss >/dev/null 2>&1; then
-        if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        if exporter_systemd_is_active "$SERVICE_NAME"; then
             say "  [预检查] 本工具服务已运行，允许继续使用端口：$LISTEN_PORT"
         elif ss -lntp 2>/dev/null | grep -Eq "[:.]${LISTEN_PORT}[[:space:]]"; then
             die "端口 ${LISTEN_PORT} 已被占用（非本服务 ${SERVICE_NAME}）" "ss -lntp | grep ${LISTEN_PORT}" "释放端口或修改模块配置后重试"

@@ -37,7 +37,7 @@ ADAPTER_DIR="$PLATFORM_ROOT/adapters/linux-systemd-openresty"
 for _lib in paths.sh lib.sh manifest.sh evidence.sh registry.sh allowlist.sh resources.sh; do
     [[ -f "$COMMON_DIR/$_lib" ]] || { printf '[失败] 缺少公共库：%s\n' "$COMMON_DIR/$_lib" >&2; exit 1; }
 done
-for _adapter in network.sh archive.sh; do
+for _adapter in network.sh systemd.sh archive.sh; do
     [[ -f "$ADAPTER_DIR/$_adapter" ]] || { printf '[失败] 缺少适配脚本：%s\n' "$ADAPTER_DIR/$_adapter" >&2; exit 1; }
 done
 
@@ -57,6 +57,7 @@ source "$COMMON_DIR/lib.sh"
 source "$COMMON_DIR/manifest.sh"
 source "$COMMON_DIR/evidence.sh"
 source "$ADAPTER_DIR/network.sh"
+source "$ADAPTER_DIR/systemd.sh"
 source "$ADAPTER_DIR/archive.sh"
 
 # 注册表/白名单/资源声明三个库只定义函数，装配时不加载注册表：
@@ -340,13 +341,13 @@ uninstall_rollback() {
     fi
     if command -v systemctl >/dev/null 2>&1; then
         say "  [回滚] 执行：systemctl daemon-reload"
-        systemctl daemon-reload >/dev/null 2>&1 || errs="$errs daemon-reload"
+        linux_systemd_daemon_reload >/dev/null 2>&1 || errs="$errs daemon-reload"
         # E03：卸载回滚只恢复 active，不记录/恢复 enabled。
         if [[ "${UNINSTALL_SERVICE_WAS_ACTIVE:-0}" -eq 1 && -f "$unit" ]]; then
             say "  [回滚] 恢复原服务 active 状态：$SERVICE_NAME（enable + restart）"
-            systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs enable-old"
-            systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs restart-old"
-            systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null || errs="$errs old-service-not-active"
+            linux_systemd_enable "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs enable-old"
+            linux_systemd_restart "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs restart-old"
+            exporter_systemd_is_active "$SERVICE_NAME" || errs="$errs old-service-not-active"
         fi
     fi
     if [[ -n "$errs" ]]; then
@@ -497,7 +498,7 @@ cmd_install() {
 
     # 幂等：已安装、运行正常、manifest/安全/组件校验通过则跳过（不触发网络探测）
     if [[ "$P1_DRY_RUN" != "1" ]]; then
-        if [[ -f "$P1_RUNTIME/$EXPORTER_BIN" ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        if [[ -f "$P1_RUNTIME/$EXPORTER_BIN" ]] && command -v systemctl >/dev/null 2>&1 && exporter_systemd_is_active "$SERVICE_NAME"; then
             say "  [安装] 检测到已安装二进制且服务运行中，检查幂等跳过条件"
             local code skip=1
             code="$(curl --noproxy '*' -sS -m 5 -o /dev/null -w '%{http_code}' "http://${LISTEN_ADDR}:${LISTEN_PORT}/metrics" 2>/dev/null || echo 000)"
@@ -655,7 +656,7 @@ cmd_uninstall() {
         say "  [卸载] 未发现现有 systemd 锚点符号链接：$symlink"
     fi
     UNINSTALL_SERVICE_WAS_ACTIVE=0
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    if command -v systemctl >/dev/null 2>&1 && exporter_systemd_is_active "$SERVICE_NAME"; then
         UNINSTALL_SERVICE_WAS_ACTIVE=1
     fi
     say "  [卸载] 原服务 active 状态：$UNINSTALL_SERVICE_WAS_ACTIVE"
@@ -671,7 +672,7 @@ cmd_uninstall() {
     if [[ $service_managed -eq 1 ]]; then
         if command -v systemctl >/dev/null 2>&1; then
             say "  [卸载] 执行：systemctl disable --now $SERVICE_NAME"
-            systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || die "停止/禁用受管服务失败：$SERVICE_NAME（未删除文件，备份：$bku）" "systemctl status $SERVICE_NAME --no-pager -l" "修复服务状态后重试"
+            linux_systemd_disable_now "$SERVICE_NAME" >/dev/null 2>&1 || die "停止/禁用受管服务失败：$SERVICE_NAME（未删除文件，备份：$bku）" "systemctl status $SERVICE_NAME --no-pager -l" "修复服务状态后重试"
             say "  [卸载] 已停止并禁用服务：$SERVICE_NAME"
         else
             skip "未找到 systemctl，跳过停止/禁用服务：$SERVICE_NAME"
@@ -719,7 +720,7 @@ cmd_uninstall() {
 
     if command -v systemctl >/dev/null 2>&1; then
         say "  [卸载] 执行：systemctl daemon-reload"
-        systemctl daemon-reload >/dev/null 2>&1 || die "systemctl daemon-reload 失败（备份：$bku）" "systemctl daemon-reload"
+        linux_systemd_daemon_reload >/dev/null 2>&1 || die "systemctl daemon-reload 失败（备份：$bku）" "systemctl daemon-reload"
     else
         skip "未找到 systemctl，跳过 daemon-reload"
     fi

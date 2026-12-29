@@ -20,12 +20,31 @@ exporter_install_systemd() {
     manifest_add systemd-unit "$SERVICE_NAME.service"
     say "  [记录] manifest 登记 systemd-unit：$SERVICE_NAME.service"
     say "  [systemd] 执行：systemctl daemon-reload"
-    systemctl daemon-reload || die "systemctl daemon-reload 失败" "systemctl status $SERVICE_NAME"
+    linux_systemd_daemon_reload || die "systemctl daemon-reload 失败" "systemctl status $SERVICE_NAME"
     say "  [systemd] 执行：systemctl enable $SERVICE_NAME"
-    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || die "systemctl enable $SERVICE_NAME 失败" "systemctl status $SERVICE_NAME"
+    linux_systemd_enable "$SERVICE_NAME" || die "systemctl enable $SERVICE_NAME 失败" "systemctl status $SERVICE_NAME"
     say "  [systemd] 执行：systemctl restart $SERVICE_NAME"
-    systemctl restart "$SERVICE_NAME" || die "启动 $SERVICE_NAME 失败" "systemctl status $SERVICE_NAME --no-pager -l; journalctl -u $SERVICE_NAME -n 30"
+    linux_systemd_restart "$SERVICE_NAME" || die "启动 $SERVICE_NAME 失败" "systemctl status $SERVICE_NAME --no-pager -l; journalctl -u $SERVICE_NAME -n 30"
     sleep 1
     say "  [systemd] 等待 1 秒后进入服务校验：$SERVICE_NAME"
     ok "systemd 服务已启动：$SERVICE_NAME"
+}
+
+# ---------------------------------------------------------------------------
+# 调用方谓词（M2-3 批 1 新增；Adapter 保留四态，策略在调用方）
+# 形态由设计稿 §0.6 Q5 冻结：
+#   - is_active：rc=2（无法判定）按「非 active」处理
+#   - is_enabled：rc=2 原样上报，不折叠成 1；enabled/static 视为「已启用」
+# 真值表由 R-33 驱动；Linux 实测见 M2-3-B0-开工前置证据记录.md §2.5/§2.6
+# ---------------------------------------------------------------------------
+exporter_systemd_is_active() {
+    local s
+    s="$(linux_systemd_is_active "${1:-}" 2>/dev/null)" || return 1
+    [[ "$s" == "active" ]]
+}
+
+exporter_systemd_is_enabled() {
+    local s
+    s="$(linux_systemd_is_enabled "${1:-}" 2>/dev/null)" || return 2
+    [[ "$s" == "enabled" || "$s" == "static" ]]
 }

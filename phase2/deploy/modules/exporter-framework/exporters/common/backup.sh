@@ -44,8 +44,8 @@ exporter_backup_init() {
         cp -a "$P1_MANIFEST" "$BK_EXPORTER/manifest.list" || die "备份 manifest 失败" "ls -ld $P1_STATE"
     fi
     if command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then SERVICE_WAS_ACTIVE=1; fi
-        if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then SERVICE_WAS_ENABLED=1; fi
+        if exporter_systemd_is_active "$SERVICE_NAME"; then SERVICE_WAS_ACTIVE=1; fi
+        if exporter_systemd_is_enabled "$SERVICE_NAME"; then SERVICE_WAS_ENABLED=1; fi
     fi
     say "  [备份] 原服务状态：active=$SERVICE_WAS_ACTIVE enabled=$SERVICE_WAS_ENABLED"
     ok "已备份到：$BK_EXPORTER（原服务运行状态：active=$SERVICE_WAS_ACTIVE enabled=$SERVICE_WAS_ENABLED）"
@@ -57,7 +57,7 @@ exporter_rollback() {
 
     if command -v systemctl >/dev/null 2>&1; then
         say "  [回滚] 停止/禁用本次服务：$SERVICE_NAME"
-        if systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1; then
+        if linux_systemd_disable_now "$SERVICE_NAME"; then
             say "  [回滚] 已停止/禁用本次服务：$SERVICE_NAME"
         else
             warn "回滚：停止/禁用服务失败（继续回滚）：$SERVICE_NAME"
@@ -119,15 +119,15 @@ exporter_rollback() {
     fi
     if command -v systemctl >/dev/null 2>&1; then
         say "  [回滚] systemctl daemon-reload"
-        systemctl daemon-reload >/dev/null 2>&1 || errs="$errs daemon-reload"
+        linux_systemd_daemon_reload >/dev/null 2>&1 || errs="$errs daemon-reload"
         if [[ "${SERVICE_WAS_ACTIVE:-0}" -eq 1 && -f "$P1_SYSTEMD_DIR/$SERVICE_NAME.service" ]]; then
             say "  [回滚] 恢复原服务 active 状态：$SERVICE_NAME（enable + restart）"
-            systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs enable-old"
-            systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs restart-old"
-            systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null || errs="$errs old-service-not-active"
+            linux_systemd_enable "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs enable-old"
+            linux_systemd_restart "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs restart-old"
+            exporter_systemd_is_active "$SERVICE_NAME" || errs="$errs old-service-not-active"
         elif [[ "${SERVICE_WAS_ENABLED:-0}" -eq 1 && -f "$P1_SYSTEMD_DIR/$SERVICE_NAME.service" ]]; then
             say "  [回滚] 恢复原服务 enabled 状态：$SERVICE_NAME"
-            systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs enable-old"
+            linux_systemd_enable "$SERVICE_NAME" >/dev/null 2>&1 || errs="$errs enable-old"
         fi
     fi
     if [[ -n "$errs" ]]; then

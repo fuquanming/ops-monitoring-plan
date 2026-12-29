@@ -382,14 +382,38 @@ install_exporter_stubs() {
 
     stub "$stub_dir/systemctl" '#!/usr/bin/env bash
 # 最小 systemd 桩：用 active_/enabled_ 状态文件模拟服务状态
-state="${STUB_STATE:-/tmp/phase2-stub-state}"; svc=""; for a in "$@"; do svc="$a"; done
+# M2-3 批 1：is-active/is-enabled 必须打印状态词并保留真实 rc（R-33 层 1 依赖）
+#   真实 systemctl 对 inactive/disabled/masked 回非 0 但 stdout 有值，故 DUT 以 stdout 为状态源。
+#   状态源优先级：is_active_<unit>/is_enabled_<unit>（内容为状态词）> active_<unit>/enabled_<unit> 标记文件
+#   --quiet 只抑制打印，不改变 rc。
+state="${STUB_STATE:-/tmp/phase2-stub-state}"; unit="${@: -1}"; quiet=0
+for a in "$@"; do [[ "$a" == "--quiet" ]] && quiet=1; done
 case "$1" in
   daemon-reload|enable) exit 0 ;;
-  is-enabled) for a in "$@"; do [[ "$a" == "--quiet" ]] || svc="$a"; done; [[ -f "$state/enabled_$svc" ]] && exit 0 || exit 1 ;;
-  restart|start) : > "$state/active_$svc"; : > "$state/enabled_$svc"; exit 0 ;;
-  stop) rm -f "$state/active_$svc"; exit 0 ;;
-  disable) svc="${svc#--now}"; rm -f "$state/active_$svc" "$state/enabled_$svc"; exit 0 ;;
-  is-active) for a in "$@"; do [[ "$a" == "--quiet" ]] || svc="$a"; done; [[ -f "$state/active_$svc" ]] && exit 0 || exit 3 ;;
+  is-enabled)
+    word="disabled"
+    if [[ -f "$state/is_enabled_$unit" ]]; then word="$(cat "$state/is_enabled_$unit")"
+    elif [[ -f "$state/enabled_$unit" ]]; then word="enabled"; fi
+    case "$word" in
+      enabled|static) rc=0 ;;
+      *) rc=1 ;;
+    esac
+    [[ $quiet -eq 1 ]] || printf "%s\n" "$word"
+    exit "$rc" ;;
+  is-active)
+    word="inactive"
+    if [[ -f "$state/is_active_$unit" ]]; then word="$(cat "$state/is_active_$unit")"
+    elif [[ -f "$state/active_$unit" ]]; then word="active"; fi
+    case "$word" in
+      active) rc=0 ;;
+      failed|inactive) rc=3 ;;
+      *) rc=4 ;;
+    esac
+    [[ $quiet -eq 1 ]] || printf "%s\n" "$word"
+    exit "$rc" ;;
+  restart|start) : > "$state/active_$unit"; : > "$state/enabled_$unit"; exit 0 ;;
+  stop) rm -f "$state/active_$unit"; exit 0 ;;
+  disable) rm -f "$state/active_$unit" "$state/enabled_$unit"; exit 0 ;;
   show) exit 0 ;;
   *) exit 0 ;;
 esac'

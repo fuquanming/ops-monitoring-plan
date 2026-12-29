@@ -2062,7 +2062,8 @@ for f in \
     lib/paths.sh lib/lib.sh lib/manifest.sh lib/evidence.sh lib/registry.sh lib/allowlist.sh lib/resources.sh \
     platform-ctl.sh install-exporter.sh modules/exporter-framework/install-exporter.sh \
     registry/modules.conf \
-    adapters/linux-systemd-openresty/network.sh adapters/linux-systemd-openresty/archive.sh \
+    adapters/linux-systemd-openresty/network.sh adapters/linux-systemd-openresty/systemd.sh \
+    adapters/linux-systemd-openresty/archive.sh \
     modules/exporter-framework/exporters/redis/install.sh \
     modules/exporter-framework/exporters/redis/verify.sh \
     modules/exporter-framework/exporters/redis/uninstall.sh \
@@ -2073,7 +2074,7 @@ for f in \
     [[ -f "$REAL_DEPLOY/$f" ]] || r25_missing="$r25_missing $f"
 done
 if [[ -z "$r25_missing" ]]; then
-    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 2 + redis 模块 7）'
+    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 3 + redis 模块 7）'
 else
     fail "R-25 发布清单缺文件：$r25_missing"
 fi
@@ -2083,6 +2084,240 @@ if [[ -z "$r25_copies" ]]; then
 else
     fail "R-25 deploy/registry/ 之外存在注册表副本：$r25_copies"
 fi
+
+# ===========================================================================
+# R-33：systemd Adapter（9 函数）+ 调用方谓词（M2-3 批 1）
+#   层 1 = 谓词真值表（设计 §3.1-b；自建 systemctl 桩，不依赖 install_exporter_stubs，
+#          避免「桩升级」与「用例期望」互相牵制）
+#   层 2 = 8 处 is-active + 2 处 is-enabled 结构断言（设计 §3.1-a / §3.1-b）
+#   另：缺 systemctl 分支（PATH=/nonexistent 子 shell）、变更类 rc 原样透传（§3.1-c）
+#   任一条不过即记 FAIL；两层都不许用「打印提示」代替断言。
+# ===========================================================================
+echo
+echo "== systemd Adapter 与调用方谓词（R-33） =="
+
+R33_ADP="$REAL_DEPLOY/adapters/linux-systemd-openresty"
+R33_COMMON="$REAL_DEPLOY/modules/exporter-framework/exporters/common"
+source "$R33_ADP/systemd.sh"
+source "$R33_COMMON/systemd.sh"
+
+R33_FAILS=0
+r33_pass() { pass "$1"; }
+r33_fail() { fail "$1"; R33_FAILS=$((R33_FAILS + 1)); }
+
+R33_BIN="$WORK/r33-bin"
+R33_STATE_ROOT="$WORK/r33-state"
+rm -rf -- "$R33_BIN" "$R33_STATE_ROOT"
+mkdir -p "$R33_BIN" "$R33_STATE_ROOT"
+cat > "$R33_BIN/systemctl" <<'R33STUB'
+#!/usr/bin/env bash
+# R-33 专用 systemctl 桩：行为全部由 $R33_STATE 下的文件驱动（每条用例一个独立目录）
+state="${R33_STATE:?}"
+printf '%s\n' "$*" >> "$state/calls.log"
+r33_read() { if [[ -f "$state/$1" ]]; then cat "$state/$1"; else printf '%s' "$2"; fi; }
+case "$1" in
+  is-active)  [[ -f "$state/active_out" ]] && cat "$state/active_out"; exit "$(r33_read active_rc 0)" ;;
+  is-enabled) [[ -f "$state/enabled_out" ]] && cat "$state/enabled_out"; exit "$(r33_read enabled_rc 0)" ;;
+  show)       [[ -f "$state/show_out" ]] && cat "$state/show_out"; exit "$(r33_read show_rc 0)" ;;
+  daemon-reload|enable|restart|disable|reload) exit "$(r33_read change_rc 0)" ;;
+  *) exit 0 ;;
+esac
+R33STUB
+chmod +x "$R33_BIN/systemctl" 2>/dev/null || true
+
+R33_SAVE_PATH="$PATH"
+PATH="$R33_BIN:$PATH"
+export PATH
+export R33_STATE=""
+hash -r 2>/dev/null || true
+
+R33_SEQ=0
+r33_begin() {
+    R33_SEQ=$((R33_SEQ + 1))
+    R33_STATE="$R33_STATE_ROOT/case-$R33_SEQ"
+    rm -rf -- "$R33_STATE"
+    mkdir -p "$R33_STATE"
+}
+r33_state() { printf '%s\n' "$2" > "$R33_STATE/$1"; }
+
+# ---- 层 1：is-active 真值表（6 行，设计 §3.1-b） ----
+r33_row_active() {
+    local label="$1" out="$2" src_rc="$3" want_rc="$4" want_word="$5" want_pred="$6"
+    local got="" got_rc=0 pred_rc=0
+    r33_begin
+    [[ -n "$out" ]] && r33_state active_out "$out"
+    r33_state active_rc "$src_rc"
+    got="$(linux_systemd_is_active redis_exporter)"; got_rc=$?
+    exporter_systemd_is_active redis_exporter || pred_rc=$?
+    if [[ "$got_rc" == "$want_rc" && "$got" == "$want_word" && "$pred_rc" == "$want_pred" ]]; then
+        r33_pass "R-33 is-active $label：Adapter rc=$got_rc「${got}」/ 谓词 rc=$pred_rc"
+    else
+        r33_fail "R-33 is-active $label：期望 Adapter rc=$want_rc「${want_word}」+ 谓词 rc=$want_pred，实际 rc=$got_rc「${got}」+ 谓词 rc=$pred_rc"
+    fi
+}
+r33_row_active "active/0（真）"     active   0 0 active   0
+r33_row_active "inactive/3（假）"   inactive 3 0 inactive 1
+r33_row_active "failed/3（假）"     failed   3 0 failed   1
+r33_row_active "unknown/4（假）"    unknown  4 0 unknown  1
+r33_row_active "空 stdout/1（假）"  ""       1 2 ""       1
+r33_row_active "空 stdout/2（假）"  ""       2 2 ""       1
+
+# ---- 层 1：is-enabled 真值表（四态各一行，设计 §3.1-b） ----
+r33_row_enabled() {
+    local label="$1" out="$2" src_rc="$3" want_rc="$4" want_word="$5" want_pred="$6"
+    local got="" got_rc=0 pred_rc=0
+    r33_begin
+    [[ -n "$out" ]] && r33_state enabled_out "$out"
+    r33_state enabled_rc "$src_rc"
+    got="$(linux_systemd_is_enabled redis_exporter)"; got_rc=$?
+    exporter_systemd_is_enabled redis_exporter || pred_rc=$?
+    if [[ "$got_rc" == "$want_rc" && "$got" == "$want_word" && "$pred_rc" == "$want_pred" ]]; then
+        r33_pass "R-33 is-enabled $label：Adapter rc=$got_rc「${got}」/ 谓词 rc=$pred_rc"
+    else
+        r33_fail "R-33 is-enabled $label：期望 Adapter rc=$want_rc「${want_word}」+ 谓词 rc=$want_pred，实际 rc=$got_rc「${got}」+ 谓词 rc=$pred_rc"
+    fi
+}
+r33_row_enabled "enabled/0（真）"   enabled  0 0 enabled  0
+r33_row_enabled "disabled/1（假）"  disabled 1 0 disabled 1
+r33_row_enabled "static/0（真）"    static   0 0 static   0
+r33_row_enabled "masked/1（假）"    masked   1 0 masked   1
+
+# ---- 层 1：fragment_path 三态 ----
+r33_begin
+r33_state show_out "/etc/systemd/system/redis_exporter.service"
+got="$(linux_systemd_fragment_path redis_exporter.service)"; got_rc=$?
+if [[ $got_rc -eq 0 && "$got" == "/etc/systemd/system/redis_exporter.service" ]]; then
+    r33_pass "R-33 fragment_path：0 + 路径"
+else
+    r33_fail "R-33 fragment_path：期望 0 + 路径，实际 rc=$got_rc「${got}」"
+fi
+r33_begin
+r33_state show_rc 1
+linux_systemd_fragment_path redis_exporter.service >/dev/null 2>&1; got_rc=$?
+if [[ $got_rc -eq 2 ]]; then r33_pass "R-33 fragment_path：查询失败 → 2"; else r33_fail "R-33 fragment_path：查询失败应回 2，实际 $got_rc"; fi
+r33_begin
+r33_state show_rc 0
+got="$(linux_systemd_fragment_path redis_exporter.service)"; got_rc=$?
+if [[ $got_rc -eq 0 && -z "$got" ]]; then r33_pass "R-33 fragment_path：未加载 → 0 + 空串"; else r33_fail "R-33 fragment_path：未加载应回 0 + 空串，实际 rc=$got_rc「${got}」"; fi
+r33_begin
+linux_systemd_fragment_path "" >/dev/null 2>&1; got_rc=$?
+if [[ $got_rc -eq 2 ]]; then r33_pass "R-33 fragment_path：空 unit → 2"; else r33_fail "R-33 fragment_path：空 unit 应回 2，实际 $got_rc"; fi
+
+# ---- 层 1：变更类 rc 原样透传（0 与 3 各一轮，禁止折叠成 0/1） ----
+r33_change_case() {
+    local label="$1" want="$2"; shift 2
+    local rc=0
+    r33_begin
+    r33_state change_rc "$want"
+    "$@" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" == "$want" ]]; then
+        r33_pass "R-33 变更类 $label：rc=$want 原样透传"
+    else
+        r33_fail "R-33 变更类 $label：期望 rc=$want，实际 $rc"
+    fi
+}
+for r33_c in 0 3; do
+    r33_change_case "daemon-reload(rc=$r33_c)" "$r33_c" linux_systemd_daemon_reload
+    r33_change_case "enable(rc=$r33_c)"        "$r33_c" linux_systemd_enable redis_exporter
+    r33_change_case "restart(rc=$r33_c)"       "$r33_c" linux_systemd_restart redis_exporter
+    r33_change_case "disable --now(rc=$r33_c)" "$r33_c" linux_systemd_disable_now redis_exporter
+    r33_change_case "reload(rc=$r33_c)"        "$r33_c" linux_systemd_reload redis_exporter
+done
+r33_begin
+r33_state change_rc 0
+linux_systemd_disable_now redis_exporter >/dev/null 2>&1
+r33_calls="$(cat "$R33_STATE/calls.log" 2>/dev/null || true)"
+if [[ "$r33_calls" == "disable --now redis_exporter" ]]; then
+    r33_pass "R-33 disable --now 一次调用（未拆成 disable + stop）"
+else
+    r33_fail "R-33 disable --now 调用形态不符：[$r33_calls]"
+fi
+
+# ---- 层 1：缺 systemctl 分支（子 shell 内只用 Bash 内建） ----
+r33_begin
+r33_no_cmd="$( PATH=/nonexistent
+               hash -r 2>/dev/null || true
+               source "$R33_ADP/systemd.sh"
+               source "$R33_COMMON/systemd.sh"
+               linux_systemd_available; a=$?
+               linux_systemd_is_active redis_exporter >/dev/null 2>&1; b=$?
+               linux_systemd_is_enabled redis_exporter >/dev/null 2>&1; c=$?
+               exporter_systemd_is_enabled redis_exporter >/dev/null 2>&1; d=$?
+               printf '%s %s %s %s\n' "$a" "$b" "$c" "$d" )"
+if [[ "$r33_no_cmd" == "1 2 2 2" ]]; then
+    r33_pass "R-33 缺 systemctl：available=1、is_active/is_enabled/谓词均 2"
+else
+    r33_fail "R-33 缺 systemctl：期望「1 2 2 2」，实际「${r33_no_cmd}」"
+fi
+
+# ---- 层 2：加载点（设计 §3.1） ----
+R33_IE="$REAL_DEPLOY/modules/exporter-framework/install-exporter.sh"
+r33_struct() {
+    local label="$1" file="$2" lit="$3"
+    if grep -Fq -- "$lit" "$file"; then r33_pass "R-33 结构 $label"; else r33_fail "R-33 结构 $label：未命中「${lit}」（$(basename "$file")）"; fi
+}
+r33_struct_next() {
+    local label="$1" file="$2" anchor="$3" lit="$4"
+    if grep -F -A1 -- "$anchor" "$file" 2>/dev/null | grep -Fq -- "$lit"; then
+        r33_pass "R-33 结构 $label"
+    else
+        r33_fail "R-33 结构 $label：「${anchor}」的紧邻下一行未命中「${lit}」"
+    fi
+}
+r33_zero_calls() {
+    local label="$1" file="$2" pat="$3" n=0
+    n="$(grep -c -- "$pat" "$file" 2>/dev/null || true)"
+    [[ -n "$n" ]] || n=0
+    if [[ "$n" == "0" ]]; then r33_pass "R-33 结构 $label"; else r33_fail "R-33 结构 $label：残留 $n 处「${pat}」"; fi
+}
+r33_struct "加载：_adapter 循环含 systemd.sh" "$R33_IE" 'for _adapter in network.sh systemd.sh archive.sh; do'
+r33_struct "加载：source ADAPTER_DIR/systemd.sh" "$R33_IE" 'source "$ADAPTER_DIR/systemd.sh"'
+
+# ---- 层 2：8 处 is-active（设计 §3.1-a；文本 + 计数双层） ----
+r33_struct "is-active #1 backup.sh:47" "$R33_COMMON/backup.sh" \
+    'if exporter_systemd_is_active "$SERVICE_NAME"; then SERVICE_WAS_ACTIVE=1; fi'
+r33_struct "is-active #2 backup.sh:127" "$R33_COMMON/backup.sh" \
+    'exporter_systemd_is_active "$SERVICE_NAME" || errs="$errs old-service-not-active"'
+r33_struct_next "is-active #3 preflight.sh:62" "$R33_COMMON/preflight.sh" \
+    '-L "$CONFIG_FILE" ]] ||' \
+    'exporter_systemd_is_active "$SERVICE_NAME"; then'
+r33_struct "is-active #4 preflight.sh:99" "$R33_COMMON/preflight.sh" \
+    'if exporter_systemd_is_active "$SERVICE_NAME"; then'
+r33_struct "is-active #5 security.sh:41" "$R33_COMMON/security.sh" \
+    '&& ! exporter_systemd_is_active "$SERVICE_NAME"; then'
+r33_struct "is-active #6 install-exporter.sh:349" "$R33_IE" \
+    'exporter_systemd_is_active "$SERVICE_NAME" || errs="$errs old-service-not-active"'
+r33_struct "is-active #7 install-exporter.sh:500" "$R33_IE" \
+    '[[ -f "$P1_RUNTIME/$EXPORTER_BIN" ]] && command -v systemctl >/dev/null 2>&1 && exporter_systemd_is_active "$SERVICE_NAME"; then'
+r33_struct "is-active #8 install-exporter.sh:658" "$R33_IE" \
+    'if command -v systemctl >/dev/null 2>&1 && exporter_systemd_is_active "$SERVICE_NAME"; then'
+
+# ---- 层 2：2 处 is-enabled ----
+r33_struct "is-enabled #1 backup.sh:48" "$R33_COMMON/backup.sh" \
+    'if exporter_systemd_is_enabled "$SERVICE_NAME"; then SERVICE_WAS_ENABLED=1; fi'
+r33_struct "is-enabled #2 preflight.sh:74" "$R33_COMMON/preflight.sh" \
+    'if [[ -n "$frag" ]] || exporter_systemd_is_enabled "$SERVICE_NAME.service"; then'
+
+# ---- 层 2：四文件不得残留旧调用（lib.sh 归批 5，不在本清单） ----
+r33_zero_calls "零残留 backup.sh systemctl is-active"      "$R33_COMMON/backup.sh"    'systemctl is-active'
+r33_zero_calls "零残留 preflight.sh systemctl is-active"   "$R33_COMMON/preflight.sh" 'systemctl is-active'
+r33_zero_calls "零残留 security.sh systemctl is-active"    "$R33_COMMON/security.sh"  'systemctl is-active'
+r33_zero_calls "零残留 install-exporter.sh is-active"      "$R33_IE"                  'systemctl is-active'
+
+# ---- 层 2：两文件不得残留 is-enabled --quiet ----
+r33_zero_calls "零残留 backup.sh systemctl is-enabled"     "$R33_COMMON/backup.sh"    'systemctl is-enabled'
+r33_zero_calls "零残留 preflight.sh systemctl is-enabled"  "$R33_COMMON/preflight.sh" 'systemctl is-enabled'
+
+if [[ $R33_FAILS -eq 0 ]]; then
+    r33_pass "R-33 汇总：真值表 + 加载点 + 10 处结构断言 + 缺命令 + rc 透传全部通过"
+else
+    r33_fail "R-33 汇总：${R33_FAILS} 条未通过"
+fi
+
+PATH="$R33_SAVE_PATH"
+export PATH
+hash -r 2>/dev/null || true
+unset R33_STATE
 
 # ===========================================================================
 # S6 / A14 守门：manifest_validate_record 的调用点必须「既判返回码、又不静默忽略失败」

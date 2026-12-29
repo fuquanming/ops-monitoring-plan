@@ -78,15 +78,33 @@ chmod 600 "$R2/state/manifest.list"
 : > "$STATE/enabled_redis_exporter"
 cat > "$STUB/systemctl" <<'SYSTEMCTL'
 #!/usr/bin/env bash
-svc="${@: -1}"
+# M2-3 批 1：is-active/is-enabled 打印状态词并保留真实 rc（同共享桩口径）
+svc="${@: -1}"; quiet=0; for a in "$@"; do [[ "$a" == "--quiet" ]] && quiet=1; done
 case "$1" in
   daemon-reload)
     [[ -f "$STUB_STATE/fail_daemon_reload" ]] && exit 1
     exit 0 ;;
   is-active)
-    [[ -f "$STUB_STATE/active_$svc" ]] && exit 0 || exit 3 ;;
+    word="inactive"
+    if [[ -f "$STUB_STATE/is_active_$svc" ]]; then word="$(cat "$STUB_STATE/is_active_$svc")"
+    elif [[ -f "$STUB_STATE/active_$svc" ]]; then word="active"; fi
+    case "$word" in
+      active) rc=0 ;;
+      failed|inactive) rc=3 ;;
+      *) rc=4 ;;
+    esac
+    [[ $quiet -eq 1 ]] || printf "%s\n" "$word"
+    exit "$rc" ;;
   is-enabled)
-    [[ -f "$STUB_STATE/enabled_$svc" ]] && exit 0 || exit 1 ;;
+    word="disabled"
+    if [[ -f "$STUB_STATE/is_enabled_$svc" ]]; then word="$(cat "$STUB_STATE/is_enabled_$svc")"
+    elif [[ -f "$STUB_STATE/enabled_$svc" ]]; then word="enabled"; fi
+    case "$word" in
+      enabled|static) rc=0 ;;
+      *) rc=1 ;;
+    esac
+    [[ $quiet -eq 1 ]] || printf "%s\n" "$word"
+    exit "$rc" ;;
   disable)
     /bin/rm -f "$STUB_STATE/active_$svc" "$STUB_STATE/enabled_$svc"
     exit 0 ;;

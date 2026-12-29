@@ -38,7 +38,7 @@ exporter_security_audit() {
     fi
     if ! id "$SERVICE_USER" >/dev/null 2>&1; then warn "安全审计：系统用户不存在：$SERVICE_USER"; fail=$((fail+1)); else say "  [审计] 系统用户存在：$SERVICE_USER"; fi
     say "  [审计] 检查服务运行状态：$SERVICE_NAME"
-    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then warn "安全审计：服务未运行：$SERVICE_NAME"; fail=$((fail+1)); fi
+    if command -v systemctl >/dev/null 2>&1 && ! exporter_systemd_is_active "$SERVICE_NAME"; then warn "安全审计：服务未运行：$SERVICE_NAME"; fail=$((fail+1)); fi
     if command -v ss >/dev/null 2>&1; then
         local listens bad
         say "  [审计] 检查监听地址（期望仅 127.0.0.1:$LISTEN_PORT）"
