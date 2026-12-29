@@ -196,6 +196,7 @@ backup_file() {
 
 # 检测 OpenResty 配置目录（优先 prod.env，其次常见路径）
 detect_conf_dir() {
+    if declare -F linux_openresty_detect_conf_dir >/dev/null 2>&1; then linux_openresty_detect_conf_dir; return $?; fi
     local d
     for d in "${OPENRESTY_CONF_DIR:-}" "$P1_OPENRESTY_CONF_DIR_DEFAULT" "$P1_OPENRESTY_CONF_DIR_ALT"; do
         [[ -n "$d" && -d "$d" ]] && { printf '%s\n' "$d"; return 0; }
@@ -221,6 +222,7 @@ detect_worker_group() {
 }
 
 reload_openresty() {
+    if declare -F linux_openresty_reload >/dev/null 2>&1; then linux_openresty_reload; return $?; fi
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet openresty 2>/dev/null; then
         systemctl reload openresty 2>/dev/null && return 0
     fi

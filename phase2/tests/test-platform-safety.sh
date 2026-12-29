@@ -2066,6 +2066,7 @@ for f in \
     adapters/linux-systemd-openresty/identity.sh \
     adapters/linux-systemd-openresty/filesystem.sh \
     adapters/linux-systemd-openresty/path.sh \
+    adapters/linux-systemd-openresty/openresty.sh \
     adapters/linux-systemd-openresty/archive.sh \
     modules/exporter-framework/exporters/redis/install.sh \
     modules/exporter-framework/exporters/redis/verify.sh \
@@ -2077,7 +2078,7 @@ for f in \
     [[ -f "$REAL_DEPLOY/$f" ]] || r25_missing="$r25_missing $f"
 done
 if [[ -z "$r25_missing" ]]; then
-    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 6 + redis 模块 7）'
+    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 7 + redis 模块 7）'
 else
     fail "R-25 发布清单缺文件：$r25_missing"
 fi
@@ -3005,7 +3006,7 @@ if [[ -z "$r36_fn_bad" ]]; then
 else
     r36_fail "R-36 函数定义数不符：$r36_fn_bad"
 fi
-r36_has "加载：_adapter 循环含 path.sh" "$R36_IE" 'for _adapter in network.sh systemd.sh identity.sh filesystem.sh path.sh archive.sh'
+r36_has "加载：_adapter 循环含 path.sh" "$R36_IE" 'for _adapter in network.sh systemd.sh identity.sh filesystem.sh path.sh'
 r36_has "加载：source ADAPTER_DIR/path.sh" "$R36_IE" 'source "$ADAPTER_DIR/path.sh"'
 r36_has "安装建链改走 ensure" "$R36_SYS" 'linux_path_symlink_ensure "$anchor" "$unit"'
 r36_next_line "安装建链后紧接 1-c 复核（传 \"\$unit\"）" "$R36_SYS" 'linux_path_symlink_ensure "$anchor" "$unit"' 'exporter_check_anchor_entry_trust_after_ensure "$anchor" "$unit"'
@@ -3544,6 +3545,257 @@ if [[ $R36_FAILS -eq 0 ]]; then
     r36_pass "R-36 汇总：六函数映射 + 回滚态 + 竞态 + 三道信任门（含 skip 清单）"
 else
     r36_fail "R-36 汇总：${R36_FAILS} 条未通过"
+fi
+
+# ===========================================================================
+# R-37：openresty Adapter（3 函数）+ lib.sh 委托守卫（M2-3 批 5）
+#   本批唯一接线证据：**直接 source lib.sh（不经入口）** 后调用 detect_conf_dir /
+#   reload_openresty —— phase2 内这两个函数没有调用方（实测 0 处）。
+#   两条守卫路径必须落在不同进程：只 source lib.sh（无 Adapter → 内置回退）
+#   vs 先 source Adapter 再 source lib.sh（委托）。`declare -F` 一旦成立就不会消失，
+#   所以同一 shell 里既加载又期待回退是无效用例（§6 规则 2）。
+#   还要排掉「碰巧同结果」：哨兵模式把 Adapter 函数换成固定输出，
+#   若委托没发生，哨兵输出就不会出现。
+# ===========================================================================
+echo
+echo "== openresty Adapter 与 lib.sh 委托守卫（R-37） =="
+
+R37_ADP="$REAL_DEPLOY/adapters/linux-systemd-openresty"
+R37_OR="$R37_ADP/openresty.sh"
+R37_LIB="$REAL_DEPLOY/lib/lib.sh"
+R37_IE="$REAL_DEPLOY/modules/exporter-framework/install-exporter.sh"
+R37_DIR="$WORK/r37"
+R37_BIN="$R37_DIR/bin"
+R37_PROBE="$R37_DIR/probe.sh"
+# 探针一律用绝对 bash 启动：④ 的 missing 用例把 PATH 置空，靠 PATH 找 bash 会一并失效
+R37_SH="${BASH:-bash}"
+
+R37_FAILS=0
+r37_pass() { pass "$1"; }
+r37_fail() { fail "$1"; R37_FAILS=$((R37_FAILS + 1)); }
+r37_has() {  # <file> <literal> <label>
+    if grep -Fq -- "$2" "$1" 2>/dev/null; then r37_pass "R-37 结构 $3"; else r37_fail "R-37 结构 $3：未命中「$2」（$(basename "$1")）"; fi
+}
+
+# ---- 层 1：3 函数定义数 + 加载点 + lib.sh 两处守卫 ----
+r37_fn_bad=""
+for _f in linux_openresty_detect_conf_dir linux_openresty_test linux_openresty_reload; do
+    _n="$(grep -cE "^${_f}\(\) \{" "$R37_OR" 2>/dev/null || true)"
+    [[ "$_n" == "1" ]] || r37_fn_bad="$r37_fn_bad $_f($_n)"
+done
+if [[ -z "$r37_fn_bad" ]]; then
+    r37_pass "R-37 三函数各 1 处定义（E 组 3 个，无缺失/重复）"
+else
+    r37_fail "R-37 函数定义数不符：$r37_fn_bad"
+fi
+r37_has "$R37_IE" 'for _adapter in network.sh systemd.sh identity.sh filesystem.sh path.sh openresty.sh archive.sh' \
+    "加载循环含 openresty.sh（path.sh 之后、archive.sh 之前）"
+r37_ln_or="$(grep -nF 'source "$ADAPTER_DIR/openresty.sh"' "$R37_IE" | head -n 1 | cut -d: -f1)"
+r37_ln_sd="$(grep -nF 'source "$ADAPTER_DIR/systemd.sh"' "$R37_IE" | head -n 1 | cut -d: -f1)"
+if [[ -n "$r37_ln_or" && -n "$r37_ln_sd" && "$r37_ln_or" -gt "$r37_ln_sd" ]]; then
+    r37_pass "R-37 结构 source openresty.sh 在 systemd.sh 之后（:${r37_ln_sd} → :${r37_ln_or}，依赖 is_active）"
+else
+    r37_fail "R-37 source 顺序不符：systemd.sh=:${r37_ln_sd} openresty.sh=:${r37_ln_or}"
+fi
+r37_has "$R37_LIB" 'if declare -F linux_openresty_detect_conf_dir >/dev/null 2>&1; then linux_openresty_detect_conf_dir; return $?; fi' \
+    "detect_conf_dir 守卫逐字（委托 + 原样透传 rc）"
+r37_has "$R37_LIB" 'if declare -F linux_openresty_reload >/dev/null 2>&1; then linux_openresty_reload; return $?; fi' \
+    "reload_openresty 守卫逐字（委托 + 原样透传 rc）"
+r37_nl="$(grep -A 1 -F 'detect_conf_dir() {' "$R37_LIB" 2>/dev/null | sed -n '2p')"
+if [[ "$r37_nl" == *'linux_openresty_detect_conf_dir'* ]]; then
+    r37_pass "R-37 结构 detect_conf_dir 守卫是函数体第一行"
+else
+    r37_fail "R-37 detect_conf_dir 守卫不是第一行：$r37_nl"
+fi
+r37_nl="$(grep -A 1 -F 'reload_openresty() {' "$R37_LIB" 2>/dev/null | sed -n '2p')"
+if [[ "$r37_nl" == *'linux_openresty_reload'* ]]; then
+    r37_pass "R-37 结构 reload_openresty 守卫是函数体第一行"
+else
+    r37_fail "R-37 reload_openresty 守卫不是第一行：$r37_nl"
+fi
+r37_has "$R37_LIB" 'for d in "${OPENRESTY_CONF_DIR:-}" "$P1_OPENRESTY_CONF_DIR_DEFAULT" "$P1_OPENRESTY_CONF_DIR_ALT"; do' \
+    "回退体保留 detect_conf_dir 三候选逐字（一行未删）"
+r37_has "$R37_LIB" 'systemctl reload openresty 2>/dev/null && return 0' "回退体保留 systemctl reload 一路"
+r37_has "$R37_LIB" 'openresty -s reload >/dev/null 2>&1 && return 0' "回退体保留 openresty -s reload 一路"
+r37_has "$R37_OR" 'linux_systemd_is_active openresty' "reload 用 Adapter 的 is_active 谓词（不读 --quiet）"
+r37_has "$R37_OR" 'openresty -t 1>/dev/null' "test 固定 -t 且不产生 stdout 值"
+
+# ③ lib.sh 内 is-active 残留（M3-S5 的自动门禁）
+#   口径冲突已按 §4.3 裁决：§3.5 ③/§5.1 M3-S5 要求字面量归零，§4.3 要求「原函数体一行不删、
+#   numstat 恰为 2 0」且称为唯一判据——两者互斥。本批取 §4.3（不删行），故断言改为可验证形态：
+#   残留恰 1 处、文本仍是冻结的回退判定行、且位于 reload_openresty 委托守卫之后（加载 Adapter 后不可达）。
+#   不可达性另有动态证据：R-37 ② 的调用序里委托分支只出现 `is-active openresty`（无 --quiet）。
+r37_ia="$(grep -c 'systemctl is-active' "$R37_LIB" 2>/dev/null || true)"
+r37_ia_ln="$(grep -n 'systemctl is-active' "$R37_LIB" 2>/dev/null | head -n 1 | cut -d: -f1)"
+r37_ia_txt=""
+[[ -n "$r37_ia_ln" ]] && r37_ia_txt="$(sed -n "${r37_ia_ln}p" "$R37_LIB" 2>/dev/null)"
+r37_gd_ln="$(grep -nF 'if declare -F linux_openresty_reload >/dev/null 2>&1' "$R37_LIB" 2>/dev/null | head -n 1 | cut -d: -f1)"
+if [[ "$r37_ia" == "1" && -n "$r37_ia_ln" && -n "$r37_gd_ln" && "$r37_ia_ln" -gt "$r37_gd_ln" \
+      && "$r37_ia_txt" == *'systemctl is-active --quiet openresty'* ]]; then
+    r37_pass "R-37 ③ lib.sh 内 systemctl is-active 残留恰 1 处（:${r37_ia_ln}），位于 reload_openresty 委托守卫（:${r37_gd_ln}）之后 → 加载 Adapter 后不可达"
+else
+    r37_fail "R-37 ③ lib.sh 内 systemctl is-active 残留不符：计数=${r37_ia} 残留行=:${r37_ia_ln} 守卫行=:${r37_gd_ln}（期望恰 1 处、文本为冻结回退判定、且在守卫之后）"
+fi
+
+# ---- 层 2：探针（独立进程跑三模式） ----
+mkdir -p "$R37_BIN" "$R37_DIR/state"
+cat > "$R37_BIN/systemctl" <<'R37SC'
+#!/usr/bin/env bash
+# R-37 专用 systemctl 桩：只实现 is-active / reload，状态与 rc 全部由状态文件驱动
+s="${R37_STATE:?}"; printf 'systemctl|%s\n' "$*" >> "$s/calls.log"
+quiet=0; for a in "$@"; do [[ "$a" == "--quiet" ]] && quiet=1; done
+case "$1" in
+  is-active)
+    w="$(cat "$s/is_active" 2>/dev/null || printf 'inactive')"
+    [[ $quiet -eq 1 ]] || printf '%s\n' "$w"
+    [[ "$w" == "active" ]] && exit 0
+    exit 3 ;;
+  reload) exit "$(cat "$s/systemctl_reload_rc" 2>/dev/null || printf '0')" ;;
+  *) exit 0 ;;
+esac
+R37SC
+cat > "$R37_BIN/openresty" <<'R37OR'
+#!/usr/bin/env bash
+# R-37 专用 openresty 桩：-t 与 -s reload 两条都由状态文件给 rc，并记录收到的参数
+s="${R37_STATE:?}"; printf 'openresty|%s\n' "$*" >> "$s/calls.log"
+case "$*" in
+  *-t*) exit "$(cat "$s/test_rc" 2>/dev/null || printf '0')" ;;
+  *)    exit "$(cat "$s/openresty_reload_rc" 2>/dev/null || printf '0')" ;;
+esac
+R37OR
+chmod +x "$R37_BIN/systemctl" "$R37_BIN/openresty" 2>/dev/null || true
+
+cat > "$R37_PROBE" <<'R37PROBE'
+#!/usr/bin/env bash
+# R-37 探针：<mode> <adp 目录> <lib.sh>
+#   fallback        ：只 source lib.sh（不加载 Adapter → 内置回退分支）
+#   adapter         ：按入口顺序先 source systemd.sh、openresty.sh，再 source lib.sh（委托分支）
+#   adapter-sentinel：委托分支 + 把 Adapter 函数换成哨兵，证明「委托确实发生」
+#   adapter-test    ：只 source openresty.sh，单独探测 linux_openresty_test 的 rc 透传
+set -uo pipefail
+mode="$1"; adp="$2"; lib="$3"
+if [[ "$mode" == "adapter-test" ]]; then
+    source "$adp/openresty.sh"
+    linux_openresty_test
+    printf 'test|%s\n' "$?"
+    exit 0
+fi
+if [[ "$mode" != "fallback" ]]; then source "$adp/systemd.sh"; source "$adp/openresty.sh"; fi
+source "$lib"
+if [[ "$mode" == "adapter-sentinel" ]]; then
+    linux_openresty_detect_conf_dir() { printf 'ADAPTER-DETECT\n'; return 0; }
+    linux_openresty_reload() { return 7; }
+fi
+s="${R37_STATE:?}"
+mkdir -p "$s"
+: > "$s/calls.log"
+out="$(detect_conf_dir)"; printf 'detect|%s|%s\n' "$?" "$out"
+rmdir -- "${OPENRESTY_CONF_DIR:-}" 2>/dev/null || true
+out="$(detect_conf_dir)"; printf 'detect|%s|%s\n' "$?" "$out"
+rmdir -- "${P1_OPENRESTY_CONF_DIR_DEFAULT:-}" 2>/dev/null || true
+out="$(detect_conf_dir)"; printf 'detect|%s|%s\n' "$?" "$out"
+rmdir -- "${P1_OPENRESTY_CONF_DIR_ALT:-}" 2>/dev/null || true
+out="$(detect_conf_dir)"; printf 'detect|%s|%s\n' "$?" "$out"
+printf 'active\n' > "$s/is_active"; printf '0\n' > "$s/systemctl_reload_rc"
+reload_openresty; printf 'reload-active-ok|%s\n' "$?"
+printf 'inactive\n' > "$s/is_active"; printf '0\n' > "$s/openresty_reload_rc"
+reload_openresty; printf 'reload-openresty-ok|%s\n' "$?"
+printf '1\n' > "$s/openresty_reload_rc"
+reload_openresty; printf 'reload-both-fail|%s\n' "$?"
+printf 'active\n' > "$s/is_active"; printf '1\n' > "$s/systemctl_reload_rc"; printf '0\n' > "$s/openresty_reload_rc"
+reload_openresty; printf 'reload-after-systemctl-fail|%s\n' "$?"
+exit 0
+R37PROBE
+
+# 每组探测前先造三个候选目录（探针会逐个 rmdir，用完即弃）
+r37_mkconf() { mkdir -p "$1/0" "$1/1" "$1/2"; }
+r37_run_probe() {  # <mode> <conf 基目录> <state 目录>：stdout 为探针输出
+    local mode="$1" conf="$2" st="$3"
+    r37_mkconf "$conf"
+    mkdir -p "$st"
+    env R37_STATE="$st" PATH="$R37_BIN:$PATH" \
+        OPENRESTY_CONF_DIR="$conf/0" P1_OPENRESTY_CONF_DIR_DEFAULT="$conf/1" P1_OPENRESTY_CONF_DIR_ALT="$conf/2" \
+        "$R37_SH" "$R37_PROBE" "$mode" "$R37_ADP" "$R37_LIB" 2>/dev/null
+}
+r37_expect_conf() {  # <conf 基目录>：回退/委托两种模式共同期望的行为
+    printf 'detect|0|%s/0\ndetect|0|%s/1\ndetect|0|%s/2\ndetect|1|\nreload-active-ok|0\nreload-openresty-ok|0\nreload-both-fail|1\nreload-after-systemctl-fail|0' \
+        "$1" "$1" "$1"
+}
+
+# ① 回退分支：未加载 Adapter，行为必须与现状逐字一致（三候选取第一个存在的目录，全都没有 → 1）
+r37_out_f="$(r37_run_probe fallback "$R37_DIR/conf-f" "$R37_DIR/state-f")"
+if [[ "$r37_out_f" == "$(r37_expect_conf "$R37_DIR/conf-f")" ]]; then
+    r37_pass "R-37 ① 回退分支：三候选优先级 + 全缺失→1 + reload 四态与现状一致"
+else
+    r37_fail "R-37 ① 回退分支行为不符：「$(printf '%s' "$r37_out_f" | tr '\n' ';')」"
+fi
+r37_calls_f="$(cat "$R37_DIR/state-f/calls.log" 2>/dev/null)"
+r37_expect_calls_f="$(printf 'systemctl|is-active --quiet openresty\nsystemctl|reload openresty\nsystemctl|is-active --quiet openresty\nopenresty|-s reload\nsystemctl|is-active --quiet openresty\nopenresty|-s reload\nsystemctl|is-active --quiet openresty\nsystemctl|reload openresty\nopenresty|-s reload')"
+if [[ "$r37_calls_f" == "$r37_expect_calls_f" ]]; then
+    r37_pass "R-37 ① 回退分支调用序逐条命中（含 systemctl reload 失败后回落 -s reload）"
+else
+    r37_fail "R-37 ① 回退调用序不符：「$(printf '%s' "$r37_calls_f" | tr '\n' ';')」"
+fi
+
+# ② 委托分支：加载 Adapter 后，同样的状态必须得到同样的 rc（语义等价）
+r37_out_a="$(r37_run_probe adapter "$R37_DIR/conf-a" "$R37_DIR/state-a")"
+if [[ "$r37_out_a" == "$(r37_expect_conf "$R37_DIR/conf-a")" ]]; then
+    r37_pass "R-37 ② 委托分支：检测优先级与 reload 三路汇总与回退逐条同值"
+else
+    r37_fail "R-37 ② 委托分支行为不符：「$(printf '%s' "$r37_out_a" | tr '\n' ';')」"
+fi
+r37_calls_a="$(cat "$R37_DIR/state-a/calls.log" 2>/dev/null)"
+r37_expect_calls_a="$(printf 'systemctl|is-active openresty\nsystemctl|reload openresty\nsystemctl|is-active openresty\nopenresty|-s reload\nsystemctl|is-active openresty\nopenresty|-s reload\nsystemctl|is-active openresty\nsystemctl|reload openresty\nopenresty|-s reload')"
+if [[ "$r37_calls_a" == "$r37_expect_calls_a" ]]; then
+    r37_pass "R-37 ② 委托分支调用序逐条命中（is_active 谓词替代裸 --quiet 判定）"
+else
+    r37_fail "R-37 ② 委托调用序不符：「$(printf '%s' "$r37_calls_a" | tr '\n' ';')」"
+fi
+
+# ③ 哨兵：把 Adapter 函数换成固定输出后，lib.sh 必须拿到哨兵的值与 rc（证明委托真的发生）
+r37_out_s="$(r37_run_probe adapter-sentinel "$R37_DIR/conf-s" "$R37_DIR/state-s")"
+r37_expect_s="$(printf 'detect|0|ADAPTER-DETECT\ndetect|0|ADAPTER-DETECT\ndetect|0|ADAPTER-DETECT\ndetect|0|ADAPTER-DETECT\nreload-active-ok|7\nreload-openresty-ok|7\nreload-both-fail|7\nreload-after-systemctl-fail|7')"
+if [[ "$r37_out_s" == "$r37_expect_s" ]]; then
+    r37_pass "R-37 ③ 哨兵模式：detect 取 Adapter 的 stdout、reload 原样透传 rc=7（委托确实发生）"
+else
+    r37_fail "R-37 ③ 哨兵模式未命中：「$(printf '%s' "$r37_out_s" | tr '\n' ';')」"
+fi
+if [[ ! -s "$R37_DIR/state-s/calls.log" ]]; then
+    r37_pass "R-37 ③ 哨兵模式未触达真实命令（calls.log 为空，排除「碰巧同结果」）"
+else
+    r37_fail "R-37 ③ 哨兵模式仍调用了外部命令：「$(tr '\n' ';' < "$R37_DIR/state-s/calls.log")」"
+fi
+
+# ④ linux_openresty_test 逐值透传：0/1/2 原样，命令缺失 → 127（不折叠成 0/2）
+r37_test_run() {  # <case 标签> <test_rc 文件内容 或 -（缺失命令）> <期望 rc>
+    local label="$1" tset="$2" want="$3" st="$R37_DIR/state-t-$1" got=""
+    mkdir -p "$st"
+    if [[ "$tset" == "-" ]]; then
+        got="$(env R37_STATE="$st" PATH=/nonexistent "$R37_SH" "$R37_PROBE" adapter-test "$R37_ADP" "$R37_LIB" 2>/dev/null)"
+    else
+        printf '%s\n' "$tset" > "$st/test_rc"
+        got="$(env R37_STATE="$st" PATH="$R37_BIN:$PATH" "$R37_SH" "$R37_PROBE" adapter-test "$R37_ADP" "$R37_LIB" 2>/dev/null)"
+    fi
+    if [[ "$got" == "test|$want" ]]; then
+        r37_pass "R-37 ④ openresty_test $label → $want（逐值透传，不折叠）"
+    else
+        r37_fail "R-37 ④ openresty_test $label：期望 $want，实际「$got」"
+    fi
+}
+r37_test_run rc0 0 0
+r37_test_run rc1 1 1
+r37_test_run rc2 2 2
+r37_test_run missing - 127
+if grep -Fq 'openresty|-t' "$R37_DIR/state-t-rc0/calls.log" 2>/dev/null; then
+    r37_pass "R-37 ④ 桩记录收到 -t 参数（校验的是配置而非 reload）"
+else
+    r37_fail "R-37 ④ 桩未记录 -t 参数：「$(cat "$R37_DIR/state-t-rc0/calls.log" 2>/dev/null | tr '\n' ';')」"
+fi
+
+if [[ $R37_FAILS -eq 0 ]]; then
+    r37_pass "R-37 汇总：3 函数 + 加载点 + 两处守卫 + 回退/委托/哨兵三径 + test 逐值透传"
+else
+    r37_fail "R-37 汇总：${R37_FAILS} 条未通过"
 fi
 
 # ===========================================================================

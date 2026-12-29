@@ -37,7 +37,7 @@ ADAPTER_DIR="$PLATFORM_ROOT/adapters/linux-systemd-openresty"
 for _lib in paths.sh lib.sh manifest.sh evidence.sh registry.sh allowlist.sh resources.sh; do
     [[ -f "$COMMON_DIR/$_lib" ]] || { printf '[失败] 缺少公共库：%s\n' "$COMMON_DIR/$_lib" >&2; exit 1; }
 done
-for _adapter in network.sh systemd.sh identity.sh filesystem.sh path.sh archive.sh; do
+for _adapter in network.sh systemd.sh identity.sh filesystem.sh path.sh openresty.sh archive.sh; do
     [[ -f "$ADAPTER_DIR/$_adapter" ]] || { printf '[失败] 缺少适配脚本：%s\n' "$ADAPTER_DIR/$_adapter" >&2; exit 1; }
 done
 
@@ -61,6 +61,7 @@ source "$ADAPTER_DIR/systemd.sh"
 source "$ADAPTER_DIR/identity.sh"
 source "$ADAPTER_DIR/filesystem.sh"
 source "$ADAPTER_DIR/path.sh"
+source "$ADAPTER_DIR/openresty.sh"
 source "$ADAPTER_DIR/archive.sh"
 
 # 注册表/白名单/资源声明三个库只定义函数，装配时不加载注册表：
