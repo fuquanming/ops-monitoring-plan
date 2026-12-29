@@ -29,10 +29,10 @@ exporter_security_audit() {
         done
     fi
     say "  [审计] 检查 systemd 锚点：$anchor"
-    if [[ ! -L "$anchor" ]]; then
+    if ! linux_path_is_symlink "$anchor"; then
         warn "安全审计：systemd 锚点不是符号链接：$anchor"; fail=$((fail+1))
-    elif [[ "$(readlink "$anchor" 2>/dev/null || true)" != "$unit" ]]; then
-        warn "安全审计：systemd 锚点未指向 $unit（实际：$(readlink "$anchor" 2>/dev/null || echo '?')）"; fail=$((fail+1))
+    elif [[ "$(linux_path_readlink "$anchor" 2>/dev/null || true)" != "$unit" ]]; then
+        warn "安全审计：systemd 锚点未指向 $unit（实际：$(linux_path_readlink "$anchor" 2>/dev/null || echo '?')）"; fail=$((fail+1))
     else
         say "  [审计] 锚点指向正确：$anchor → $unit"
     fi

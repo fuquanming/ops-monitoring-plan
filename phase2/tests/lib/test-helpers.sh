@@ -254,15 +254,19 @@ prepare_phase2_test_copy() {
     patch_must_hit "$copy/lib/lib.sh" 'need_root() { :; }'
 
     if ! symlink_supported "$support_dir"; then
-        # systemd.sh：用普通文件模拟 systemd 锚点
-        sed -i 's|ln -sfn "$unit" "$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"|mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"|' \
+        # systemd.sh：用普通文件模拟 systemd 锚点（M2-3 批 4 起锚点建链走 path Adapter）
+        sed -i 's%^    linux_path_symlink_ensure "\$anchor" "\$unit" .*$%    mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$anchor"%' \
             "$copy/modules/exporter-framework/exporters/common/systemd.sh"
-        patch_must_hit "$copy/modules/exporter-framework/exporters/common/systemd.sh" 'mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit"'
+        patch_must_hit "$copy/modules/exporter-framework/exporters/common/systemd.sh" 'mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$anchor"'
+        # 普通文件锚点不是符号链接，1-c 复核必然失败 → 该环境跳过复核（真实验证归 Linux）
+        sed -i 's%^    exporter_check_anchor_entry_trust_after_ensure "\$anchor" "\$unit".*$%    : # MSYS 无符号链接：跳过锚点复核（R-36 ⑨h/⑨m 归 Linux）%' \
+            "$copy/modules/exporter-framework/exporters/common/systemd.sh"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/common/systemd.sh" '# MSYS 无符号链接：跳过锚点复核（R-36 ⑨h/⑨m 归 Linux）'
         # security.sh：锚点用普通文件替代符号链接校验
-        sed -i 's|if \[\[ ! -L "$anchor" \]\]; then|if [[ ! -f "$anchor" ]]; then|' \
+        sed -i 's%^    if ! linux_path_is_symlink "\$anchor"; then%    if [[ ! -f "$anchor" ]]; then%' \
             "$copy/modules/exporter-framework/exporters/common/security.sh"
         patch_must_hit "$copy/modules/exporter-framework/exporters/common/security.sh" 'if [[ ! -f "$anchor" ]]; then'
-        sed -i 's#elif \[\[ "$(readlink "$anchor" 2>/dev/null || true)" != "$unit" \]\]; then#elif false; then#' \
+        sed -i 's%^    elif \[\[ "\$(linux_path_readlink .*$%    elif false; then%' \
             "$copy/modules/exporter-framework/exporters/common/security.sh"
         patch_must_hit "$copy/modules/exporter-framework/exporters/common/security.sh" 'elif false; then'
         # manifest-validation.sh：symlink 记录在 Windows fixture 下允许普通文件锚点
@@ -276,12 +280,42 @@ prepare_phase2_test_copy() {
             "$copy/modules/exporter-framework/lib/manifest-validation.sh"
         patch_must_hit "$copy/modules/exporter-framework/lib/manifest-validation.sh" '[[ -f "$expected_anchor" || -L "$expected_anchor" ]] || die "本模块 systemd 锚点与 Manifest 不一致：$expected_anchor"'
         # Windows fixture 用普通文件模拟锚点：卸载时记录目标、回滚用复制恢复
-        sed -i 's#\[\[ -L "$symlink" \]\] && UNINSTALL_SYMLINK_TARGET="$(readlink "$symlink" 2>/dev/null || true)"#if [[ -L "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$(readlink "$symlink" 2>/dev/null || true)"; elif [[ -f "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$unit"; fi#' \
+        sed -i 's%^    if linux_path_is_symlink "\$symlink"; then%    if [[ -L "$symlink" || -f "$symlink" ]]; then%' \
             "$copy/modules/exporter-framework/install-exporter.sh"
-        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'elif [[ -f "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$unit"; fi'
-        sed -i 's#ln -sfn "$UNINSTALL_SYMLINK_TARGET" "$symlink" 2>/dev/null || errs="$errs restore-symlink"#mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$symlink" 2>/dev/null || errs="$errs restore-symlink"#' \
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'if [[ -L "$symlink" || -f "$symlink" ]]; then'
+        sed -i 's%^        UNINSTALL_SYMLINK_TARGET="\$(linux_path_readlink .*$%        if [[ -L "$symlink" ]]; then UNINSTALL_SYMLINK_TARGET="$(readlink "$symlink" 2>/dev/null || true)"; else UNINSTALL_SYMLINK_TARGET="$unit"; fi%' \
+            "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'else UNINSTALL_SYMLINK_TARGET="$unit"; fi'
+        sed -i 's%^        linux_path_symlink_ensure "\$symlink" "\$UNINSTALL_SYMLINK_TARGET" .*$%        mkdir -p "$P1_SYSTEMD_UNIT_DIR"; cp -f "$unit" "$symlink" 2>/dev/null || errs="$errs restore-symlink"%' \
             "$copy/modules/exporter-framework/install-exporter.sh"
         patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'cp -f "$unit" "$symlink" 2>/dev/null || errs="$errs restore-symlink"'
+        sed -i 's%^        exporter_check_anchor_entry_trust_after_ensure "\$symlink" .*$%        : # MSYS 无符号链接：跳过锚点复核（R-36 ⑨l 归 in-process）%' \
+            "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" '# MSYS 无符号链接：跳过锚点复核（R-36 ⑨l 归 in-process）'
+        # 卸载删除锚点：普通文件 fixture 不走 remove_exact（目标比对在 Linux 侧验证）
+        sed -i 's%^        if linux_path_is_symlink "\$symlink"; then%        if [[ -L "$symlink" || -f "$symlink" ]]; then%' \
+            "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" '        if [[ -L "$symlink" || -f "$symlink" ]]; then'
+        sed -i 's%^            linux_path_symlink_remove_exact "\$symlink" "\$unit" .*$%            rm -f -- "$symlink" || die "删除符号链接失败：$symlink（备份：$bku）" "ls -ld $symlink"%' \
+            "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" 'rm -f -- "$symlink" || die "删除符号链接失败'
+        sed -i 's%^        elif \[\[ -e "\$symlink" \]\]; then%        elif false; then%' \
+            "$copy/modules/exporter-framework/install-exporter.sh"
+        patch_must_hit "$copy/modules/exporter-framework/install-exporter.sh" '        elif false; then'
+        # backup.sh：回滚删除锚点。真实 Linux 上安装产物是「指向本工具 unit 的符号链接」，
+        # ANCHOR_TYPE=none 的 `*)` 分支据此判断并删除；本机用普通文件代替链接，同一分支
+        # 会把本工具刚建的文件误判成并发异物 → 残留 + errs。故在副本里补一条同义前置步骤：
+        # ANCHOR_TYPE=none 且现存普通文件 = 本工具产物，直接删除。
+        # 「none + 并发异物（普通文件）→ 保留并记 rm-anchor-foreign」由 R-36 ⑥ 在真实代码上验证。
+        printf '%s\n' \
+            '    # MSYS 适配（本机无符号链接）：安装用普通文件代替链接，回滚按本工具产物删除' \
+            '    if [[ ! -L "$anchor" && -f "$anchor" && "${ANCHOR_TYPE:-none}" == "none" ]]; then' \
+            '        rm -f -- "$anchor" 2>/dev/null || errs="$errs rm-anchor"' \
+            '    fi' > "$copy/backup-anchor-msys.snippet"
+        sed -i "/^    local installed_target=/r $copy/backup-anchor-msys.snippet" \
+            "$copy/modules/exporter-framework/exporters/common/backup.sh"
+        rm -f -- "$copy/backup-anchor-msys.snippet"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/common/backup.sh" 'MSYS 适配（本机无符号链接）：安装用普通文件代替链接，回滚按本工具产物删除'
     fi
 }
 
@@ -389,7 +423,8 @@ install_exporter_stubs() {
 state="${STUB_STATE:-/tmp/phase2-stub-state}"; unit="${@: -1}"; quiet=0
 for a in "$@"; do [[ "$a" == "--quiet" ]] && quiet=1; done
 case "$1" in
-  daemon-reload|enable) exit 0 ;;
+  daemon-reload) printf "daemon-reload\n" >> "$state/systemctl_calls.log"; exit 0 ;;
+  enable) exit 0 ;;
   is-enabled)
     word="disabled"
     if [[ -f "$state/is_enabled_$unit" ]]; then word="$(cat "$state/is_enabled_$unit")"
@@ -442,7 +477,25 @@ exit 0'
 
     stub "$stub_dir/stat" '#!/usr/bin/env bash
 # 测试用 stat 桩：默认返回正确值；可通过状态文件模拟错误权限/属主做负向测试
+# M2-3 批 4（R-36）：锚点目录链信任门要逐级上溯到 /，按路径后缀匹配已不可行，
+#   故新增三张**按绝对路径**的覆盖表，命中优先于下方所有按名称匹配的分支：
+#     ${STUB_STATE}/mode_overrides   每行 <绝对路径>=<mode>   例 /tmp/x/systemd-anchor=755
+#     ${STUB_STATE}/owner_overrides  每行 <绝对路径>=<uid:gid>
+#     ${STUB_STATE}/stat_fail_paths  每行 <绝对路径>，命中即 exit 2（模拟权限受限/ACL 拒绝）
+#   三张表都只覆盖列出的路径，未列出的路径照旧走真实 stat，避免「覆盖影响到别的路径」。
 state="${STUB_STATE:-/tmp/phase2-stub-state}"
+argv_path="${3:-}"
+if [[ -n "$argv_path" && -f "$state/stat_fail_paths" ]] && grep -Fxq -- "$argv_path" "$state/stat_fail_paths" 2>/dev/null; then
+    exit 2
+fi
+if [[ -n "$argv_path" && "$1" == "-c" && "$2" == "%a" && -f "$state/mode_overrides" ]]; then
+    hit="$(grep -F -- "$argv_path=" "$state/mode_overrides" 2>/dev/null | head -n 1)"
+    if [[ -n "$hit" ]]; then printf "%s\n" "${hit#*=}"; exit 0; fi
+fi
+if [[ -n "$argv_path" && "$1" == "-c" && "$2" == "%u:%g" && -f "$state/owner_overrides" ]]; then
+    hit="$(grep -F -- "$argv_path=" "$state/owner_overrides" 2>/dev/null | head -n 1)"
+    if [[ -n "$hit" ]]; then printf "%s\n" "${hit#*=}"; exit 0; fi
+fi
 if [[ "$1" == "-c" && "$2" == "%a" && "$3" == *"redis_exporter.env" ]]; then
     if [[ -f "$state/bad_config_mode" ]]; then echo "644"; else echo "600"; fi
     exit 0
@@ -499,6 +552,80 @@ state="${STUB_STATE:-/tmp/phase2-stub-state}"; u="${@: -1}"; rm -f "$state/user_
 state="${STUB_STATE:-/tmp/phase2-stub-state}"; g="${@: -1}"; rm -f "$state/group_$g"; exit 0'
     stub "$stub_dir/flock" '#!/usr/bin/env bash
 exit 0'
+}
+
+# ---------------------------------------------------------------------------
+# M2-3 批 4（R-36）：path 函数的进程内桩 —— 设计 §3.4.1 的四件夹具
+#   ${STUB_STATE}/islink_seq   每行 <绝对路径>=<rc1,rc2,...>：按调用次序取值，
+#                              耗尽后重复最后一个值；只对该路径生效
+#   ${STUB_STATE}/readlink_map 每行 <绝对路径>=<目标>：命中则输出目标并返回 0
+#   ${STUB_STATE}/calls.log    桩调用序，格式 <函数>|<路径>|<返回值>
+# 两个桩函数与 Adapter 同名，**必须在 source path.sh 之后**调用本安装函数才生效
+# （bash 在调用时解析函数名）；函数桩不跨进程，依赖它们的用例必须在当前进程直调。
+# 未列入表的路径一律走真实判定，保证「覆盖只作用于指定锚点」。
+# ---------------------------------------------------------------------------
+declare -A __PATH_ISLINK_POS=()
+__PATH_STUB_RC=""
+
+# 该路径的下一个 is_symlink rc：命中表时把值写入 __PATH_STUB_RC 并返回 0。
+# 必须用这种「出参」写法而不是 echo + $( )：命令替换会跑在子 shell 里，
+# 计数器自增当场丢失，序列永远停在首值（⑨j/⑨l 会因此假绿/假红）。
+# 路径不在表内 → 返回 1（表示「不在表内」，不是 rc 值）
+__path_stub_next_islink_rc() {
+    local path="$1" line="" seq="" n=0
+    local -a vals=()
+    [[ -n "${STUB_STATE:-}" && -f "$STUB_STATE/islink_seq" ]] || return 1
+    line="$(grep -F -- "$path=" "$STUB_STATE/islink_seq" 2>/dev/null | head -n 1)"
+    [[ -n "$line" ]] || return 1
+    seq="${line#*=}"
+    IFS=',' read -r -a vals <<< "$seq"
+    [[ ${#vals[@]} -gt 0 ]] || return 1
+    n="${__PATH_ISLINK_POS[$path]:-0}"
+    if (( n >= ${#vals[@]} )); then
+        n=$(( ${#vals[@]} - 1 ))
+    fi
+    __PATH_ISLINK_POS["$path"]=$(( n + 1 ))
+    __PATH_STUB_RC="${vals[$n]}"
+    return 0
+}
+
+# 该路径的桩目标；路径不在表内 → 返回 1
+__path_stub_readlink_target() {
+    local path="$1" line=""
+    [[ -n "${STUB_STATE:-}" && -f "$STUB_STATE/readlink_map" ]] || return 1
+    line="$(grep -F -- "$path=" "$STUB_STATE/readlink_map" 2>/dev/null | head -n 1)"
+    [[ -n "$line" ]] || return 1
+    printf '%s' "${line#*=}"
+}
+
+__path_stub_log() {
+    [[ -n "${STUB_STATE:-}" ]] || return 0
+    printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$STUB_STATE/calls.log"
+}
+
+# 覆盖 Adapter 的两个 path 判定函数；每条用例调用一次（同时重置调用计数）
+install_path_function_stubs() {
+    __PATH_ISLINK_POS=()
+    __PATH_STUB_RC=""
+    linux_path_is_symlink() {
+        local path="${1:-}"
+        if __path_stub_next_islink_rc "$path"; then
+            __path_stub_log "is_symlink" "$path" "$__PATH_STUB_RC"
+            return "$__PATH_STUB_RC"
+        fi
+        [[ -L "$path" ]]
+    }
+    linux_path_readlink() {
+        local path="${1:-}" target=""
+        if target="$(__path_stub_readlink_target "$path")"; then
+            __path_stub_log "readlink" "$path" "$target"
+            printf '%s\n' "$target"
+            return 0
+        fi
+        [[ -n "$path" ]] || return 2
+        target="$(readlink -- "$path" 2>/dev/null)" || return 2
+        printf '%s\n' "$target"
+    }
 }
 
 # ---------------------------------------------------------------------------

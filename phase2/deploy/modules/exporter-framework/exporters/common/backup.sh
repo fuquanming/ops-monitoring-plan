@@ -9,6 +9,7 @@ exporter_backup_init() {
     say "  [备份] 备份目录：$BK_EXPORTER"
     BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0; SYMLINK_EXISTED=0; ANCHOR_TYPE="none"; MANIFEST_EXISTED=0; SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0
     local anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
+    local bk_link_target=""
 
     if [[ -f "$P1_RUNTIME/$EXPORTER_BIN" ]]; then
         BIN_EXISTED=1
@@ -27,8 +28,9 @@ exporter_backup_init() {
     fi
     if [[ -L "$anchor" ]]; then
         SYMLINK_EXISTED=1; ANCHOR_TYPE="symlink"
-        say "  [备份] 旧 systemd 锚点（符号链接）：$anchor → $(readlink "$anchor" 2>/dev/null || true)"
-        if readlink "$anchor" > "$BK_EXPORTER/symlink.target" 2>/dev/null; then
+        bk_link_target="$(linux_path_readlink "$anchor" 2>/dev/null)" || bk_link_target='?'
+        say "  [备份] 旧 systemd 锚点（符号链接）：$anchor → $bk_link_target"
+        if linux_path_readlink "$anchor" > "$BK_EXPORTER/symlink.target" 2>/dev/null; then
             say "  [备份] 已记录旧锚点目标：$BK_EXPORTER/symlink.target"
         else
             warn "记录旧 systemd 锚点目标失败（回滚将使用默认目标）：$anchor"
@@ -53,6 +55,7 @@ exporter_backup_init() {
 
 exporter_rollback() {
     local errs="" anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
+    local restore_target=""
     say "  [回滚] 开始回滚本次安装产物（备份：${BK_EXPORTER:-无}）"
 
     if command -v systemctl >/dev/null 2>&1; then
@@ -70,8 +73,58 @@ exporter_rollback() {
     rm -f "$CONFIG_FILE" 2>/dev/null || errs="$errs rm-config"
     say "  [回滚] 删除本次新建 unit：$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
     rm -f "$P1_SYSTEMD_DIR/$SERVICE_NAME.service" 2>/dev/null || errs="$errs rm-unit"
-    say "  [回滚] 删除本次新建锚点：$anchor"
-    rm -f "$anchor" 2>/dev/null || errs="$errs rm-anchor"
+    say "  [回滚] 处理本次安装改动过的锚点：$anchor"
+    # 删除对象只有一类：安装新建、且指向本工具 unit 的那个链接（M2-1:367 拒绝删除语义）。
+    # 按安装前的现状（ANCHOR_TYPE）分三态判断，避免把并发出现的异物当成安装产物删掉。
+    local installed_target="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
+    local original_target="" current_target=""
+    case "${ANCHOR_TYPE:-none}" in
+        symlink)
+            original_target="$(cat "$BK_EXPORTER/symlink.target" 2>/dev/null)" || original_target=""
+            if linux_path_is_symlink "$anchor"; then
+                current_target="$(linux_path_readlink "$anchor" 2>/dev/null)" || current_target=""
+                if [[ "$current_target" == "$installed_target" ]]; then
+                    say "  [回滚] 锚点是本次安装新建的链接，删除：$anchor → $current_target"
+                    linux_path_symlink_remove_exact "$anchor" "$installed_target" 2>/dev/null || errs="$errs rm-anchor"
+                elif [[ -n "$original_target" && "$current_target" == "$original_target" ]]; then
+                    say "  [回滚] 锚点仍指向安装前的目标，保留链接：$anchor → $current_target"
+                else
+                    say "  [回滚] 锚点指向未知目标，保留（不删他人条目）：$anchor → ${current_target:-?}"
+                    errs="$errs rm-anchor-target-mismatch"
+                fi
+            elif [[ -e "$anchor" ]]; then
+                say "  [回滚] 锚点已不是符号链接，保留（不删他人条目）：$anchor"
+                errs="$errs rm-anchor-foreign"
+            else
+                say "  [回滚] 锚点已不存在，无需删除：$anchor"
+            fi
+            ;;
+        file)
+            if linux_path_is_symlink "$anchor"; then
+                say "  [回滚] 锚点已被安装改为链接，删除：$anchor → $installed_target"
+                linux_path_symlink_remove_exact "$anchor" "$installed_target" 2>/dev/null || errs="$errs rm-anchor"
+            else
+                say "  [回滚] 锚点仍是普通文件或已不存在，留给恢复步骤：$anchor"
+            fi
+            ;;
+        *)
+            if linux_path_is_symlink "$anchor"; then
+                current_target="$(linux_path_readlink "$anchor" 2>/dev/null)" || current_target=""
+                if [[ "$current_target" == "$installed_target" ]]; then
+                    say "  [回滚] 删除本次安装新建的锚点：$anchor → $current_target"
+                    linux_path_symlink_remove_exact "$anchor" "$installed_target" 2>/dev/null || errs="$errs rm-anchor"
+                else
+                    say "  [回滚] 锚点指向未知目标，保留（不删他人条目）：$anchor → ${current_target:-?}"
+                    errs="$errs rm-anchor-foreign"
+                fi
+            elif [[ -e "$anchor" ]]; then
+                say "  [回滚] 锚点是并发出现的异物，保留（不删他人条目）：$anchor"
+                errs="$errs rm-anchor-foreign"
+            else
+                say "  [回滚] 锚点未由本次安装创建，无需删除：$anchor"
+            fi
+            ;;
+    esac
 
     if [[ "${BIN_EXISTED:-0}" -eq 1 && -f "$BK_EXPORTER/$EXPORTER_BIN" ]]; then
         say "  [回滚] 恢复旧二进制：$BK_EXPORTER/$EXPORTER_BIN → $P1_RUNTIME/$EXPORTER_BIN"
@@ -88,11 +141,21 @@ exporter_rollback() {
     if [[ "${ANCHOR_TYPE:-none}" == "symlink" ]]; then
         say "  [回滚] 恢复旧 systemd 锚点符号链接：$anchor"
         mkdir -p "$P1_SYSTEMD_UNIT_DIR" 2>/dev/null || true
-        ln -sfn "$(cat "$BK_EXPORTER/symlink.target" 2>/dev/null || echo "$P1_SYSTEMD_DIR/$SERVICE_NAME.service")" "$anchor" 2>/dev/null || errs="$errs restore-symlink"
+        # 目标取安装前记录；记录缺失或读失败时沿用旧行为（默认指向本工具 unit）并只 warn
+        restore_target="$(cat "$BK_EXPORTER/symlink.target" 2>/dev/null)" || restore_target=""
+        [[ -n "$restore_target" ]] || { restore_target="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"; warn "旧锚点目标未能恢复（记录缺失），回滚后锚点指向默认目标：$anchor"; }
+        linux_path_symlink_ensure "$anchor" "$restore_target" 2>/dev/null || errs="$errs restore-symlink"
+        exporter_check_anchor_entry_trust_after_ensure "$anchor" "$restore_target" || errs="$errs restore-symlink-owner"
     elif [[ "${ANCHOR_TYPE:-none}" == "file" ]]; then
         say "  [回滚] 恢复旧 systemd 锚点文件：$anchor"
         mkdir -p "$P1_SYSTEMD_UNIT_DIR" 2>/dev/null || true
-        linux_fs_install_file 644 "$BK_EXPORTER/anchor.file" "$anchor" 2>/dev/null || errs="$errs restore-anchor-file"
+        if [[ -L "$anchor" ]]; then
+            # install 会写穿符号链接改到别处，必须先拒绝（M2-1:367 同一收紧方向）
+            warn "回滚：锚点路径已被改为符号链接，拒绝写穿，跳过恢复：$anchor"
+            errs="$errs restore-anchor-file"
+        else
+            linux_fs_install_file 644 "$BK_EXPORTER/anchor.file" "$anchor" 2>/dev/null || errs="$errs restore-anchor-file"
+        fi
     fi
     if [[ "${MANIFEST_EXISTED:-0}" -eq 1 && -f "$BK_EXPORTER/manifest.list" ]]; then
         say "  [回滚] 恢复旧 manifest：$BK_EXPORTER/manifest.list → $P1_MANIFEST"

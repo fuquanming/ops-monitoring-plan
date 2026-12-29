@@ -37,7 +37,7 @@ ADAPTER_DIR="$PLATFORM_ROOT/adapters/linux-systemd-openresty"
 for _lib in paths.sh lib.sh manifest.sh evidence.sh registry.sh allowlist.sh resources.sh; do
     [[ -f "$COMMON_DIR/$_lib" ]] || { printf '[失败] 缺少公共库：%s\n' "$COMMON_DIR/$_lib" >&2; exit 1; }
 done
-for _adapter in network.sh systemd.sh identity.sh filesystem.sh archive.sh; do
+for _adapter in network.sh systemd.sh identity.sh filesystem.sh path.sh archive.sh; do
     [[ -f "$ADAPTER_DIR/$_adapter" ]] || { printf '[失败] 缺少适配脚本：%s\n' "$ADAPTER_DIR/$_adapter" >&2; exit 1; }
 done
 
@@ -60,6 +60,7 @@ source "$ADAPTER_DIR/network.sh"
 source "$ADAPTER_DIR/systemd.sh"
 source "$ADAPTER_DIR/identity.sh"
 source "$ADAPTER_DIR/filesystem.sh"
+source "$ADAPTER_DIR/path.sh"
 source "$ADAPTER_DIR/archive.sh"
 
 # 注册表/白名单/资源声明三个库只定义函数，装配时不加载注册表：
@@ -152,7 +153,7 @@ validate_override_dir() {
     [[ "$value" == /* && "$value" != "/" && "$value" != *".."* && "$value" != *"//"* ]] || die "$name 路径非法：$value"
     has_control_chars "$value" && die "$name 路径含控制字符：$value"
     [[ -d "$value" && ! -L "$value" ]] || die "$name 必须是已存在的真实目录：$value"
-    [[ "$(realpath -e "$value" 2>/dev/null)" == "$value" ]] || die "$name 必须为规范化路径：$value"
+    [[ "$(linux_path_realpath_existing "$value" 2>/dev/null)" == "$value" ]] || die "$name 必须为规范化路径：$value"
     [[ "$name" != "P1_TMP_DIR" || -w "$value" ]] || die "P1_TMP_DIR 不可写：$value"
 }
 
@@ -335,7 +336,8 @@ uninstall_rollback() {
     if [[ -n "${UNINSTALL_SYMLINK_TARGET:-}" ]]; then
         say "  [回滚] 恢复 systemd 锚点：$symlink → $UNINSTALL_SYMLINK_TARGET"
         mkdir -p "$P1_SYSTEMD_UNIT_DIR" 2>/dev/null || errs="$errs anchor-dir"
-        ln -sfn "$UNINSTALL_SYMLINK_TARGET" "$symlink" 2>/dev/null || errs="$errs restore-symlink"
+        linux_path_symlink_ensure "$symlink" "$UNINSTALL_SYMLINK_TARGET" 2>/dev/null || errs="$errs restore-symlink"
+        exporter_check_anchor_entry_trust_after_ensure "$symlink" "$UNINSTALL_SYMLINK_TARGET" || errs="$errs restore-symlink-owner"
     fi
     if [[ -f "$BK_UNINSTALL/manifest.list" ]]; then
         say "  [回滚] 恢复 manifest：$BK_UNINSTALL/manifest.list → $P1_MANIFEST"
@@ -609,6 +611,9 @@ cmd_uninstall() {
         return 0
     fi
 
+    # 锚点信任门（M2-3 批 4，§0.8 第 6 条）：与安装入口同一个包装函数，此处仍无任何写入
+    exporter_check_anchor_trust "$symlink"
+
     # 先校验 Manifest 与根目录（只读），再初始化日志/锁，避免损坏清单时先产生写入
     manifest_validate_for_exporter_uninstall
     p1_init_files
@@ -651,7 +656,9 @@ cmd_uninstall() {
     fi
 
     UNINSTALL_SYMLINK_TARGET=""
-    [[ -L "$symlink" ]] && UNINSTALL_SYMLINK_TARGET="$(readlink "$symlink" 2>/dev/null || true)"
+    if linux_path_is_symlink "$symlink"; then
+        UNINSTALL_SYMLINK_TARGET="$(linux_path_readlink "$symlink" 2>/dev/null || true)"
+    fi
     if [[ -n "$UNINSTALL_SYMLINK_TARGET" ]]; then
         say "  [卸载] 记录现有 systemd 锚点：$symlink → $UNINSTALL_SYMLINK_TARGET"
     else
@@ -704,9 +711,11 @@ cmd_uninstall() {
     remove_manifest_path "file|$unit|" "$unit"
 
     if manifest_has "symlink|$symlink|$unit"; then
-        if [[ -L "$symlink" || -e "$symlink" ]]; then
-            say "  [删除] 删除 systemd 锚点：$symlink"
-            rm -f -- "$symlink" || die "删除符号链接失败：$symlink（备份：$bku）" "ls -ld $symlink"
+        if linux_path_is_symlink "$symlink"; then
+            say "  [删除] 删除 systemd 锚点（仅当指向 $unit）：$symlink"
+            linux_path_symlink_remove_exact "$symlink" "$unit" || die "拒绝删除 systemd 锚点：$symlink 未指向 $unit（备份：$bku）" "ls -l $symlink" "人工确认该链接来源后再卸载"
+        elif [[ -e "$symlink" ]]; then
+            die "systemd 锚点存在但不是符号链接，拒绝删除：$symlink（备份：$bku）" "ls -l $symlink" "人工确认该路径内容后再卸载"
         else
             say "  [删除] systemd 锚点已不存在：$symlink"
         fi

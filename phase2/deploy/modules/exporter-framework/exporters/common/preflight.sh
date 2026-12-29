@@ -86,9 +86,12 @@ exporter_preflight() {
         done
     fi
 
+    # 锚点必须在受信主体控制的目录链与条目上（M2-3 批 4，§0.8 第 1、1-b 条）
+    exporter_check_anchor_trust "$anchor"
+
     # 锚点必须是本工具 unit 的符号链接
     say "  [预检查] 检查 systemd 锚点：$anchor（期望指向 $unit）"
-    if [[ -e "$anchor" || -L "$anchor" ]] && { [[ ! -L "$anchor" ]] || [[ "$(readlink "$anchor" 2>/dev/null || true)" != "$unit" ]]; }; then
+    if [[ -e "$anchor" || -L "$anchor" ]] && { ! linux_path_is_symlink "$anchor" || [[ "$(linux_path_readlink "$anchor" 2>/dev/null || true)" != "$unit" ]]; }; then
         die "systemd 锚点 $anchor 已存在且不是指向 $unit 的符号链接，拒绝覆盖" "ls -l $anchor" "移出/修正该文件后重试"
     fi
     say "  [预检查] systemd 锚点检查通过"
@@ -135,4 +138,99 @@ exporter_ensure_user_group() {
         say "  [说明] 沿用已有系统用户：$SERVICE_USER"
     fi
     ok "系统用户/组就绪：$SERVICE_USER:$SERVICE_GROUP"
+}
+
+# ---------------------------------------------------------------------------
+# systemd 锚点信任门（M2-3 批 4；实施设计 §0.8 第 1、1-b、1-c 条）
+#   目录链门 + 条目属主门 = 入口门（die 级，安装/卸载各调 1 次）
+#   ensure 后复核 = 返回码级（函数内禁止 die，供回滚点接管）
+# 三道门必须同时成立，才能说「窗口内能替换锚点的只有 root 等价主体」；
+# 任一条缺失都不足以得出该结论（sticky 位本身不构成该结论，§0.8 第 4 条）。
+# ---------------------------------------------------------------------------
+
+# 第 1 条：锚点目录及其全部祖先逐级上溯到 /，每级都要求
+#   属主 ∈ {0, 当前 EUID}，且 （group/other 无写位 或 该级带 sticky 位）。
+# stat 失败一律拒绝（fail-closed，不得当成「不存在」跳过）。
+exporter_check_anchor_dir_trust() {
+    local dir="${1:-${P1_SYSTEMD_UNIT_DIR:-}}" cur="" o="" m="" uid=""
+    if [[ -z "$dir" ]]; then
+        die "锚点目录未定义（P1_SYSTEMD_UNIT_DIR 为空）" "检查 paths.sh 与环境变量" "确认 systemd 单元目录后重试"
+    fi
+    if [[ ! -d "$dir" ]]; then
+        # 防御性分支：正常入口不可达（install-exporter.sh 的 validate_override_dir
+        # 已在参数阶段要求目录存在且为真实目录，见实施设计 §0.8 第 1 条 P3-1）。
+        say "  [预检查] 锚点目录不存在，跳过权限校验：$dir"
+        return 0
+    fi
+    cur="$dir"
+    while :; do
+        o="$(linux_fs_owner "$cur")" || die "锚点目录属主不可读（fail-closed）：$cur" "ls -ld $cur" "在受信主体下检查该目录权限/ACL 后重试"
+        m="$(linux_fs_mode "$cur")" || die "锚点目录权限不可读（fail-closed）：$cur" "ls -ld $cur" "在受信主体下检查该目录权限/ACL 后重试"
+        uid="${o%%:*}"
+        if [[ "$uid" != "0" && "$uid" != "${EUID:-0}" ]] || { (( (8#$m & 8#022) != 0 )) && (( (8#$m & 8#1000) == 0 )); }; then
+            die "systemd 锚点目录链可被非 root 写入：$cur（属主 ${o}，权限 ${m}）" "ls -ld $cur" "在受信主体下执行 chown root:root $cur && chmod 755 $cur 后重试"
+        fi
+        say "  [预检查] 锚点目录链层级可信：$cur（属主 ${o}，权限 ${m}）"
+        [[ "$cur" == "/" ]] && break
+        cur="$(dirname -- "$cur")"
+    done
+    return 0
+}
+
+# 第 1-b 条：锚点条目本身的属主门（前置语义：不存在 = 跳过，用于写入之前）。
+# 不得用于写入后复核——「不存在」在前置是正常态，在复核必须是失败（见下个函数）。
+exporter_check_anchor_entry_trust() {
+    local anchor="${1:-}" o="" uid=""
+    if [[ -z "$anchor" ]]; then
+        die "锚点路径未定义" "检查 P1_SYSTEMD_UNIT_DIR/SERVICE_NAME" "确认锚点路径后重试"
+    fi
+    if [[ ! -e "$anchor" && ! -L "$anchor" ]]; then
+        say "  [预检查] 锚点尚不存在：$anchor"
+        return 0
+    fi
+    o="$(linux_fs_owner "$anchor")" || die "无法读取锚点属主（fail-closed）：$anchor" "ls -l $anchor" "人工确认该条目来源；不要用 chown 放行"
+    uid="${o%%:*}"
+    if [[ "$uid" != "0" && "$uid" != "${EUID:-0}" ]]; then
+        die "systemd 锚点已存在但属主不可信：$anchor（属主 ${o}，当前 EUID ${EUID:-0}）" "ls -l $anchor" "人工确认该链接来源：确认是遗留误建后删除并重装；不要用 chown 改属主来放行"
+    fi
+    say "  [预检查] 锚点条目属主可信：$anchor（属主 ${o}）"
+    return 0
+}
+
+# 第 1-c 条：ensure 之后的复核。语义 = 「必须存在且仍是期望链接」，
+# 与 1-b 的前置语义相反，因此必须是独立函数、独立返回码：
+#   返回 0 ⇒ 锚点当前存在、是符号链接、目标等于期望值、属主 ∈ {0, EUID}。
+#   任一不符 → 1，原因只写 stderr；函数内禁止 die/exit（否则回滚点无法接管），
+#   禁止 chown 修正，禁止删除该条目。
+exporter_check_anchor_entry_trust_after_ensure() {
+    local anchor="${1:-}" expected="${2:-}" o="" uid="" actual=""
+    if ! linux_path_is_symlink "$anchor"; then
+        warn "systemd 锚点复核失败：锚点不存在或不是符号链接：$anchor"
+        return 1
+    fi
+    actual="$(linux_path_readlink "$anchor" 2>/dev/null)" || actual=""
+    if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+        warn "systemd 锚点复核失败：锚点目标不符（期望 ${expected:-空}，实际 ${actual:-读不到}）：$anchor"
+        return 1
+    fi
+    o="$(linux_fs_owner "$anchor" 2>/dev/null)" || {
+        warn "systemd 锚点复核失败：无法读取锚点属主：$anchor"
+        return 1
+    }
+    uid="${o%%:*}"
+    if [[ "$uid" != "0" && "$uid" != "${EUID:-0}" ]]; then
+        warn "systemd 锚点复核失败：锚点属主不可信（${o}，当前 EUID ${EUID:-0}）：$anchor"
+        return 1
+    fi
+    say "  [预检查] 锚点复核通过：$anchor → $expected（属主 ${o}）"
+    return 0
+}
+
+# 入口门组合：先目录链门，再锚点条目门（链门失败时不必再 stat 条目）。
+# 安装 preflight 与卸载入口各只调 1 次，禁止内联展开。
+exporter_check_anchor_trust() {
+    local anchor="${1:-}"
+    exporter_check_anchor_dir_trust "${P1_SYSTEMD_UNIT_DIR:-}" || return 1
+    exporter_check_anchor_entry_trust "$anchor" || return 1
+    return 0
 }
