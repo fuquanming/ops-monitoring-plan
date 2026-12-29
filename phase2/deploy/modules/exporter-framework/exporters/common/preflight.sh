@@ -113,12 +113,12 @@ exporter_preflight() {
 exporter_ensure_user_group() {
     USER_CREATED=0; GROUP_CREATED=0
     USER_EXISTED=0; GROUP_EXISTED=0
-    if id "$SERVICE_USER" >/dev/null 2>&1; then USER_EXISTED=1; fi
-    if getent group "$SERVICE_GROUP" >/dev/null 2>&1; then GROUP_EXISTED=1; fi
+    if linux_identity_user_exists "$SERVICE_USER"; then USER_EXISTED=1; fi
+    if linux_identity_group_exists "$SERVICE_GROUP"; then GROUP_EXISTED=1; fi
 
     if [[ $GROUP_EXISTED -eq 0 ]]; then
         say "  [执行] 创建系统组：$SERVICE_GROUP"
-        groupadd "$SERVICE_GROUP" || die "创建系统组失败：$SERVICE_GROUP" "getent group $SERVICE_GROUP"
+        linux_identity_create_group "$SERVICE_GROUP" || die "创建系统组失败：$SERVICE_GROUP" "getent group $SERVICE_GROUP"
         GROUP_CREATED=1
         manifest_add group "$SERVICE_GROUP"
         say "  [记录] manifest 登记 group：$SERVICE_GROUP"
@@ -127,7 +127,7 @@ exporter_ensure_user_group() {
     fi
     if [[ $USER_EXISTED -eq 0 ]]; then
         say "  [执行] 创建系统用户：$SERVICE_USER（nologin，主组 $SERVICE_GROUP）"
-        useradd --no-create-home --shell /usr/sbin/nologin --gid "$SERVICE_GROUP" "$SERVICE_USER" || die "创建系统用户失败：$SERVICE_USER" "id $SERVICE_USER"
+        linux_identity_create_system_user "$SERVICE_USER" "$SERVICE_GROUP" /usr/sbin/nologin || die "创建系统用户失败：$SERVICE_USER" "id $SERVICE_USER"
         USER_CREATED=1
         manifest_add user "$SERVICE_USER"
         say "  [记录] manifest 登记 user：$SERVICE_USER"

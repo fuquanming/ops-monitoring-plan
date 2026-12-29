@@ -2063,6 +2063,7 @@ for f in \
     platform-ctl.sh install-exporter.sh modules/exporter-framework/install-exporter.sh \
     registry/modules.conf \
     adapters/linux-systemd-openresty/network.sh adapters/linux-systemd-openresty/systemd.sh \
+    adapters/linux-systemd-openresty/identity.sh \
     adapters/linux-systemd-openresty/archive.sh \
     modules/exporter-framework/exporters/redis/install.sh \
     modules/exporter-framework/exporters/redis/verify.sh \
@@ -2074,7 +2075,7 @@ for f in \
     [[ -f "$REAL_DEPLOY/$f" ]] || r25_missing="$r25_missing $f"
 done
 if [[ -z "$r25_missing" ]]; then
-    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 3 + redis 模块 7）'
+    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 4 + redis 模块 7）'
 else
     fail "R-25 发布清单缺文件：$r25_missing"
 fi
@@ -2270,7 +2271,7 @@ r33_zero_calls() {
     [[ -n "$n" ]] || n=0
     if [[ "$n" == "0" ]]; then r33_pass "R-33 结构 $label"; else r33_fail "R-33 结构 $label：残留 $n 处「${pat}」"; fi
 }
-r33_struct "加载：_adapter 循环含 systemd.sh" "$R33_IE" 'for _adapter in network.sh systemd.sh archive.sh; do'
+r33_struct "加载：_adapter 循环含 systemd.sh" "$R33_IE" 'for _adapter in network.sh systemd.sh'
 r33_struct "加载：source ADAPTER_DIR/systemd.sh" "$R33_IE" 'source "$ADAPTER_DIR/systemd.sh"'
 
 # ---- 层 2：8 处 is-active（设计 §3.1-a；文本 + 计数双层） ----
@@ -2318,6 +2319,302 @@ PATH="$R33_SAVE_PATH"
 export PATH
 hash -r 2>/dev/null || true
 unset R33_STATE
+
+# ===========================================================================
+# R-34：identity Adapter（7 函数）+ detect_worker_group 守卫（M2-3 批 2）
+#   层 1 = 7 函数桩级透传（查询类 0/1/2；变更类原样 rc，含 3/9；stdout 单行无空格）
+#   层 2 = lib/lib.sh:213-214 两行守卫（未加载走内置、已加载走 Adapter、
+#          set -euo pipefail 下 group_for_user 回 2 不中止）
+#   层 3 = 4 处迁移点结构断言 + 加载点 + 「未登记用户不得被删」负向
+#   全部断言 rc / stdout / 桩日志，不用「打印提示」代替；禁止真建/真删系统账号。
+# ===========================================================================
+echo
+echo "== identity Adapter 与 detect_worker_group 守卫（R-34） =="
+
+R34_ADP="$REAL_DEPLOY/adapters/linux-systemd-openresty"
+R34_LIB="$REAL_DEPLOY/lib/lib.sh"
+R34_IE="$REAL_DEPLOY/modules/exporter-framework/install-exporter.sh"
+R34_PF="$REAL_DEPLOY/modules/exporter-framework/exporters/common/preflight.sh"
+R34_BK="$REAL_DEPLOY/modules/exporter-framework/exporters/common/backup.sh"
+source "$R34_ADP/identity.sh"
+
+R34_FAILS=0
+r34_pass() { pass "$1"; }
+r34_fail() { fail "$1"; R34_FAILS=$((R34_FAILS + 1)); }
+
+R34_BIN="$WORK/r34-bin"
+R34_STATE_ROOT="$WORK/r34-state"
+rm -rf -- "$R34_BIN" "$R34_STATE_ROOT"
+mkdir -p "$R34_BIN" "$R34_STATE_ROOT"
+export R34_STATE=""
+R34_SEQ=0
+r34_begin() {
+    R34_SEQ=$((R34_SEQ + 1))
+    R34_STATE="$R34_STATE_ROOT/case-$R34_SEQ"
+    rm -rf -- "$R34_STATE"
+    mkdir -p "$R34_STATE"
+}
+r34_state() { printf '%s\n' "$2" > "$R34_STATE/$1"; }
+
+cat > "$R34_BIN/id" <<'R34ID'
+#!/usr/bin/env bash
+s="${R34_STATE:?}"; printf 'id %s\n' "$*" >> "$s/calls.log"
+u=""; mode=""
+for a in "$@"; do
+  case "$a" in
+    -gn) mode=gn ;;
+    -*) ;;
+    *) u="$a" ;;
+  esac
+done
+if [[ "$mode" == "gn" ]]; then
+  if [[ -f "$s/rc_id_gn" ]]; then exit "$(cat "$s/rc_id_gn")"; fi
+  if [[ -f "$s/group_$u" ]]; then cat "$s/group_$u"; else printf 'redis\n'; fi
+  exit 0
+fi
+if [[ -f "$s/rc_id" ]]; then exit "$(cat "$s/rc_id")"; fi
+if [[ -f "$s/user_$u" ]]; then printf 'uid=999(%s) gid=999(%s)\n' "$u" "$u"; exit 0; fi
+exit 1
+R34ID
+
+cat > "$R34_BIN/getent" <<'R34GETENT'
+#!/usr/bin/env bash
+s="${R34_STATE:?}"; printf 'getent %s\n' "$*" >> "$s/calls.log"
+if [[ -f "$s/rc_getent" ]]; then exit "$(cat "$s/rc_getent")"; fi
+g="${@: -1}"
+if [[ -f "$s/grp_$g" ]]; then printf '%s:x:999:\n' "$g"; exit 0; fi
+exit 2
+R34GETENT
+
+for _c in useradd groupadd userdel groupdel; do
+    cat > "$R34_BIN/$_c" <<R34CHG
+#!/usr/bin/env bash
+s="\${R34_STATE:?}"; printf '$_c %s\n' "\$*" >> "\$s/calls.log"
+if [[ -f "\$s/rc_$_c" ]]; then exit "\$(cat "\$s/rc_$_c")"; fi
+exit 0
+R34CHG
+done
+chmod +x "$R34_BIN"/* 2>/dev/null || true
+R34_SAVE_PATH="$PATH"
+PATH="$R34_BIN:$PATH"
+export PATH
+hash -r 2>/dev/null || true
+
+# ---- 层 1：查询类 rc 网格 ----
+r34_rc() {
+    local label="$1" want="$2"; shift 2
+    local rc=0
+    "$@" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" == "$want" ]]; then r34_pass "R-34 $label：rc=$want"; else r34_fail "R-34 $label：期望 rc=$want，实际 $rc"; fi
+}
+r34_out() {
+    local label="$1" want="$2"; shift 2
+    local rc=0 out=""
+    out="$("$@" 2>/dev/null)" || rc=$?
+    if [[ $rc -eq 0 && "$out" == "$want" ]]; then r34_pass "R-34 $label：0 +「$out」"; else r34_fail "R-34 $label：期望 0 +「$want」，实际 rc=$rc「$out」"; fi
+}
+r34_begin; r34_state user_redis_exporter 1
+r34_rc "user_exists 存在" 0 linux_identity_user_exists redis_exporter
+r34_begin
+r34_rc "user_exists 不存在" 1 linux_identity_user_exists redis_exporter
+r34_begin; r34_state rc_id 127
+r34_rc "user_exists 无法判定(127)" 2 linux_identity_user_exists redis_exporter
+r34_begin; r34_state grp_redis_exporter 1
+r34_rc "group_exists 存在" 0 linux_identity_group_exists redis_exporter
+r34_begin
+r34_rc "group_exists 不存在(getent 2)" 1 linux_identity_group_exists redis_exporter
+r34_begin; r34_state rc_getent 1
+r34_rc "group_exists 无法判定(getent 1)" 2 linux_identity_group_exists redis_exporter
+r34_begin; r34_state group_redis_exporter "redis"
+r34_out "group_for_user 主组名单行无空格" redis linux_identity_group_for_user redis_exporter
+r34_begin; r34_state rc_id_gn 2
+r34_rc "group_for_user 底层失败 → 2" 2 linux_identity_group_for_user redis_exporter
+r34_begin
+r34_rc "group_for_user 空入参 → 2" 2 linux_identity_group_for_user ""
+r34_begin; : > "$R34_STATE/group_redis_exporter"
+r34_rc "group_for_user 空输出 → 2" 2 linux_identity_group_for_user redis_exporter
+r34_begin; r34_state group_redis_exporter "redis dirty"
+r34_rc "group_for_user 多词脏值 → 2（解析失败）" 2 linux_identity_group_for_user redis_exporter
+
+# ---- 层 1：变更类 rc 原样透传（3 / 9） ----
+r34_chg() {
+    local label="$1" want="$2" cmd="$3" func="$4"; shift 4
+    local rc=0
+    r34_begin
+    r34_state "rc_$cmd" "$want"
+    "$func" "$@" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" == "$want" ]]; then r34_pass "R-34 $label：rc=$want 原样透传"; else r34_fail "R-34 $label：期望 rc=$want，实际 $rc"; fi
+}
+r34_chg "create_system_user(rc=3)" 3 useradd linux_identity_create_system_user redis_exporter redis_exporter /usr/sbin/nologin
+r34_chg "create_system_user(rc=9)" 9 useradd linux_identity_create_system_user redis_exporter redis_exporter /usr/sbin/nologin
+r34_chg "create_group(rc=3)" 3 groupadd linux_identity_create_group redis_exporter
+r34_chg "create_group(rc=9)" 9 groupadd linux_identity_create_group redis_exporter
+r34_chg "delete_user(rc=3)" 3 userdel linux_identity_delete_user redis_exporter
+r34_chg "delete_user(rc=9)" 9 userdel linux_identity_delete_user redis_exporter
+r34_chg "delete_group(rc=3)" 3 groupdel linux_identity_delete_group redis_exporter
+r34_chg "delete_group(rc=9)" 9 groupdel linux_identity_delete_group redis_exporter
+
+# useradd 参数逐字（§3.2：参数逐字不变）
+r34_begin
+linux_identity_create_system_user redis_exporter redis_exporter /usr/sbin/nologin >/dev/null 2>&1
+r34_call="$(cat "$R34_STATE/calls.log" 2>/dev/null || true)"
+r34_want="useradd --no-create-home --shell /usr/sbin/nologin --gid redis_exporter redis_exporter"
+if [[ "$r34_call" == "$r34_want" ]]; then
+    r34_pass "R-34 useradd 参数逐字（--no-create-home / --shell / --gid 顺序不变）"
+else
+    r34_fail "R-34 useradd 参数不符：期望「$r34_want」，实际「$r34_call」"
+fi
+
+# ---- 层 2：lib.sh 两行守卫（按源码抽取执行，不复制粘贴） ----
+R34_LINES="$R34_STATE_ROOT/lib-guard-lines.txt"
+sed -n '/declare -F linux_identity_group_exists/,/declare -F linux_identity_group_for_user/p' "$R34_LIB" > "$R34_LINES"
+r34_n="$(wc -l < "$R34_LINES" | tr -d ' ')"
+if [[ "$r34_n" == "2" ]]; then
+    r34_pass "R-34 结构 lib.sh 守卫抽取 2 行（213-214 形态可定位）"
+else
+    r34_fail "R-34 结构 lib.sh 守卫抽取 $r34_n 行（应为 2）"
+fi
+r34_count="$(grep -c 'declare -F linux_identity_' "$R34_LIB" 2>/dev/null || true)"
+[[ -n "$r34_count" ]] || r34_count=0
+if [[ "$r34_count" == "2" ]]; then r34_pass "R-34 结构 lib.sh：declare -F linux_identity_* 恰 2 处"; else r34_fail "R-34 结构 lib.sh：declare -F linux_identity_* 为 $r34_count 处（应为 2）"; fi
+
+r34_probe_script() {  # <file> <with_adapter 0|1> <both|gn> <sete 0|1>
+    local file="$1" with="$2" which="$3" sete="$4"
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        if [[ "$sete" == "1" ]]; then printf '%s\n' 'set -euo pipefail'; else printf '%s\n' 'set -uo pipefail'; fi
+        if [[ "$with" == "1" ]]; then printf 'source "%s/identity.sh"\n' "$R34_ADP"; fi
+        printf '%s\n' 'r34_probe() {' '    local g="" u="svcuser"'
+        if [[ "$which" == "gn" ]]; then
+            sed -n '/declare -F linux_identity_group_for_user/p' "$R34_LINES" | sed 's/^ *//'
+        else
+            sed 's/^ *//' "$R34_LINES"
+        fi
+        printf '%s\n' '    printf "G=[%s]\n" "$g"' '}'
+        printf '%s\n' 'printf "F=%s\n" "$(declare -F linux_identity_group_exists >/dev/null 2>&1 && echo yes || echo no)"' 'r34_probe'
+        if [[ "$sete" == "1" ]]; then printf '%s\n' 'printf "SURVIVED\n"'; fi
+    } > "$file"
+}
+r34_run_probe() {  # <file> -> R34_OUT / R34_RC
+    local file="$1"
+    R34_OUT="$( PATH="$R34_BIN:$PATH" R34_STATE="$R34_STATE" bash "$file" 2>/dev/null )"
+    R34_RC=$?
+}
+r34_expect() {  # <label> <want_out>
+    if [[ $R34_RC -eq 0 && "$R34_OUT" == "$2" ]]; then
+        r34_pass "R-34 $1"
+    else
+        r34_fail "R-34 $1：期望 rc=0 +「${2//$'\n'/ }」，实际 rc=$R34_RC「${R34_OUT//$'\n'/ }」"
+    fi
+}
+
+# ① 未加载 Adapter：走内置回退，结果与已加载时一致
+r34_begin; r34_state group_svcuser "redis"
+r34_probe_script "$R34_STATE/base-no-adp.sh" 0 both 0
+r34_run_probe "$R34_STATE/base-no-adp.sh"
+r34_expect "守卫① 未加载 Adapter 走内置回退（F=no，结果 redis）" $'F=no\nG=[redis]'
+
+# ② 已加载 Adapter：同一输入同样结果（F=yes）
+r34_begin; r34_state group_svcuser "redis"
+r34_probe_script "$R34_STATE/base-adp.sh" 1 both 0
+r34_run_probe "$R34_STATE/base-adp.sh"
+r34_expect "守卫② 已加载 Adapter 走适配层（F=yes，结果 redis）" $'F=yes\nG=[redis]'
+
+# ② 判别：脏值（多词）只有 Adapter 会归一成空，内置会原样带出 → 证明真的走了 Adapter
+r34_begin; r34_state group_svcuser "redis dirty"
+r34_probe_script "$R34_STATE/dirty-adp.sh" 1 both 0
+r34_run_probe "$R34_STATE/dirty-adp.sh"
+r34_expect "守卫② 已加载 Adapter：多词脏值归一为空（G=[]）" $'F=yes\nG=[]'
+
+r34_begin; r34_state group_svcuser "redis dirty"
+r34_probe_script "$R34_STATE/dirty-no-adp.sh" 0 both 0
+r34_run_probe "$R34_STATE/dirty-no-adp.sh"
+r34_expect "守卫② 对照：未加载 Adapter 时脏值原样带出（G=[redis dirty]）" $'F=no\nG=[redis dirty]'
+
+# ③ set -euo pipefail：group_for_user 回 2 不得中止（锁住 || g="" 写法）
+r34_begin; r34_state rc_id_gn 2
+r34_probe_script "$R34_STATE/sete-adp.sh" 1 gn 1
+r34_run_probe "$R34_STATE/sete-adp.sh"
+r34_expect "守卫③ set -euo pipefail 下 group_for_user=2 不中止（G=[] 且 SURVIVED）" $'F=yes\nG=[]\nSURVIVED'
+
+# ③ detect_worker_group 端到端：set -euo pipefail 下仍回 0 且与未加载时一致
+r34_begin
+r34_dwg_base="$( source "$R34_LIB"; detect_worker_group )"; r34_base_rc=$?
+r34_dwg_adp="$( set -euo pipefail; source "$R34_ADP/identity.sh"; source "$R34_LIB"; detect_worker_group )"; r34_adp_rc=$?
+if [[ $r34_base_rc -eq 0 && $r34_adp_rc -eq 0 && -n "$r34_dwg_adp" && "$r34_dwg_adp" != *" "* && "$r34_dwg_adp" == "$r34_dwg_base" ]]; then
+    r34_pass "R-34 detect_worker_group：set -e 下不中止、单行无空格、与未加载 Adapter 一致（$r34_dwg_adp）"
+else
+    r34_fail "R-34 detect_worker_group：base rc=$r34_base_rc「$r34_dwg_base」/ adp rc=$r34_adp_rc「$r34_dwg_adp」"
+fi
+
+# ---- 层 3：迁移点结构断言（旧调用必须已消失） ----
+r34_has() {
+    local label="$1" file="$2" lit="$3"
+    if grep -Fq -- "$lit" "$file"; then r34_pass "R-34 结构 $label"; else r34_fail "R-34 结构 $label：未命中「$lit」（$(basename "$file")）"; fi
+}
+r34_has "preflight 用户存在判定" "$R34_PF" 'if linux_identity_user_exists "$SERVICE_USER"; then USER_EXISTED=1; fi'
+r34_has "preflight 组存在判定" "$R34_PF" 'if linux_identity_group_exists "$SERVICE_GROUP"; then GROUP_EXISTED=1; fi'
+r34_has "preflight 创建组" "$R34_PF" 'linux_identity_create_group "$SERVICE_GROUP" || die "创建系统组失败：$SERVICE_GROUP"'
+r34_has "preflight 创建用户" "$R34_PF" 'linux_identity_create_system_user "$SERVICE_USER" "$SERVICE_GROUP" /usr/sbin/nologin || die "创建系统用户失败：$SERVICE_USER"'
+r34_has "entry 删除用户" "$R34_IE" 'if linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1; then'
+r34_has "entry 删除组" "$R34_IE" 'if linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1; then'
+r34_has "backup 回滚删用户" "$R34_BK" 'linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1 || errs="$errs userdel"'
+r34_has "backup 回滚删组" "$R34_BK" 'linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1 || errs="$errs groupdel"'
+r34_has "加载：_adapter 循环含 identity.sh" "$R34_IE" 'for _adapter in network.sh systemd.sh identity.sh archive.sh; do'
+r34_has "加载：source ADAPTER_DIR/identity.sh" "$R34_IE" 'source "$ADAPTER_DIR/identity.sh"'
+
+r34_zero() {
+    local label="$1" file="$2" pat="$3" n=0
+    n="$(grep -cE -- "$pat" "$file" 2>/dev/null || true)"
+    [[ -n "$n" ]] || n=0
+    if [[ "$n" == "0" ]]; then r34_pass "R-34 结构 $label"; else r34_fail "R-34 结构 $label：残留 $n 处"; fi
+}
+r34_zero "零残留 preflight 直接 groupadd" "$R34_PF" '^[[:space:]]*groupadd[[:space:]]'
+r34_zero "零残留 preflight 直接 useradd" "$R34_PF" '^[[:space:]]*useradd[[:space:]]'
+r34_zero "零残留 entry 直接 userdel" "$R34_IE" '^[[:space:]]*userdel[[:space:]]'
+r34_zero "零残留 entry 直接 groupdel" "$R34_IE" '^[[:space:]]*groupdel[[:space:]]'
+r34_zero "零残留 entry 直接 id 判定" "$R34_IE" 'id "\$SERVICE_USER" >/dev/null'
+r34_zero "零残留 backup 直接 userdel" "$R34_BK" '^[[:space:]]*userdel[[:space:]]'
+r34_zero "零残留 backup 直接 groupdel" "$R34_BK" '^[[:space:]]*groupdel[[:space:]]'
+
+# ---- 层 3：负向「manifest 未登记用户不得被删」 ----
+r34_begin
+R34_R="$WORK/r34-root-unsigned"
+rm -rf -- "$R34_R"
+mkdir -p "$R34_R/state" "$R34_R/runtime" "$R34_R/secrets" "$R34_R/etc/systemd" \
+    "$R34_R/systemd-anchor" "$R34_R/tmp" "$R34_R/backups" "$R34_R/logs" "$R34_R/run"
+printf 'fake-binary\n' > "$R34_R/runtime/redis_exporter"
+printf 'REDIS_PASSWORD="x"\n' > "$R34_R/secrets/redis_exporter.env"
+printf '[Service]\nExecStart=/bin/true\n' > "$R34_R/etc/systemd/redis_exporter.service"
+cp -f "$R34_R/etc/systemd/redis_exporter.service" "$R34_R/systemd-anchor/redis_exporter.service"
+{
+    printf 'dir|%s|\n' "$R34_R"
+    printf 'file|%s/runtime/redis_exporter|\n' "$R34_R"
+    printf 'file|%s/secrets/redis_exporter.env|\n' "$R34_R"
+    printf 'file|%s/etc/systemd/redis_exporter.service|\n' "$R34_R"
+    printf 'symlink|%s/systemd-anchor/redis_exporter.service|%s/etc/systemd/redis_exporter.service\n' "$R34_R" "$R34_R"
+    printf 'systemd-unit|redis_exporter.service|\n'
+} > "$R34_R/state/manifest.list"
+chmod 600 "$R34_R/state/manifest.list"
+r34_uout="$( PATH="$R34_BIN:$PATH" P1_SYSTEMD_UNIT_DIR="$R34_R/systemd-anchor" P1_TMP_DIR="$R34_R/tmp" \
+    bash "$ENTRY" uninstall redis --root "$R34_R" 2>&1 )"; r34_urc=$?
+r34_ucalls="$(cat "$R34_STATE/calls.log" 2>/dev/null || true)"
+if [[ $r34_urc -eq 0 && "$r34_ucalls" != *"userdel"* && "$r34_ucalls" != *"groupdel"* ]]; then
+    r34_pass "R-34 负向：manifest 未登记 user/group → userdel/groupdel 未调用（uninstall rc=0）"
+else
+    r34_fail "R-34 负向：uninstall rc=$r34_urc，桩调用=[$(printf '%s' "$r34_ucalls" | tr '\n' ' ')]，输出尾=$(printf '%s' "$r34_uout" | tail -4 | tr '\n' ' ')"
+fi
+
+if [[ $R34_FAILS -eq 0 ]]; then
+    r34_pass "R-34 汇总：7 函数透传 + 两条守卫分支 + set -e 兼容 + 结构 + 负向全部通过"
+else
+    r34_fail "R-34 汇总：${R34_FAILS} 条未通过"
+fi
+
+PATH="$R34_SAVE_PATH"
+export PATH
+hash -r 2>/dev/null || true
+unset R34_STATE
 
 # ===========================================================================
 # S6 / A14 守门：manifest_validate_record 的调用点必须「既判返回码、又不静默忽略失败」

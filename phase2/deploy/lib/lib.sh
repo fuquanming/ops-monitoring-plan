@@ -210,8 +210,8 @@ detect_worker_group() {
         [[ -f "$f" ]] || continue
         u="$(awk '$1=="user"{gsub(";","",$2); print $2; exit}' "$f" 2>/dev/null || true)"
         [[ -n "$u" ]] || continue
-        if getent group "$u" >/dev/null 2>&1; then printf '%s\n' "$u"; return 0; fi
-        g="$(id -gn "$u" 2>/dev/null || true)"
+        if declare -F linux_identity_group_exists >/dev/null 2>&1; then linux_identity_group_exists "$u" >/dev/null 2>/dev/null; else getent group "$u" >/dev/null 2>&1; fi && { printf '%s\n' "$u"; return 0; }
+        if declare -F linux_identity_group_for_user >/dev/null 2>&1; then g="$(linux_identity_group_for_user "$u" 2>/dev/null)" || g=""; else g="$(id -gn "$u" 2>/dev/null || true)"; fi
         [[ -n "$g" ]] && { printf '%s\n' "$g"; return 0; }
     done
     g="$(ps -eo group=,comm=,args= 2>/dev/null | awk '$2=="nginx" && $3 ~ /worker/ && $1!="root"{print $1; exit}' || true)"

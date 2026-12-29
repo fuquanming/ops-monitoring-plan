@@ -37,7 +37,7 @@ ADAPTER_DIR="$PLATFORM_ROOT/adapters/linux-systemd-openresty"
 for _lib in paths.sh lib.sh manifest.sh evidence.sh registry.sh allowlist.sh resources.sh; do
     [[ -f "$COMMON_DIR/$_lib" ]] || { printf '[失败] 缺少公共库：%s\n' "$COMMON_DIR/$_lib" >&2; exit 1; }
 done
-for _adapter in network.sh systemd.sh archive.sh; do
+for _adapter in network.sh systemd.sh identity.sh archive.sh; do
     [[ -f "$ADAPTER_DIR/$_adapter" ]] || { printf '[失败] 缺少适配脚本：%s\n' "$ADAPTER_DIR/$_adapter" >&2; exit 1; }
 done
 
@@ -58,6 +58,7 @@ source "$COMMON_DIR/manifest.sh"
 source "$COMMON_DIR/evidence.sh"
 source "$ADAPTER_DIR/network.sh"
 source "$ADAPTER_DIR/systemd.sh"
+source "$ADAPTER_DIR/identity.sh"
 source "$ADAPTER_DIR/archive.sh"
 
 # 注册表/白名单/资源声明三个库只定义函数，装配时不加载注册表：
@@ -726,8 +727,8 @@ cmd_uninstall() {
     fi
 
     if manifest_has "user|$SERVICE_USER|"; then
-        if id "$SERVICE_USER" >/dev/null 2>&1; then
-            if userdel "$SERVICE_USER" >/dev/null 2>&1; then
+        if linux_identity_user_exists "$SERVICE_USER"; then
+            if linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1; then
                 say "  [卸载] 已删除系统用户：$SERVICE_USER"
                 manifest_remove "user|$SERVICE_USER|" || true
                 say "  [记录] manifest 移除记录：user|$SERVICE_USER|"
@@ -742,8 +743,8 @@ cmd_uninstall() {
         skip "manifest 未登记系统用户，跳过：$SERVICE_USER"
     fi
     if manifest_has "group|$SERVICE_GROUP|"; then
-        if getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
-            if groupdel "$SERVICE_GROUP" >/dev/null 2>&1; then
+        if linux_identity_group_exists "$SERVICE_GROUP"; then
+            if linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1; then
                 say "  [卸载] 已删除系统组：$SERVICE_GROUP"
                 manifest_remove "group|$SERVICE_GROUP|" || true
                 say "  [记录] manifest 移除记录：group|$SERVICE_GROUP|"

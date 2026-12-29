@@ -109,13 +109,13 @@ exporter_rollback() {
             say "  [回滚] secrets 目录非空或删除失败，保留：$P1_SECRETS"
         fi
     fi
-    if [[ "${USER_CREATED:-0}" -eq 1 && "${USER_EXISTED:-0}" -eq 0 ]] && id "$SERVICE_USER" >/dev/null 2>&1; then
+    if [[ "${USER_CREATED:-0}" -eq 1 && "${USER_EXISTED:-0}" -eq 0 ]] && linux_identity_user_exists "$SERVICE_USER"; then
         say "  [回滚] 删除本次新建系统用户：$SERVICE_USER"
-        userdel "$SERVICE_USER" >/dev/null 2>&1 || errs="$errs userdel"
+        linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1 || errs="$errs userdel"
     fi
-    if [[ "${GROUP_CREATED:-0}" -eq 1 && "${GROUP_EXISTED:-0}" -eq 0 ]] && getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
+    if [[ "${GROUP_CREATED:-0}" -eq 1 && "${GROUP_EXISTED:-0}" -eq 0 ]] && linux_identity_group_exists "$SERVICE_GROUP"; then
         say "  [回滚] 删除本次新建系统组：$SERVICE_GROUP"
-        groupdel "$SERVICE_GROUP" >/dev/null 2>&1 || errs="$errs groupdel"
+        linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1 || errs="$errs groupdel"
     fi
     if command -v systemctl >/dev/null 2>&1; then
         say "  [回滚] systemctl daemon-reload"

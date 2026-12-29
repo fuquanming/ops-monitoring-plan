@@ -459,7 +459,23 @@ exec /usr/bin/stat "$@"'
 
     stub "$stub_dir/id" '#!/usr/bin/env bash
 # 测试用 id 桩：用状态文件记录 redis_exporter 用户是否存在
-state="${STUB_STATE:-/tmp/phase2-stub-state}"; u=""; for a in "$@"; do [[ "$a" == "-u" ]] || u="$a"; done
+#   -gn：输出单行主组名（状态文件 group_for_<user>，缺省 redis）。
+#        M2-3 批 2 起 detect_worker_group 走 Adapter，stdout 必须恰一行且无空格，
+#        旧桩对任何参数都回 "uid=999(u) gid=999(u)" 会把组名污染成多词脏值。
+state="${STUB_STATE:-/tmp/phase2-stub-state}"; u=""; mode=""
+for a in "$@"; do
+  case "$a" in
+    -gn) mode="gn" ;;
+    -u) mode="u" ;;
+    -*) ;;
+    *) u="$a" ;;
+  esac
+done
+if [[ "$mode" == "gn" ]]; then
+  [[ -f "$state/user_$u" ]] || exit 1
+  if [[ -f "$state/group_for_$u" ]]; then cat "$state/group_for_$u"; else echo "redis"; fi
+  exit 0
+fi
 [[ -f "$state/user_$u" ]] && { echo "uid=999($u) gid=999($u)"; exit 0; } || exit 1'
 
     stub "$stub_dir/getent" '#!/usr/bin/env bash
