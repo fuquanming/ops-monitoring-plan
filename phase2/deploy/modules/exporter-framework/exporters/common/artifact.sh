@@ -8,14 +8,14 @@ exporter_install_binary() {
 
     say "  [执行] 创建/确认运行时目录：$P1_RUNTIME（权限 755）"
     mkdir -p "$P1_RUNTIME" || die "创建运行时目录失败：$P1_RUNTIME" "ls -ld $P1_ROOT"
-    chmod 755 "$P1_RUNTIME" 2>/dev/null || warn "设置运行时目录权限 755 失败（继续）：$P1_RUNTIME"
+    linux_fs_chmod 755 "$P1_RUNTIME" 2>/dev/null || warn "设置运行时目录权限 755 失败（继续）：$P1_RUNTIME"
     say "  [执行] 运行时目录就绪：$P1_RUNTIME"
 
     # ---------- 离线 --bin 路径（不联网、不依赖 tar/GNU tar） ----------
     if [[ -n "${EXPORTER_OFFLINE_BIN:-}" ]]; then
         [[ -f "$EXPORTER_OFFLINE_BIN" ]] || die "--bin 文件不存在：$EXPORTER_OFFLINE_BIN" "ls -l $EXPORTER_OFFLINE_BIN"
         say "  [执行] 使用离线二进制：$EXPORTER_OFFLINE_BIN"
-        install -m 0755 "$EXPORTER_OFFLINE_BIN" "$dest" || die "安装 Exporter 二进制失败：$dest" "ls -ld $P1_RUNTIME"
+        linux_fs_install_file 0755 "$EXPORTER_OFFLINE_BIN" "$dest" || die "安装 Exporter 二进制失败：$dest" "ls -ld $P1_RUNTIME"
         say "  [执行] 已复制二进制到：$dest"
         EXPORTER_BIN_SHA="$(sha256sum "$dest" | awk '{print $1}')"
         say "  [校验] 离线二进制 SHA256：$EXPORTER_BIN_SHA"
@@ -67,7 +67,7 @@ exporter_install_binary() {
     say "  [校验] 压缩包 SHA256 校验通过"
 
     mkdir -p "$tmp/extract" || die "创建解压目录失败：$tmp/extract" "ls -ld $tmp"
-    chmod 700 "$tmp/extract" 2>/dev/null || warn "设置解压目录权限 700 失败（继续）：$tmp/extract"
+    linux_fs_chmod 700 "$tmp/extract" 2>/dev/null || warn "设置解压目录权限 700 失败（继续）：$tmp/extract"
     say "  [执行] 解压临时目录：$tmp/extract"
     adapter_archive_validate_and_extract "$tmp/pkg.tar.gz" "$tmp/extract" "$EXPORTER_BIN" || \
         die "Exporter 压缩包结构不安全或缺少目标二进制（已拒绝在线安装）" \
@@ -77,7 +77,7 @@ exporter_install_binary() {
     found="$ARCHIVE_EXTRACTED_BIN"
     [[ -n "$found" && -f "$found" && ! -L "$found" ]] || die "解压后目标二进制不是普通文件：${found:-空}" "检查归档内容"
     say "  [执行] 安装目标二进制：$found → $dest"
-    install -m 0755 "$found" "$dest" || die "安装 Exporter 二进制失败：$dest" "ls -ld $P1_RUNTIME"
+    linux_fs_install_file 0755 "$found" "$dest" || die "安装 Exporter 二进制失败：$dest" "ls -ld $P1_RUNTIME"
     EXPORTER_BIN_SHA="$(sha256sum "$dest" | awk '{print $1}')"
     say "  [校验] 已安装二进制 SHA256：$EXPORTER_BIN_SHA"
     manifest_add file "$dest"

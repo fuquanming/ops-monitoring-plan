@@ -196,7 +196,7 @@ exec_bit_supported() {
 }
 
 # 为 Exporter 安装测试准备临时副本的“跨平台测试适配”：
-#   - Windows：用普通文件代替符号链接、用 -f 代替 -x、用 stat 桩返回 600/root:root
+#   - Windows：用普通文件代替符号链接、用 -f 代替 -x、用 stat 桩返回 600/0:0
 #   - 说明：这些替换只发生在临时副本，不修改 phase1 源码；真实 Linux 行为需实机验收。
 prepare_exporter_test_copy() {
     local copy="$1" support_dir="$2"
@@ -449,6 +449,12 @@ if [[ "$1" == "-c" && "$2" == "%a" && "$3" == *"redis_exporter.env" ]]; then
 fi
 if [[ "$1" == "-c" && "$2" == "%u:%a" && "$3" == *"manifest.list" ]]; then
     if [[ -f "$state/bad_manifest_mode" ]]; then echo "0:644"; else echo "0:600"; fi
+    exit 0
+fi
+if [[ "$1" == "-c" && "$2" == "%u:%g" ]]; then
+    # M2-3 批 3（D1）：安全审计属主口径由 root:root 改为数字 uid:gid，判等对象 0:0。
+    # 缺本分支会让 bad_owner 负向用例落到真实 stat（真实属主恒为 0:0）而必红。
+    if [[ -f "$state/bad_owner" ]]; then echo "65534:65534"; else echo "0:0"; fi
     exit 0
 fi
 if [[ "$1" == "-c" && "$2" == "%U:%G" ]]; then

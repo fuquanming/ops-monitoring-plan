@@ -9,7 +9,7 @@ exporter_install_systemd() {
     mkdir -p "$P1_SYSTEMD_DIR" || die "创建 systemd 目录失败：$P1_SYSTEMD_DIR" "ls -ld $P1_ETC"
     say "  [systemd] 渲染 unit 文件：$unit（模板：$MODULE_DIR/$UNIT_TEMPLATE）"
     module_render_unit "$unit" || die "渲染 unit 失败：$unit" "检查模板与模块配置"
-    chmod 644 "$unit" || die "设置 unit 权限 644 失败：$unit" "ls -l $unit"
+    linux_fs_chmod 644 "$unit" || die "设置 unit 权限 644 失败：$unit" "ls -l $unit"
     say "  [systemd] 设置 unit 权限 644：$unit"
     manifest_add file "$unit"
     say "  [记录] manifest 登记文件：$unit"

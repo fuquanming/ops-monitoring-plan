@@ -4,7 +4,7 @@
 exporter_backup_init() {
     say "  [备份] 准备备份现有产物"
     mkdir -p "$P1_BACKUPS" || die "创建备份目录失败：$P1_BACKUPS" "ls -ld $P1_ROOT"
-    chmod 700 "$P1_BACKUPS" 2>/dev/null || warn "设置备份目录权限 700 失败（继续）：$P1_BACKUPS"
+    linux_fs_chmod 700 "$P1_BACKUPS" 2>/dev/null || warn "设置备份目录权限 700 失败（继续）：$P1_BACKUPS"
     BK_EXPORTER="$(mktemp -d "$P1_BACKUPS/exporter-${MODULE_ID}-$(date +%Y%m%d-%H%M%S).XXXXXX")" || die "创建 Exporter 备份目录失败" "ls -ld $P1_BACKUPS"
     say "  [备份] 备份目录：$BK_EXPORTER"
     BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0; SYMLINK_EXISTED=0; ANCHOR_TYPE="none"; MANIFEST_EXISTED=0; SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0
@@ -75,15 +75,15 @@ exporter_rollback() {
 
     if [[ "${BIN_EXISTED:-0}" -eq 1 && -f "$BK_EXPORTER/$EXPORTER_BIN" ]]; then
         say "  [回滚] 恢复旧二进制：$BK_EXPORTER/$EXPORTER_BIN → $P1_RUNTIME/$EXPORTER_BIN"
-        install -m 0755 "$BK_EXPORTER/$EXPORTER_BIN" "$P1_RUNTIME/$EXPORTER_BIN" 2>/dev/null || errs="$errs restore-bin"
+        linux_fs_install_file 0755 "$BK_EXPORTER/$EXPORTER_BIN" "$P1_RUNTIME/$EXPORTER_BIN" 2>/dev/null || errs="$errs restore-bin"
     fi
     if [[ "${CONFIG_EXISTED:-0}" -eq 1 && -f "$BK_EXPORTER/config" ]]; then
         say "  [回滚] 恢复旧配置：$BK_EXPORTER/config → $CONFIG_FILE"
-        install -m 600 "$BK_EXPORTER/config" "$CONFIG_FILE" 2>/dev/null || errs="$errs restore-config"
+        linux_fs_install_file 600 "$BK_EXPORTER/config" "$CONFIG_FILE" 2>/dev/null || errs="$errs restore-config"
     fi
     if [[ "${UNIT_EXISTED:-0}" -eq 1 && -f "$BK_EXPORTER/unit.service" ]]; then
         say "  [回滚] 恢复旧 unit：$BK_EXPORTER/unit.service → $P1_SYSTEMD_DIR/$SERVICE_NAME.service"
-        install -m 644 "$BK_EXPORTER/unit.service" "$P1_SYSTEMD_DIR/$SERVICE_NAME.service" 2>/dev/null || errs="$errs restore-unit"
+        linux_fs_install_file 644 "$BK_EXPORTER/unit.service" "$P1_SYSTEMD_DIR/$SERVICE_NAME.service" 2>/dev/null || errs="$errs restore-unit"
     fi
     if [[ "${ANCHOR_TYPE:-none}" == "symlink" ]]; then
         say "  [回滚] 恢复旧 systemd 锚点符号链接：$anchor"
@@ -92,7 +92,7 @@ exporter_rollback() {
     elif [[ "${ANCHOR_TYPE:-none}" == "file" ]]; then
         say "  [回滚] 恢复旧 systemd 锚点文件：$anchor"
         mkdir -p "$P1_SYSTEMD_UNIT_DIR" 2>/dev/null || true
-        install -m 644 "$BK_EXPORTER/anchor.file" "$anchor" 2>/dev/null || errs="$errs restore-anchor-file"
+        linux_fs_install_file 644 "$BK_EXPORTER/anchor.file" "$anchor" 2>/dev/null || errs="$errs restore-anchor-file"
     fi
     if [[ "${MANIFEST_EXISTED:-0}" -eq 1 && -f "$BK_EXPORTER/manifest.list" ]]; then
         say "  [回滚] 恢复旧 manifest：$BK_EXPORTER/manifest.list → $P1_MANIFEST"

@@ -2,7 +2,7 @@
 # M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
 #       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
-# 说明：28 项行为 + 2 项安全审计负向（配置权限非 600/属主非 root:root）；覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单。只在临时 fixture 写入。
+# 说明：28 项行为 + 2 项安全审计负向（配置权限非 600/属主非 0:0）；覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单。只在临时 fixture 写入。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -89,7 +89,7 @@ if [[ $rc -ne 0 && "$out" == *"配置权限不是 600"* ]]; then pass "配置权
 : > "$STATE/bad_owner"
 out="$(P1_SYSTEMD_UNIT_DIR="$ROOT/systemd-anchor" P1_TMP_DIR="$ROOT/tmp" bash "$ENTRYPOINT" verify redis --root "$ROOT" 2>&1)"; rc=$?
 rm -f "$STATE/bad_owner"
-if [[ $rc -ne 0 && "$out" == *"属主不是 root:root"* ]]; then pass "属主非 root:root 被安全审计拒绝"; else fail "属主负向测试未拒绝（rc=$rc）"; fi
+if [[ $rc -ne 0 && "$out" == *"属主不是 0:0"* ]]; then pass "属主非 0:0 被安全审计拒绝"; else fail "属主负向测试未拒绝（rc=$rc）"; fi
 
 echo "== 非受管同名锚点 fail-closed =="
 ROOT_UN="$WORK/root-unmanaged"

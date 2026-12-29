@@ -2064,6 +2064,7 @@ for f in \
     registry/modules.conf \
     adapters/linux-systemd-openresty/network.sh adapters/linux-systemd-openresty/systemd.sh \
     adapters/linux-systemd-openresty/identity.sh \
+    adapters/linux-systemd-openresty/filesystem.sh \
     adapters/linux-systemd-openresty/archive.sh \
     modules/exporter-framework/exporters/redis/install.sh \
     modules/exporter-framework/exporters/redis/verify.sh \
@@ -2075,7 +2076,7 @@ for f in \
     [[ -f "$REAL_DEPLOY/$f" ]] || r25_missing="$r25_missing $f"
 done
 if [[ -z "$r25_missing" ]]; then
-    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 4 + redis 模块 7）'
+    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 5 + redis 模块 7）'
 else
     fail "R-25 发布清单缺文件：$r25_missing"
 fi
@@ -2560,7 +2561,7 @@ r34_has "entry 删除用户" "$R34_IE" 'if linux_identity_delete_user "$SERVICE_
 r34_has "entry 删除组" "$R34_IE" 'if linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1; then'
 r34_has "backup 回滚删用户" "$R34_BK" 'linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1 || errs="$errs userdel"'
 r34_has "backup 回滚删组" "$R34_BK" 'linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1 || errs="$errs groupdel"'
-r34_has "加载：_adapter 循环含 identity.sh" "$R34_IE" 'for _adapter in network.sh systemd.sh identity.sh archive.sh; do'
+r34_has "加载：_adapter 循环含 identity.sh" "$R34_IE" 'for _adapter in network.sh systemd.sh identity.sh'
 r34_has "加载：source ADAPTER_DIR/identity.sh" "$R34_IE" 'source "$ADAPTER_DIR/identity.sh"'
 
 r34_zero() {
@@ -2615,6 +2616,293 @@ PATH="$R34_SAVE_PATH"
 export PATH
 hash -r 2>/dev/null || true
 unset R34_STATE
+
+# ===========================================================================
+# R-35：filesystem Adapter（5 函数）+ D1 属主口径（M2-3 批 3）
+#   层 1 = 五函数逐函数映射（禁止用「整体覆盖」替代）：mode/owner 真取值；
+#          chmod/chown/install_file 参数逐字；变更类 rc 原样透传（注入 1）
+#   层 2 = 三条负向（stat/chmod/install 各一）：失败时不得产出 stdout 值
+#   层 3 = D1 落地：security.sh 属主口径 0:0；linux_fs_owner 回 2 时调用方必须
+#          打印 unknown（按源码抽取两行执行，不复制粘贴；set -euo pipefail 下存活）
+#   复用 R-34 的 $R34_ADP（不新增路径字面量，M3-S6 只 +R-25 那 1 处）
+# ===========================================================================
+echo
+echo "== filesystem Adapter 与 D1 属主口径（R-35） =="
+
+R35_FS="$R34_ADP/filesystem.sh"
+R35_COMMON="$REAL_DEPLOY/modules/exporter-framework/exporters/common"
+R35_SEC="$R35_COMMON/security.sh"
+R35_SYS="$R35_COMMON/systemd.sh"
+R35_ART="$R35_COMMON/artifact.sh"
+R35_BK="$R35_COMMON/backup.sh"
+R35_IE="$REAL_DEPLOY/modules/exporter-framework/install-exporter.sh"
+R35_REDIS="$REAL_DEPLOY/modules/exporter-framework/exporters/redis/install.sh"
+source "$R35_FS"
+
+R35_FAILS=0
+r35_pass() { pass "$1"; }
+r35_fail() { fail "$1"; R35_FAILS=$((R35_FAILS + 1)); }
+
+R35_FN="linux_fs_mode linux_fs_owner linux_fs_chmod linux_fs_chown linux_fs_install_file"
+r35_fn_bad=""
+for _f in $R35_FN; do
+    _n="$(grep -cE "^${_f}\(\) \{" "$R35_FS" 2>/dev/null || true)"
+    [[ "$_n" == "1" ]] || r35_fn_bad="$r35_fn_bad $_f($_n)"
+done
+if [[ -z "$r35_fn_bad" ]]; then
+    r35_pass "R-35 五函数各 1 处定义（C 组 5 个，无缺失/重复）"
+else
+    r35_fail "R-35 函数定义数不符：$r35_fn_bad"
+fi
+
+R35_BIN="$WORK/r35-bin"
+R35_STATE_ROOT="$WORK/r35-state"
+R35_FILE="$WORK/r35-real.txt"
+rm -rf -- "$R35_BIN" "$R35_STATE_ROOT" "$R35_FILE"
+mkdir -p "$R35_BIN" "$R35_STATE_ROOT"
+printf 'r35\n' > "$R35_FILE"
+export R35_STATE=""
+
+cat > "$R35_BIN/stat" <<'R35STAT'
+#!/usr/bin/env bash
+# R-35 专用 stat 桩：记录调用形（供「不带 -L」断言），可注入失败/伪值，其余委托真实 stat
+s="${R35_STATE:?}"
+printf 'stat %s\n' "$*" >> "$s/calls.log"
+[[ -f "$s/stat_fail" ]] && exit 2
+if [[ -f "$s/stat_garbage" ]]; then printf 'root:root\n'; exit 0; fi
+exec /usr/bin/stat "$@"
+R35STAT
+cat > "$R35_BIN/chmod" <<'R35CHMOD'
+#!/usr/bin/env bash
+s="${R35_STATE:?}"
+printf 'chmod %s\n' "$*" >> "$s/calls.log"
+[[ -f "$s/chmod_fail" ]] && exit 1
+exit 0
+R35CHMOD
+cat > "$R35_BIN/chown" <<'R35CHOWN'
+#!/usr/bin/env bash
+s="${R35_STATE:?}"
+printf 'chown %s\n' "$*" >> "$s/calls.log"
+[[ -f "$s/chown_fail" ]] && exit 1
+exit 0
+R35CHOWN
+cat > "$R35_BIN/install" <<'R35INST'
+#!/usr/bin/env bash
+s="${R35_STATE:?}"
+printf 'install %s\n' "$*" >> "$s/calls.log"
+[[ -f "$s/install_fail" ]] && exit 1
+exit 0
+R35INST
+chmod +x "$R35_BIN"/* 2>/dev/null || true
+
+R35_SAVE_PATH="$PATH"
+PATH="$R35_BIN:$PATH"
+export PATH
+hash -r 2>/dev/null || true
+
+R35_SEQ=0
+r35_begin() {
+    R35_SEQ=$((R35_SEQ + 1))
+    R35_STATE="$R35_STATE_ROOT/case-$R35_SEQ"
+    rm -rf -- "$R35_STATE"
+    mkdir -p "$R35_STATE"
+}
+r35_state() { printf '%s\n' "$2" > "$R35_STATE/$1"; }
+r35_call() { cat "$R35_STATE/calls.log" 2>/dev/null || true; }
+
+# ---- 层 1①：linux_fs_mode（真实取值 + stat 失败） ----
+r35_begin
+r35_out="$(linux_fs_mode "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+r35_c="$(r35_call)"
+if [[ $r35_rc -eq 0 && "$r35_out" =~ ^[0-7]+$ && "$r35_c" == "stat -c %a $R35_FILE" ]]; then
+    r35_pass "R-35 fs_mode 真实文件：0 +「$r35_out」，调用形 stat -c %a <path>"
+else
+    r35_fail "R-35 fs_mode 真实文件：rc=$r35_rc「$r35_out」调用「$r35_c」"
+fi
+r35_begin; r35_state stat_fail 1
+r35_out="$(linux_fs_mode "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 2 && -z "$r35_out" ]]; then
+    r35_pass "R-35 fs_mode stat 失败：rc=2 且 stdout 为空"
+else
+    r35_fail "R-35 fs_mode stat 失败：期望 rc=2 + 空 stdout，实际 rc=$r35_rc「$r35_out」"
+fi
+
+# ---- 层 1②：linux_fs_owner（数字 uid:gid、lstat 不带 -L、失败、伪值） ----
+r35_begin
+r35_out="$(linux_fs_owner "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+r35_c="$(r35_call)"
+if [[ $r35_rc -eq 0 && "$r35_out" =~ ^[0-9]+:[0-9]+$ && "$r35_c" == "stat -c %u:%g $R35_FILE" && "$r35_c" != *"-L"* ]]; then
+    r35_pass "R-35 fs_owner 真实文件：0 +「$r35_out」，调用形 stat -c %u:%g <path> 且不带 -L"
+else
+    r35_fail "R-35 fs_owner 真实文件：rc=$r35_rc「$r35_out」调用「$r35_c」"
+fi
+r35_begin; r35_state stat_fail 1
+r35_out="$(linux_fs_owner "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 2 && -z "$r35_out" ]]; then
+    r35_pass "R-35 fs_owner stat 失败：rc=2 且 stdout 为空"
+else
+    r35_fail "R-35 fs_owner stat 失败：期望 rc=2 + 空 stdout，实际 rc=$r35_rc「$r35_out」"
+fi
+r35_begin; r35_state stat_garbage 1
+r35_out="$(linux_fs_owner "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 2 && -z "$r35_out" ]]; then
+    r35_pass "R-35 fs_owner 非 uid:gid 伪值 → 2 且不输出伪值（D1）"
+else
+    r35_fail "R-35 fs_owner 伪值：期望 rc=2 + 空 stdout，实际 rc=$r35_rc「$r35_out」"
+fi
+
+# ---- 层 1：空入参一律 2（不得把空路径交给底层命令） ----
+r35_begin
+linux_fs_mode "" >/dev/null 2>&1; r35_a=$?
+linux_fs_owner "" >/dev/null 2>&1; r35_b=$?
+linux_fs_chmod "" "$R35_FILE" >/dev/null 2>&1; r35_e=$?
+linux_fs_install_file 0755 "" "$R35_FILE" >/dev/null 2>&1; r35_d=$?
+if [[ "$r35_a$r35_b$r35_e$r35_d" == "2222" ]]; then
+    r35_pass "R-35 空入参：mode/owner/chmod/install_file 均 rc=2"
+else
+    r35_fail "R-35 空入参：期望 2/2/2/2，实际 $r35_a/$r35_b/$r35_e/$r35_d"
+fi
+
+# ---- 层 1③：linux_fs_chmod（参数逐字 + 失败透传，且失败不产 stdout） ----
+r35_begin
+r35_out="$(linux_fs_chmod 640 "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+r35_c="$(r35_call)"
+if [[ $r35_rc -eq 0 && -z "$r35_out" && "$r35_c" == "chmod 640 $R35_FILE" ]]; then
+    r35_pass "R-35 fs_chmod 成功：0 + 参数逐字 chmod 640 <path>"
+else
+    r35_fail "R-35 fs_chmod 成功：rc=$r35_rc「$r35_out」调用「$r35_c」"
+fi
+r35_begin; r35_state chmod_fail 1
+r35_out="$(linux_fs_chmod 640 "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 1 && -z "$r35_out" ]]; then
+    r35_pass "R-35 fs_chmod 失败注入 rc=1：原样透传且不产出 stdout"
+else
+    r35_fail "R-35 fs_chmod 失败注入：期望 rc=1 + 空 stdout，实际 rc=$r35_rc「$r35_out」"
+fi
+
+# ---- 层 1④：linux_fs_chown（参数逐字 + 失败透传；phase2 无调用点，仅单测） ----
+r35_begin
+r35_out="$(linux_fs_chown 0:0 "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+r35_c="$(r35_call)"
+if [[ $r35_rc -eq 0 && -z "$r35_out" && "$r35_c" == "chown 0:0 $R35_FILE" ]]; then
+    r35_pass "R-35 fs_chown 成功：0 + 参数逐字 chown 0:0 <path>"
+else
+    r35_fail "R-35 fs_chown 成功：rc=$r35_rc「$r35_out」调用「$r35_c」"
+fi
+r35_begin; r35_state chown_fail 1
+r35_out="$(linux_fs_chown 0:0 "$R35_FILE" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 1 && -z "$r35_out" ]]; then
+    r35_pass "R-35 fs_chown 失败注入 rc=1：原样透传且不产出 stdout"
+else
+    r35_fail "R-35 fs_chown 失败注入：期望 rc=1 + 空 stdout，实际 rc=$r35_rc「$r35_out」"
+fi
+
+# ---- 层 1⑤：linux_fs_install_file（mode/src/dst 参数与顺序 + 失败透传） ----
+r35_begin
+r35_out="$(linux_fs_install_file 0755 "$R35_FILE" "$R35_STATE/dst" 2>/dev/null)"; r35_rc=$?
+r35_c="$(r35_call)"
+if [[ $r35_rc -eq 0 && -z "$r35_out" && "$r35_c" == "install -m 0755 $R35_FILE $R35_STATE/dst" ]]; then
+    r35_pass "R-35 fs_install_file 成功：0 + 参数与顺序 install -m <mode> <src> <dst>"
+else
+    r35_fail "R-35 fs_install_file 成功：rc=$r35_rc「$r35_out」调用「$r35_c」"
+fi
+r35_begin; r35_state install_fail 1
+r35_out="$(linux_fs_install_file 0755 "$R35_FILE" "$R35_STATE/dst" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 1 && -z "$r35_out" ]]; then
+    r35_pass "R-35 fs_install_file 失败注入 rc=1：原样透传且不产出 stdout"
+else
+    r35_fail "R-35 fs_install_file 失败注入：期望 rc=1 + 空 stdout，实际 rc=$r35_rc「$r35_out」"
+fi
+
+PATH="$R35_SAVE_PATH"
+export PATH
+hash -r 2>/dev/null || true
+unset R35_STATE
+
+# ---- 层 3：迁移点结构断言（新调用必须在、旧调用必须已消失） ----
+r35_has() {
+    local label="$1" file="$2" lit="$3"
+    if grep -Fq -- "$lit" "$file"; then r35_pass "R-35 结构 $label"; else r35_fail "R-35 结构 $label：未命中「$lit」（$(basename "$file")）"; fi
+}
+r35_zero() {
+    local label="$1" file="$2" pat="$3" n=0
+    n="$(grep -cE -- "$pat" "$file" 2>/dev/null || true)"
+    [[ -n "$n" ]] || n=0
+    if [[ "$n" == "0" ]]; then r35_pass "R-35 结构 $label"; else r35_fail "R-35 结构 $label：残留 $n 处"; fi
+}
+
+r35_has "加载：_adapter 循环含 filesystem.sh" "$R35_IE" 'for _adapter in network.sh systemd.sh identity.sh filesystem.sh'
+r35_has "加载：source ADAPTER_DIR/filesystem.sh" "$R35_IE" 'source "$ADAPTER_DIR/filesystem.sh"'
+r35_has "security.sh 权限取值走 Adapter" "$R35_SEC" "mode=\"\$(linux_fs_mode \"\$CONFIG_FILE\" 2>/dev/null)\" || mode='?'"
+r35_has "security.sh 属主取值走 Adapter" "$R35_SEC" 'owner="$(linux_fs_owner "$f" 2>/dev/null)" || owner="unknown"'
+r35_has "security.sh 判等对象 0:0" "$R35_SEC" '[[ "$owner" == "0:0" ]]'
+r35_has "systemd.sh unit 644 走 Adapter" "$R35_SYS" 'linux_fs_chmod 644 "$unit" || die'
+r35_has "redis/install.sh secrets 700 走 Adapter" "$R35_REDIS" 'linux_fs_chmod 700 "$P1_SECRETS" || die'
+r35_has "redis/install.sh 临时配置 600 走 Adapter" "$R35_REDIS" 'if ! linux_fs_chmod 600 "$tmp_cfg"; then'
+r35_has "artifact.sh 运行时目录 755 走 Adapter" "$R35_ART" 'linux_fs_chmod 755 "$P1_RUNTIME" 2>/dev/null || warn'
+r35_has "artifact.sh 解压目录 700 走 Adapter" "$R35_ART" 'linux_fs_chmod 700 "$tmp/extract" 2>/dev/null || warn'
+r35_has "artifact.sh:18 离线二进制调用点（N1）" "$R35_ART" 'linux_fs_install_file 0755 "$EXPORTER_OFFLINE_BIN" "$dest"'
+r35_has "artifact.sh:80 解压后二进制调用点（N1）" "$R35_ART" 'linux_fs_install_file 0755 "$found" "$dest"'
+r35_has "backup.sh 备份目录 700 走 Adapter" "$R35_BK" 'linux_fs_chmod 700 "$P1_BACKUPS" 2>/dev/null || warn'
+r35_has "backup.sh 回滚恢复二进制" "$R35_BK" 'linux_fs_install_file 0755 "$BK_EXPORTER/$EXPORTER_BIN"'
+r35_has "backup.sh 回滚恢复配置" "$R35_BK" 'linux_fs_install_file 600 "$BK_EXPORTER/config"'
+r35_has "backup.sh 回滚恢复 unit" "$R35_BK" 'linux_fs_install_file 644 "$BK_EXPORTER/unit.service"'
+r35_has "backup.sh 回滚恢复锚点文件" "$R35_BK" 'linux_fs_install_file 644 "$BK_EXPORTER/anchor.file"'
+r35_has "entry 卸载回滚恢复二进制" "$R35_IE" 'linux_fs_install_file 0755 "$BK_UNINSTALL/$EXPORTER_BIN"'
+r35_has "entry 卸载回滚恢复配置" "$R35_IE" 'linux_fs_install_file 600 "$BK_UNINSTALL/config"'
+r35_has "entry 卸载回滚恢复 unit" "$R35_IE" 'linux_fs_install_file 644 "$BK_UNINSTALL/unit.service"'
+
+r35_zero "零残留 security.sh 直接 stat -c" "$R35_SEC" '(^|[^_[:alnum:]])stat -c[[:space:]]'
+r35_zero "零残留 security.sh 直接 chmod" "$R35_SEC" '(^|[^_[:alnum:]])chmod[[:space:]]'
+r35_zero "零残留 security.sh 名字口径 %U:%G" "$R35_SEC" '%U:%G'
+r35_zero "零残留 security.sh root:root" "$R35_SEC" 'root:root'
+r35_zero "零残留 systemd.sh 直接 chmod" "$R35_SYS" '(^|[^_[:alnum:]])chmod[[:space:]]'
+r35_zero "零残留 artifact.sh 直接 chmod" "$R35_ART" '(^|[^_[:alnum:]])chmod[[:space:]]'
+r35_zero "零残留 artifact.sh 直接 install -m" "$R35_ART" '(^|[^_[:alnum:]])install -m[[:space:]]'
+r35_zero "零残留 backup.sh 直接 chmod" "$R35_BK" '(^|[^_[:alnum:]])chmod[[:space:]]'
+r35_zero "零残留 backup.sh 直接 install -m" "$R35_BK" '(^|[^_[:alnum:]])install -m[[:space:]]'
+r35_zero "零残留 redis/install.sh 直接 chmod" "$R35_REDIS" '(^|[^_[:alnum:]])chmod[[:space:]]'
+r35_zero "零残留 entry 直接 install -m" "$R35_IE" '(^|[^_[:alnum:]])install -m[[:space:]]'
+
+# ---- 层 3：D1 的 unknown 兜底必须在调用方（抽取 security.sh 两行执行） ----
+R35_D1="$R35_STATE_ROOT/d1-body.sh"
+sed -n '/owner="\$(linux_fs_owner/,/属主检查/p' "$R35_SEC" > "$R35_D1"
+r35_n="$(wc -l < "$R35_D1" | tr -d ' ')"
+if [[ "$r35_n" == "2" ]]; then
+    r35_pass "R-35 D1 抽取 security.sh 属主取值+审计文案 2 行"
+else
+    r35_fail "R-35 D1 抽取 $r35_n 行（应为 2）"
+fi
+r35_d1_probe() {  # <file> <adapter_body>
+    {
+        printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+        printf '%s\n' "$2"
+        printf '%s\n' 'say() { printf "%s\n" "$*"; }' 'f=/opt/monitoring/redis_exporter.env'
+        cat "$R35_D1"
+        printf '%s\n' 'printf "OWNER=[%s]\n" "$owner"' 'printf "SURVIVED\n"'
+    } > "$1"
+}
+r35_begin
+r35_d1_probe "$R35_STATE/fail.sh" 'linux_fs_owner() { return 2; }'
+r35_out="$(bash "$R35_STATE/fail.sh" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 0 && "$r35_out" == *"OWNER=[unknown]"* && "$r35_out" == *"SURVIVED"* && "$r35_out" != *"→ （"* ]]; then
+    r35_pass "R-35 D1 unknown 兜底：linux_fs_owner=2 时文案为 unknown、set -e 下不中止"
+else
+    r35_fail "R-35 D1 unknown 兜底：rc=$r35_rc「${r35_out//$'\n'/ }」"
+fi
+r35_d1_probe "$R35_STATE/ok.sh" 'linux_fs_owner() { printf "0:0\n"; }'
+r35_out="$(bash "$R35_STATE/ok.sh" 2>/dev/null)"; r35_rc=$?
+if [[ $r35_rc -eq 0 && "$r35_out" == *"OWNER=[0:0]"* && "$r35_out" == *"（期望 0:0）"* ]]; then
+    r35_pass "R-35 D1 成功路径：文案为 0:0 且标明期望 0:0"
+else
+    r35_fail "R-35 D1 成功路径：rc=$r35_rc「${r35_out//$'\n'/ }」"
+fi
+
+if [[ $R35_FAILS -eq 0 ]]; then
+    r35_pass "R-35 汇总：5 函数逐函数映射 + 3 条负向 + 结构 + D1 口径全部通过"
+else
+    r35_fail "R-35 汇总：${R35_FAILS} 条未通过"
+fi
 
 # ===========================================================================
 # S6 / A14 守门：manifest_validate_record 的调用点必须「既判返回码、又不静默忽略失败」

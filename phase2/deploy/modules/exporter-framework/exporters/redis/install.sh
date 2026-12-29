@@ -71,7 +71,7 @@ module_write_config() {
     if [[ ! -d "$P1_SECRETS" ]]; then
         say "  [配置] 创建 secrets 目录：$P1_SECRETS"
         mkdir -p "$P1_SECRETS" || die "创建 secrets 目录失败：$P1_SECRETS" "ls -ld $P1_ROOT"
-        chmod 700 "$P1_SECRETS" || die "设置 secrets 目录权限 700 失败：$P1_SECRETS" "ls -ld $P1_SECRETS"
+        linux_fs_chmod 700 "$P1_SECRETS" || die "设置 secrets 目录权限 700 失败：$P1_SECRETS" "ls -ld $P1_SECRETS"
         say "  [配置] 已设置 secrets 目录权限 700：$P1_SECRETS"
         SECRETS_DIR_CREATED=1
     else
@@ -89,7 +89,7 @@ module_write_config() {
         rm -f "$tmp_cfg" 2>/dev/null || true
         die "渲染 Redis Exporter 配置失败：$CONFIG_FILE" "检查模板 $MODULE_DIR/$ENV_TEMPLATE"
     fi
-    if ! chmod 600 "$tmp_cfg"; then
+    if ! linux_fs_chmod 600 "$tmp_cfg"; then
         say "  [配置] 设置权限 600 失败，清理临时文件：$tmp_cfg"
         rm -f "$tmp_cfg" 2>/dev/null || true
         die "设置配置权限失败：$tmp_cfg"

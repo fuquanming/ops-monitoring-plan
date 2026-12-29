@@ -37,7 +37,7 @@ ADAPTER_DIR="$PLATFORM_ROOT/adapters/linux-systemd-openresty"
 for _lib in paths.sh lib.sh manifest.sh evidence.sh registry.sh allowlist.sh resources.sh; do
     [[ -f "$COMMON_DIR/$_lib" ]] || { printf '[失败] 缺少公共库：%s\n' "$COMMON_DIR/$_lib" >&2; exit 1; }
 done
-for _adapter in network.sh systemd.sh identity.sh archive.sh; do
+for _adapter in network.sh systemd.sh identity.sh filesystem.sh archive.sh; do
     [[ -f "$ADAPTER_DIR/$_adapter" ]] || { printf '[失败] 缺少适配脚本：%s\n' "$ADAPTER_DIR/$_adapter" >&2; exit 1; }
 done
 
@@ -59,6 +59,7 @@ source "$COMMON_DIR/evidence.sh"
 source "$ADAPTER_DIR/network.sh"
 source "$ADAPTER_DIR/systemd.sh"
 source "$ADAPTER_DIR/identity.sh"
+source "$ADAPTER_DIR/filesystem.sh"
 source "$ADAPTER_DIR/archive.sh"
 
 # 注册表/白名单/资源声明三个库只定义函数，装配时不加载注册表：
@@ -321,15 +322,15 @@ uninstall_rollback() {
     say "  [回滚] 开始回滚本次卸载（备份：${BK_UNINSTALL:-无}）"
     if [[ -f "$BK_UNINSTALL/$EXPORTER_BIN" ]]; then
         say "  [回滚] 恢复二进制：$BK_UNINSTALL/$EXPORTER_BIN → $P1_RUNTIME/$EXPORTER_BIN"
-        install -m 0755 "$BK_UNINSTALL/$EXPORTER_BIN" "$P1_RUNTIME/$EXPORTER_BIN" 2>/dev/null || errs="$errs restore-bin"
+        linux_fs_install_file 0755 "$BK_UNINSTALL/$EXPORTER_BIN" "$P1_RUNTIME/$EXPORTER_BIN" 2>/dev/null || errs="$errs restore-bin"
     fi
     if [[ -f "$BK_UNINSTALL/config" ]]; then
         say "  [回滚] 恢复配置：$BK_UNINSTALL/config → $CONFIG_FILE"
-        install -m 600 "$BK_UNINSTALL/config" "$CONFIG_FILE" 2>/dev/null || errs="$errs restore-config"
+        linux_fs_install_file 600 "$BK_UNINSTALL/config" "$CONFIG_FILE" 2>/dev/null || errs="$errs restore-config"
     fi
     if [[ -f "$BK_UNINSTALL/unit.service" ]]; then
         say "  [回滚] 恢复 unit：$BK_UNINSTALL/unit.service → $unit"
-        install -m 644 "$BK_UNINSTALL/unit.service" "$unit" 2>/dev/null || errs="$errs restore-unit"
+        linux_fs_install_file 644 "$BK_UNINSTALL/unit.service" "$unit" 2>/dev/null || errs="$errs restore-unit"
     fi
     if [[ -n "${UNINSTALL_SYMLINK_TARGET:-}" ]]; then
         say "  [回滚] 恢复 systemd 锚点：$symlink → $UNINSTALL_SYMLINK_TARGET"

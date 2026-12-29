@@ -9,15 +9,15 @@ exporter_security_audit() {
     say "  [审计] 检查二进制与配置：$P1_RUNTIME/$EXPORTER_BIN、$CONFIG_FILE"
     if [[ ! -f "$P1_RUNTIME/$EXPORTER_BIN" ]]; then warn "安全审计：二进制不存在：$P1_RUNTIME/$EXPORTER_BIN"; fail=$((fail+1)); fi
     if [[ ! -f "$CONFIG_FILE" ]]; then warn "安全审计：配置文件不存在：$CONFIG_FILE"; fail=$((fail+1)); else
-        mode="$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo '?')"
+        mode="$(linux_fs_mode "$CONFIG_FILE" 2>/dev/null)" || mode='?'
         say "  [审计] 配置权限：$mode（期望 600）"
         [[ "$mode" == "600" ]] || { warn "安全审计：配置权限不是 600（$mode）：$CONFIG_FILE"; fail=$((fail+1)); }
     fi
     for f in "$P1_RUNTIME/$EXPORTER_BIN" "$CONFIG_FILE" "$unit"; do
         [[ -f "$f" ]] || continue
-        owner="$(stat -c '%U:%G' "$f" 2>/dev/null || echo 'unknown')"
-        say "  [审计] 属主检查：$f → $owner（期望 root:root）"
-        [[ "$owner" == "root:root" ]] || { warn "安全审计：属主不是 root:root（$owner）：$f"; fail=$((fail+1)); }
+        owner="$(linux_fs_owner "$f" 2>/dev/null)" || owner="unknown"
+        say "  [审计] 属主检查：$f → $owner（期望 0:0）"
+        [[ "$owner" == "0:0" ]] || { warn "安全审计：属主不是 0:0（$owner）：$f"; fail=$((fail+1)); }
     done
     say "  [审计] 检查 unit 加固与 ExecStart 凭据关键字：$unit"
     if [[ ! -f "$unit" ]]; then warn "安全审计：systemd unit 不存在：$unit"; fail=$((fail+1)); else
@@ -61,5 +61,5 @@ exporter_security_audit() {
     if [[ $fail -gt 0 ]]; then
         die "安全审计未通过（失败项：$fail）" "检查 $CONFIG_FILE / $unit / systemctl status $SERVICE_NAME / ss -lntp | grep $LISTEN_PORT" "修复后重跑 install-exporter.sh verify $MODULE_ID"
     fi
-    ok "安全审计通过：仅监听 ${LISTEN_ADDR}:${LISTEN_PORT}、配置 600/root:root、unit 四项加固、锚点指向正确、本机 /metrics 200"
+    ok "安全审计通过：仅监听 ${LISTEN_ADDR}:${LISTEN_PORT}、配置 600/0:0、unit 四项加固、锚点指向正确、本机 /metrics 200"
 }
