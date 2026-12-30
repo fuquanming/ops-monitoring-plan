@@ -36,7 +36,13 @@ exporter_security_audit() {
     else
         say "  [审计] 锚点指向正确：$anchor → $unit"
     fi
-    if ! id "$SERVICE_USER" >/dev/null 2>&1; then warn "安全审计：系统用户不存在：$SERVICE_USER"; fail=$((fail+1)); else say "  [审计] 系统用户存在：$SERVICE_USER"; fi
+    local rc_id=0
+    linux_identity_user_exists "$SERVICE_USER" || rc_id=$?
+    case "$rc_id" in
+        0) say "  [审计] 系统用户存在：$SERVICE_USER" ;;
+        1) warn "安全审计：系统用户不存在：$SERVICE_USER"; fail=$((fail+1)) ;;
+        *) warn "安全审计：无法判定系统用户是否存在：$SERVICE_USER（查询返回 $rc_id）"; fail=$((fail+1)) ;;
+    esac
     say "  [审计] 检查服务运行状态：$SERVICE_NAME"
     if command -v systemctl >/dev/null 2>&1 && ! exporter_systemd_is_active "$SERVICE_NAME"; then warn "安全审计：服务未运行：$SERVICE_NAME"; fail=$((fail+1)); fi
     if command -v ss >/dev/null 2>&1; then

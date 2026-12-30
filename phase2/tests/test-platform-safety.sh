@@ -2555,8 +2555,12 @@ r34_has() {
     local label="$1" file="$2" lit="$3"
     if grep -Fq -- "$lit" "$file"; then r34_pass "R-34 结构 $label"; else r34_fail "R-34 结构 $label：未命中「$lit」（$(basename "$file")）"; fi
 }
-r34_has "preflight 用户存在判定" "$R34_PF" 'if linux_identity_user_exists "$SERVICE_USER"; then USER_EXISTED=1; fi'
-r34_has "preflight 组存在判定" "$R34_PF" 'if linux_identity_group_exists "$SERVICE_GROUP"; then GROUP_EXISTED=1; fi'
+r34_has "preflight 用户存在判定" "$R34_PF" 'linux_identity_user_exists "$SERVICE_USER" || rc=$?'
+r34_has "preflight 组存在判定" "$R34_PF" 'linux_identity_group_exists "$SERVICE_GROUP" || rc=$?'
+# P2-3：存在判定必须是三态（0 存在 / 1 不存在 / 其它=查不出），查不出必须 die。
+# 本条锁死该分支，防止将来退化成「查不出即当作不存在」而后盲目 useradd。
+r34_has "preflight 用户查不出即停" "$R34_PF" '*) die "无法判定系统用户是否存在：$SERVICE_USER'
+r34_has "preflight 组查不出即停" "$R34_PF" '*) die "无法判定系统组是否存在：$SERVICE_GROUP'
 r34_has "preflight 创建组" "$R34_PF" 'linux_identity_create_group "$SERVICE_GROUP" || die "创建系统组失败：$SERVICE_GROUP"'
 r34_has "preflight 创建用户" "$R34_PF" 'linux_identity_create_system_user "$SERVICE_USER" "$SERVICE_GROUP" /usr/sbin/nologin || die "创建系统用户失败：$SERVICE_USER"'
 r34_has "entry 删除用户" "$R34_IE" 'if linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1; then'

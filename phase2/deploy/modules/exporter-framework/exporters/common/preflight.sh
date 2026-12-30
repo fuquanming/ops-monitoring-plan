@@ -116,8 +116,27 @@ exporter_preflight() {
 exporter_ensure_user_group() {
     USER_CREATED=0; GROUP_CREATED=0
     USER_EXISTED=0; GROUP_EXISTED=0
-    if linux_identity_user_exists "$SERVICE_USER"; then USER_EXISTED=1; fi
-    if linux_identity_group_exists "$SERVICE_GROUP"; then GROUP_EXISTED=1; fi
+    # 三态判定：0=存在；1=确定不存在；其它=查不出（NSS/sssd 异常等）。
+    # 查不出时必须停下：盲目 useradd/groupadd 会在本地 /etc/passwd 里造出与
+    # 目录服务同名的第二个身份（uid 不同），造成属主/权限/审计分叉。
+    local rc=0
+    linux_identity_group_exists "$SERVICE_GROUP" || rc=$?
+    case "$rc" in
+        0) GROUP_EXISTED=1 ;;
+        1) : ;;
+        *) die "无法判定系统组是否存在：$SERVICE_GROUP（查询返回 $rc）" \
+               "getent group $SERVICE_GROUP; echo rc=\$?" \
+               "先修复账号查询（/etc/nsswitch.conf、sssd 或 winbind 状态）后重试" ;;
+    esac
+    rc=0
+    linux_identity_user_exists "$SERVICE_USER" || rc=$?
+    case "$rc" in
+        0) USER_EXISTED=1 ;;
+        1) : ;;
+        *) die "无法判定系统用户是否存在：$SERVICE_USER（查询返回 $rc）" \
+               "id $SERVICE_USER; echo rc=\$?" \
+               "先修复账号查询（/etc/nsswitch.conf、sssd 或 winbind 状态）后重试" ;;
+    esac
 
     if [[ $GROUP_EXISTED -eq 0 ]]; then
         say "  [执行] 创建系统组：$SERVICE_GROUP"

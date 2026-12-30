@@ -738,34 +738,54 @@ cmd_uninstall() {
     fi
 
     if manifest_has "user|$SERVICE_USER|"; then
-        if linux_identity_user_exists "$SERVICE_USER"; then
-            if linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1; then
-                say "  [卸载] 已删除系统用户：$SERVICE_USER"
+        local rc_user=0
+        linux_identity_user_exists "$SERVICE_USER" || rc_user=$?
+        case "$rc_user" in
+            0)
+                if linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1; then
+                    say "  [卸载] 已删除系统用户：$SERVICE_USER"
+                    manifest_remove "user|$SERVICE_USER|" || true
+                    say "  [记录] manifest 移除记录：user|$SERVICE_USER|"
+                else
+                    warn "userdel $SERVICE_USER 失败，保留 manifest 记录"
+                fi
+                ;;
+            1)
+                say "  [卸载] 系统用户已不存在，仅移除 manifest 记录：$SERVICE_USER"
                 manifest_remove "user|$SERVICE_USER|" || true
-                say "  [记录] manifest 移除记录：user|$SERVICE_USER|"
-            else
-                warn "userdel $SERVICE_USER 失败，保留 manifest 记录"
-            fi
-        else
-            say "  [卸载] 系统用户已不存在，仅移除 manifest 记录：$SERVICE_USER"
-            manifest_remove "user|$SERVICE_USER|" || true
-        fi
+                ;;
+            *)
+                die "无法判定系统用户是否存在：$SERVICE_USER（查询返回 $rc_user）" \
+                    "id $SERVICE_USER; echo rc=\$?" \
+                    "先修复账号查询（/etc/nsswitch.conf、sssd 或 winbind 状态）后重试卸载"
+                ;;
+        esac
     else
         skip "manifest 未登记系统用户，跳过：$SERVICE_USER"
     fi
     if manifest_has "group|$SERVICE_GROUP|"; then
-        if linux_identity_group_exists "$SERVICE_GROUP"; then
-            if linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1; then
-                say "  [卸载] 已删除系统组：$SERVICE_GROUP"
+        local rc_group=0
+        linux_identity_group_exists "$SERVICE_GROUP" || rc_group=$?
+        case "$rc_group" in
+            0)
+                if linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1; then
+                    say "  [卸载] 已删除系统组：$SERVICE_GROUP"
+                    manifest_remove "group|$SERVICE_GROUP|" || true
+                    say "  [记录] manifest 移除记录：group|$SERVICE_GROUP|"
+                else
+                    warn "groupdel $SERVICE_GROUP 失败，保留 manifest 记录"
+                fi
+                ;;
+            1)
+                say "  [卸载] 系统组已不存在，仅移除 manifest 记录：$SERVICE_GROUP"
                 manifest_remove "group|$SERVICE_GROUP|" || true
-                say "  [记录] manifest 移除记录：group|$SERVICE_GROUP|"
-            else
-                warn "groupdel $SERVICE_GROUP 失败，保留 manifest 记录"
-            fi
-        else
-            say "  [卸载] 系统组已不存在，仅移除 manifest 记录：$SERVICE_GROUP"
-            manifest_remove "group|$SERVICE_GROUP|" || true
-        fi
+                ;;
+            *)
+                die "无法判定系统组是否存在：$SERVICE_GROUP（查询返回 $rc_group）" \
+                    "getent group $SERVICE_GROUP; echo rc=\$?" \
+                    "先修复账号查询（/etc/nsswitch.conf、sssd 或 winbind 状态）后重试卸载"
+                ;;
+        esac
     else
         skip "manifest 未登记系统组，跳过：$SERVICE_GROUP"
     fi

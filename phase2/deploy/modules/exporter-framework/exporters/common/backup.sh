@@ -172,13 +172,37 @@ exporter_rollback() {
             say "  [回滚] secrets 目录非空或删除失败，保留：$P1_SECRETS"
         fi
     fi
-    if [[ "${USER_CREATED:-0}" -eq 1 && "${USER_EXISTED:-0}" -eq 0 ]] && linux_identity_user_exists "$SERVICE_USER"; then
-        say "  [回滚] 删除本次新建系统用户：$SERVICE_USER"
-        linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1 || errs="$errs userdel"
+    # 回滚路径禁止 die（会中断后续回滚动作）：三态判定，查不出时保留账号
+    # 并把该事件记入 errs，由调用方按「回滚存在失败项」处理。
+    local rc_id=0
+    if [[ "${USER_CREATED:-0}" -eq 1 && "${USER_EXISTED:-0}" -eq 0 ]]; then
+        linux_identity_user_exists "$SERVICE_USER" || rc_id=$?
+        case "$rc_id" in
+            0)
+                say "  [回滚] 删除本次新建系统用户：$SERVICE_USER"
+                linux_identity_delete_user "$SERVICE_USER" >/dev/null 2>&1 || errs="$errs userdel"
+                ;;
+            1) say "  [回滚] 本次新建系统用户已不存在：$SERVICE_USER" ;;
+            *)
+                say "  [回滚] 无法判定系统用户是否存在，保留不删：$SERVICE_USER（查询返回 $rc_id）"
+                errs="$errs user-exists-unknown"
+                ;;
+        esac
     fi
-    if [[ "${GROUP_CREATED:-0}" -eq 1 && "${GROUP_EXISTED:-0}" -eq 0 ]] && linux_identity_group_exists "$SERVICE_GROUP"; then
-        say "  [回滚] 删除本次新建系统组：$SERVICE_GROUP"
-        linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1 || errs="$errs groupdel"
+    rc_id=0
+    if [[ "${GROUP_CREATED:-0}" -eq 1 && "${GROUP_EXISTED:-0}" -eq 0 ]]; then
+        linux_identity_group_exists "$SERVICE_GROUP" || rc_id=$?
+        case "$rc_id" in
+            0)
+                say "  [回滚] 删除本次新建系统组：$SERVICE_GROUP"
+                linux_identity_delete_group "$SERVICE_GROUP" >/dev/null 2>&1 || errs="$errs groupdel"
+                ;;
+            1) say "  [回滚] 本次新建系统组已不存在：$SERVICE_GROUP" ;;
+            *)
+                say "  [回滚] 无法判定系统组是否存在，保留不删：$SERVICE_GROUP（查询返回 $rc_id）"
+                errs="$errs group-exists-unknown"
+                ;;
+        esac
     fi
     if command -v systemctl >/dev/null 2>&1; then
         say "  [回滚] systemctl daemon-reload"
