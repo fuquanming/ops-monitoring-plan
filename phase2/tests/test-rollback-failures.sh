@@ -136,11 +136,17 @@ if [[ -f "$STATE/active_redis_exporter" ]]; then pass "uninstall 回滚恢复原
 if grep -q 'failed-rollback-incomplete' "$R2/logs/audit.log" 2>/dev/null; then pass "uninstall 回滚不完整写入审计事件"; else fail "uninstall 缺少 failed-rollback-incomplete 审计事件"; fi
 if compgen -G "$R2/backups/exporter-uninstall-redis-*" >/dev/null; then pass "uninstall 回滚失败备份保留"; else fail "uninstall 回滚失败备份未保留"; fi
 
-# 3) uninstall 回滚：原服务 active，restart 后仍未起来 → old-service-not-active → exit 3
-#    backup.sh:214 的 old-service-not-active 此前 0 覆盖（设计声称由回滚用例覆盖）。
-R3="$WORK/uninstall-old-service-not-active"
+# 3) install 失败回滚：原服务 active，restart 报成功但服务没起来
+#    → backup.sh:214 记 old-service-not-active → 回滚不完整 → exit 3
+#    该判定属「安装回滚」（SERVICE_WAS_ACTIVE 由 exporter_backup 在备份阶段算），非卸载回滚；
+#    此前 0 覆盖（设计声称由回滚用例覆盖，G4 复审 B1）。
+#    夹具根目录名不得含该 token：否则输出里打印的绝对路径会让 grep 恒真（G4 复审 S1）。
+#    本段不注入 fail_daemon_reload，使 rc=3 只能由 old-service-not-active 这一单一原因产生。
+#    前置现场需要真实符号链接（安装预检查的锚点门要求锚点是链接），无链接平台归 S1/Linux。
+if symlink_supported "$WORK"; then
+R3="$WORK/rb3"
 make_root "$R3"
-printf 'fake-binary\n' > "$R3/runtime/redis_exporter"
+printf 'preinstalled-binary\n' > "$R3/runtime/redis_exporter"
 printf 'REDIS_PASSWORD="masked"\n' > "$R3/secrets/redis_exporter.env"
 printf '[Service]\nExecStart=/bin/true\n' > "$R3/etc/systemd/redis_exporter.service"
 if ! ln -s "$R3/etc/systemd/redis_exporter.service" "$R3/systemd-anchor/redis_exporter.service" 2>/dev/null; then
@@ -194,18 +200,29 @@ case "$1" in
 esac
 SYSTEMCTL_OLDNOTACTIVE
 chmod +x "$STUB/systemctl"
-: > "$STATE/fail_daemon_reload"
+: > "$STATE/fail_curl"
 set +e
-P1_SYSTEMD_UNIT_DIR="$R3/systemd-anchor" P1_TMP_DIR="$R3/tmp" \
-  bash "$ENTRY" uninstall redis --root "$R3" > "$WORK/uninstall-oldnotactive.out" 2>&1
+printf '1\n16379\nsecretpass\n' | \
+  P1_SYSTEMD_UNIT_DIR="$R3/systemd-anchor" P1_TMP_DIR="$R3/tmp" \
+  bash "$ENTRY" install redis --root "$R3" --bin "$FAKE_BIN" > "$WORK/rb3.out" 2>&1
 rc=$?
 set -e
-/bin/rm -f "$STATE/fail_daemon_reload"
-if [[ $rc -eq 3 ]]; then pass "uninstall 回滚：原服务未能恢复 active → 返回 exit 3"; else fail "uninstall 回滚：原服务未恢复应返回 3，实际 $rc"; fi
-if grep -q 'old-service-not-active' "$WORK/uninstall-oldnotactive.out" 2>/dev/null; then
-  pass "uninstall 回滚：记入 old-service-not-active 失败项"
+/bin/rm -f "$STATE/fail_curl"
+if [[ $rc -eq 3 ]]; then pass "install 回滚：原服务未能恢复 active → 返回 exit 3"; else fail "install 回滚：原服务未恢复应返回 3，实际 $rc（输出：$(tail -6 "$WORK/rb3.out" | tr '\n' ' ')）"; fi
+# 只认「回滚存在失败项」那一行，且要求失败项集合**恰为** {old-service-not-active}：
+# 不匹配裸 token（夹具目录/输出文件名都可能命中，G4 复审 S1 假绿点）；
+# 用白名单而非黑名单，任何额外失败项（rm-*/restore-*/user-* 等）都会让本条转红。
+rb3_errs="$(grep -m1 '回滚存在失败项' "$WORK/rb3.out" 2>/dev/null || true)"
+rb3_items="${rb3_errs#*失败项：}"
+rb3_items="${rb3_items%%；*}"
+rb3_items="$(printf '%s' "$rb3_items" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
+if [[ "$rb3_items" == "old-service-not-active" ]]; then
+  pass "install 回滚：失败项恰为 old-service-not-active（单因）"
 else
-  fail "uninstall 回滚未记 old-service-not-active（输出：$(tail -6 "$WORK/uninstall-oldnotactive.out" | tr '\n' ' ')）"
+  fail "install 回滚失败项集合不符（实得：${rb3_items:-<无>}；原始行：${rb3_errs:-<无>}）"
+fi
+else
+    skip "install 回滚：原服务未能恢复 active → exit 3（本平台不支持符号链接，归 S1/Linux 覆盖）"
 fi
 
 finish_case "rollback-failures"

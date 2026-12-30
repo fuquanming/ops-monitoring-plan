@@ -3448,8 +3448,8 @@ if symlink_supported "$WORK"; then
     ANCHOR_TYPE="file"; MANIFEST_EXISTED=1; BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0
     SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0; SECRETS_DIR_CREATED=0; USER_CREATED=0
     errs_out="$(exporter_rollback 2>&1)"; r36_rc=$?
-    if [[ $r36_rc -eq 1 && -L "$R36_A1B" && "$(readlink -- "$R36_A1B" 2>/dev/null)" == "$R36_R/third-party.service" && "$errs_out" == *"restore-anchor-file"* ]]; then
-        r36_pass "R-36 ①′ 回滚 file 态 + 锚点是指向他处的链接：拒绝写穿、记 restore-anchor-file、链接未被替换"
+    if [[ $r36_rc -eq 1 && -L "$R36_A1B" && "$(readlink -- "$R36_A1B" 2>/dev/null)" == "$R36_R/third-party.service" && "$(cat "$R36_R/third-party.service" 2>/dev/null)" == "third-party target" && "$errs_out" == *"restore-anchor-file"* ]]; then
+        r36_pass "R-36 ①′ 回滚 file 态 + 锚点是指向他处的链接：拒绝写穿、记 restore-anchor-file、链接与目标文件均未被改写"
     else
         r36_fail "R-36 ①′：rc=$r36_rc 指向「$(readlink -- "$R36_A1B" 2>/dev/null || echo '?')」错误「$(printf '%s' "$errs_out" | grep -F '回滚存在失败项' || true)」"
     fi
@@ -3701,7 +3701,8 @@ if [[ $r36_rc -eq 0 ]]; then
 else
     r36_fail "R-36 ⑨h 条目门 helper：期望 0，实际 $r36_rc"
 fi
-# ⑨h 端到端（P2-10）：真实符号链接 + 真实 readlink/stat（不装 path 桩）
+# ⑨h 端到端（P2-10）：真实符号链接 + 真实 readlink（不装 path 桩）；
+#   属主由共享 stat 桩返回 0:0（替换输入、不替换判定），故非「真实 stat」。
 #   ensure 走「已存在且同目标」幂等 0 → 1-c 复核真实放行 0 → 锚点未被改动
 if symlink_supported "$WORK"; then
     r36_begin

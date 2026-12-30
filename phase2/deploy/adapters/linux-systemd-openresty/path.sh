@@ -82,7 +82,8 @@ linux_path_symlink_ensure() {
             return 1
         }
         if [[ "$actual" == "$target" ]]; then
-            # 文本目标相同还不够：目标不可达（悬空链接）必须 fail-closed（M2-1:366）
+            # 文本目标相同还不够：目标不可达（悬空链接）必须 fail-closed
+            # （M2-1 §2.5「linux_path_symlink_ensure」行的悬空口径）
             if _linux_path_target_reachable "$target" 2>/dev/null; then
                 printf 'linux_path_symlink_ensure：已存在且指向同一目标，按幂等成功处理：%s → %s\n' "$link" "$actual" >&2
                 return 0

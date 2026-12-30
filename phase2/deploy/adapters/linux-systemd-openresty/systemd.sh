@@ -4,8 +4,9 @@
 # 契约：2026.12.27.M2-1.md §2.2 A 组；设计：M2-3-实施设计.md §3.1 / §3.1-a~c
 #
 # 约定（三条，逐条有实测依据）：
-#   1. 查询类：成功 0 + stdout 单值；无法判定 2；**不用 1**。is_enabled 按 Q1
-#      裁决只认四态（enabled/disabled/static/masked），不折叠成布尔。
+#   1. 查询类：成功 0 + stdout 单值；无法判定 2；**不用 1**。is_enabled 认六态
+#      （enabled/enabled-runtime/linked/disabled/static/masked，G4 审计 P2-4 扩白名单，
+#      取代 Q1 原四态裁决），其余取值一律 2，不折叠成布尔。
 #   2. 变更类：原样返回底层 rc，不折叠成 0/1（M2-1 §2.1 第 2 条）。
 #   3. **以 stdout 为状态源，不得用 rc 判否定**：真实 is-active/is-enabled 对
 #      inactive/disabled/masked 均回非 0 但 stdout 有值（记录 §2.5/§2.6 实测，
