@@ -32,11 +32,13 @@ exporter_install_systemd() {
 }
 
 # ---------------------------------------------------------------------------
-# 调用方谓词（M2-3 批 1 新增；Adapter 保留四态，策略在调用方）
+# 调用方谓词（M2-3 批 1 新增；Adapter 保留白名单，策略在调用方）
 # 形态由设计稿 §0.6 Q5 冻结：
 #   - is_active：rc=2（无法判定）按「非 active」处理
 #   - is_enabled：rc=2 原样上报，不折叠成 1；enabled/static 视为「已启用」
 # 真值表由 R-33 驱动；Linux 实测见 M2-3-B0-开工前置证据记录.md §2.5/§2.6
+# P2-4（G4 审计裁定）：enabled-runtime / linked 同属「已启用」，一并计入，
+#   否则这两态下 SERVICE_WAS_ENABLED=0，回滚不恢复原启用态。
 # ---------------------------------------------------------------------------
 exporter_systemd_is_active() {
     local s
@@ -47,5 +49,5 @@ exporter_systemd_is_active() {
 exporter_systemd_is_enabled() {
     local s
     s="$(linux_systemd_is_enabled "${1:-}" 2>/dev/null)" || return 2
-    [[ "$s" == "enabled" || "$s" == "static" ]]
+    [[ "$s" == "enabled" || "$s" == "enabled-runtime" || "$s" == "linked" || "$s" == "static" ]]
 }

@@ -81,6 +81,21 @@ else
     fail "verify 失败（rc=$rc）：$(printf '%s' "$out" | tail -5 | tr '\n' ' ')"
 fi
 
+echo "== 已安装状态重装：本工具服务已运行 → 允许继续使用端口（P2-9） =="
+# preflight.sh:100-103 的「本工具服务已运行 → 允许继续使用端口」分支此前 0 覆盖，
+# 只能靠「装过一次后再装」触发（managed=1 且 exporter_systemd_is_active 为真）。
+# 无符号链接平台（本机副本）二次安装会先被「锚点必须是链接」门拦下，属平台限制 → skip。
+if symlink_supported "$ROOT"; then
+    out="$(run_installer "$ROOT" "$FAKE_BIN" '1\n16379\nsecretpass\n')"; rc=$?
+    if [[ $rc -eq 0 && "$out" == *"本工具服务已运行，允许继续使用端口"* ]]; then
+        pass "已安装重装：本工具服务 active → 允许占用端口且未被端口检查拒绝"
+    else
+        fail "已安装重装未走允许占用端口分支（rc=$rc）：$(printf '%s' "$out" | grep '预检查' | tail -4 | tr '\n' ' ')"
+    fi
+else
+    skip "已安装重装：本平台不支持符号链接（锚点副本会先被锚点门拦下），Linux 覆盖"
+fi
+
 echo "== 安全审计负向：错误权限/属主必须拒绝 =="
 : > "$STATE/bad_config_mode"
 out="$(P1_SYSTEMD_UNIT_DIR="$ROOT/systemd-anchor" P1_TMP_DIR="$ROOT/tmp" bash "$ENTRYPOINT" verify redis --root "$ROOT" 2>&1)"; rc=$?

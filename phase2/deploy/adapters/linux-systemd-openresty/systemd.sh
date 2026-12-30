@@ -30,14 +30,17 @@ linux_systemd_is_active() {
     esac
 }
 
-# 服务启用态：0 + enabled|disabled|static|masked；2=无法判定
-# 白名单封闭四态：masked-runtime/not-found/enabled-runtime/linked 等一律 2
+# 服务启用态：0 + enabled|enabled-runtime|linked|disabled|static|masked；2=无法判定
+# 白名单仍封闭（六态）：masked-runtime/not-found/indirect/generated 等一律 2。
+# P2-4（G4 审计裁定，2026-12-30）：enabled-runtime 与 linked 在 systemd 语义上
+#   都表示「该单元处于启用态」。原四态把它们折叠成 2，令调用方谓词返回 2、
+#   SERVICE_WAS_ENABLED 恒 0，于是安装失败回滚后不恢复原有启用态（状态丢失）。
 linux_systemd_is_enabled() {
     local unit="${1:-}" out=""
     [[ -n "$unit" ]] || return 2
     out="$(systemctl is-enabled "$unit" 2>/dev/null)" || true
     case "$out" in
-        enabled|disabled|static|masked) printf '%s\n' "$out"; return 0 ;;
+        enabled|enabled-runtime|linked|disabled|static|masked) printf '%s\n' "$out"; return 0 ;;
         *) return 2 ;;
     esac
 }

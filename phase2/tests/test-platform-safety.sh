@@ -2185,6 +2185,10 @@ r33_row_enabled "enabled/0（真）"   enabled  0 0 enabled  0
 r33_row_enabled "disabled/1（假）"  disabled 1 0 disabled 1
 r33_row_enabled "static/0（真）"    static   0 0 static   0
 r33_row_enabled "masked/1（假）"    masked   1 0 masked   1
+# P2-4：enabled-runtime / linked 同属「已启用」（回滚必须恢复），非白名单值仍 2
+r33_row_enabled "enabled-runtime/0（真）" enabled-runtime 0 0 enabled-runtime 0
+r33_row_enabled "linked/0（真）"          linked          0 0 linked          0
+r33_row_enabled "masked-runtime/1（无法判定）" masked-runtime 1 2 "" 2
 
 # ---- 层 1：fragment_path 三态 ----
 r33_begin
@@ -2252,6 +2256,16 @@ if [[ "$r33_no_cmd" == "1 2 2 2" ]]; then
     r33_pass "R-33 缺 systemctl：available=1、is_active/is_enabled/谓词均 2"
 else
     r33_fail "R-33 缺 systemctl：期望「1 2 2 2」，实际「${r33_no_cmd}」"
+fi
+
+# 层 1 正向对照（P2-7）：systemctl 可达时必须回 0。
+# 只有负向断言时，把 linux_systemd_available 改成 `return 1` 仍会全绿。
+r33_begin
+linux_systemd_available; r33_avail_rc=$?
+if [[ $r33_avail_rc -eq 0 ]]; then
+    r33_pass "R-33 available：systemctl 可达 → 0（正向对照）"
+else
+    r33_fail "R-33 available：systemctl 可达却回 $r33_avail_rc（疑似被改成恒 1）"
 fi
 
 # ---- 层 2：加载点（设计 §3.1） ----
@@ -3044,6 +3058,139 @@ else
     r36_fail "R-36 entry 裸 readlink 残留：共 $r36_ie_rl 处，自定位 $r36_ie_rl_self 处"
 fi
 
+# ---- 层 1-A′：is_symlink / readlink 动态断言（P2-6） ----
+# 原先这两个函数只出现在函数名名册里：实现被改成恒 0 / 恒 2 也能全绿。
+# 契约（path.sh:42-56）：is_symlink 0=是（含悬空）、1=不是或不存在；
+#   readlink 0+一层目标、2=读不到（不是链接/不存在/空入参）。
+R36_P6="$WORK/r36-p6"
+rm -rf -- "$R36_P6"; mkdir -p "$R36_P6"
+printf 'plain\n' > "$R36_P6/plain"
+
+r36p6_rc=0; r36p6_out=""
+linux_path_is_symlink "$R36_P6/plain" || r36p6_rc=$?
+if [[ $r36p6_rc -eq 1 ]]; then
+    r36_pass "R-36 is_symlink：真实普通文件 → 1"
+else
+    r36_fail "R-36 is_symlink：真实普通文件应回 1，实际 $r36p6_rc"
+fi
+
+r36p6_rc=0
+linux_path_is_symlink "$R36_P6/nonexistent" || r36p6_rc=$?
+if [[ $r36p6_rc -eq 1 ]]; then
+    r36_pass "R-36 is_symlink：不存在路径 → 1"
+else
+    r36_fail "R-36 is_symlink：不存在路径应回 1，实际 $r36p6_rc"
+fi
+
+r36p6_rc=0
+linux_path_is_symlink "" || r36p6_rc=$?
+if [[ $r36p6_rc -eq 1 ]]; then
+    r36_pass "R-36 is_symlink：空入参 → 1"
+else
+    r36_fail "R-36 is_symlink：空入参应回 1，实际 $r36p6_rc"
+fi
+
+r36p6_rc=0; r36p6_out="$(linux_path_readlink "$R36_P6/plain" 2>/dev/null)" || r36p6_rc=$?
+if [[ $r36p6_rc -eq 2 && -z "$r36p6_out" ]]; then
+    r36_pass "R-36 readlink：普通文件 → 2 且 stdout 为空"
+else
+    r36_fail "R-36 readlink：普通文件应回 2 且无输出，实际 rc=$r36p6_rc「$r36p6_out」"
+fi
+
+r36p6_rc=0; r36p6_out="$(linux_path_readlink "$R36_P6/nonexistent" 2>/dev/null)" || r36p6_rc=$?
+if [[ $r36p6_rc -eq 2 && -z "$r36p6_out" ]]; then
+    r36_pass "R-36 readlink：不存在路径 → 2 且 stdout 为空"
+else
+    r36_fail "R-36 readlink：不存在路径应回 2 且无输出，实际 rc=$r36p6_rc「$r36p6_out」"
+fi
+
+r36p6_rc=0
+linux_path_readlink "" >/dev/null 2>&1 || r36p6_rc=$?
+if [[ $r36p6_rc -eq 2 ]]; then
+    r36_pass "R-36 readlink：空入参 → 2"
+else
+    r36_fail "R-36 readlink：空入参应回 2，实际 $r36p6_rc"
+fi
+
+# 链接分支：真实链接 0 + 一层目标；悬空链接 is_symlink 仍为 0（契约「含悬空」）
+if symlink_supported "$R36_P6"; then
+    ln -s "$R36_P6/plain" "$R36_P6/link" 2>/dev/null || true
+    ln -s "$R36_P6/gone" "$R36_P6/dangling" 2>/dev/null || true
+
+    r36p6_rc=0
+    linux_path_is_symlink "$R36_P6/link" || r36p6_rc=$?
+    if [[ $r36p6_rc -eq 0 ]]; then
+        r36_pass "R-36 is_symlink：真实链接 → 0"
+    else
+        r36_fail "R-36 is_symlink：真实链接应回 0，实际 $r36p6_rc"
+    fi
+
+    r36p6_rc=0
+    linux_path_is_symlink "$R36_P6/dangling" || r36p6_rc=$?
+    if [[ $r36p6_rc -eq 0 ]]; then
+        r36_pass "R-36 is_symlink：悬空链接 → 0（契约含悬空）"
+    else
+        r36_fail "R-36 is_symlink：悬空链接应回 0，实际 $r36p6_rc"
+    fi
+
+    r36p6_rc=0; r36p6_out="$(linux_path_readlink "$R36_P6/link" 2>/dev/null)" || r36p6_rc=$?
+    if [[ $r36p6_rc -eq 0 && "$r36p6_out" == "$R36_P6/plain" ]]; then
+        r36_pass "R-36 readlink：真实链接 → 0 + 一层目标"
+    else
+        r36_fail "R-36 readlink：真实链接应回 0 +「$R36_P6/plain」，实际 rc=$r36p6_rc「$r36p6_out」"
+    fi
+else
+    skip "R-36 is_symlink/readlink 链接分支：本平台不支持符号链接（S1/Linux 覆盖）"
+fi
+
+# ---- 层 1-A″：目标可达性与 ensure 悬空 fail-closed（P2-1） ----
+# 缺陷原文（G4 审计 P2-1）：ensure 对「悬空且文本目标等于期望值」返回 0，
+# 与 M2-1:366「1（普通文件/悬空/指向他处 → fail-closed）」不符，且无用例覆盖。
+r36_begin
+r36p1_ok=0
+_linux_path_target_reachable "$R36_P6/plain" 2>/dev/null || r36p1_ok=$?
+r36p1_no=0
+_linux_path_target_reachable "$R36_P6/gone" 2>/dev/null || r36p1_no=$?
+r36p1_empty=0
+_linux_path_target_reachable "" 2>/dev/null || r36p1_empty=$?
+if [[ $r36p1_ok -eq 0 && $r36p1_no -eq 1 && $r36p1_empty -eq 2 ]]; then
+    r36_pass "R-36 目标可达性判定：存在 → 0、不存在 → 1、空入参 → 2"
+else
+    r36_fail "R-36 目标可达性：存在=$r36p1_ok 不存在=$r36p1_no 空=$r36p1_empty（期望 0/1/2）"
+fi
+r36_end
+
+# 桩态：readlink 返回一个不存在的目标 → ensure 必须 1 且不改动条目
+r36_begin
+rm -f -- "$R36_P6/p1link"; printf 'mine\n' > "$R36_P6/p1link"
+printf '%s=0\n' "$R36_P6/p1link" > "$R36_STATE/islink_seq"
+printf '%s=%s\n' "$R36_P6/p1link" "$R36_P6/gone" > "$R36_STATE/readlink_map"
+install_path_function_stubs
+linux_path_symlink_ensure "$R36_P6/p1link" "$R36_P6/gone" 2>/dev/null; r36p1_rc=$?
+if [[ $r36p1_rc -eq 1 && "$(cat "$R36_P6/p1link" 2>/dev/null)" == "mine" ]]; then
+    r36_pass "R-36 ensure 悬空同目标 → 1（fail-closed）且既有条目未被改动"
+else
+    r36_fail "R-36 ensure 悬空同目标：rc=$r36p1_rc 内容「$(cat "$R36_P6/p1link" 2>/dev/null)」（期望 rc=1 且不改动）"
+fi
+r36_end
+
+# 真实悬空链接（Linux）：ensure 同目标也必须 1，且链接不被删除
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_P1D="$WORK/r36-p1"
+    rm -rf -- "$R36_P1D"; mkdir -p "$R36_P1D"
+    ln -s "$R36_P1D/gone" "$R36_P1D/dangling" 2>/dev/null || true
+    linux_path_symlink_ensure "$R36_P1D/dangling" "$R36_P1D/gone" 2>/dev/null; r36p1_rc=$?
+    if [[ $r36p1_rc -eq 1 && -L "$R36_P1D/dangling" ]]; then
+        r36_pass "R-36 ensure 真实悬空链接 → 1（fail-closed），链接未被删除"
+    else
+        r36_fail "R-36 ensure 真实悬空链接：rc=$r36p1_rc（期望 1）"
+    fi
+    r36_end
+else
+    skip "R-36 ensure 真实悬空链接：本平台不支持符号链接（S1/Linux）"
+fi
+
 # ---- 层 1-B：linux_path_symlink_ensure 三态 + ⑦ ensure 竞态 ----
 R36_LINK="$WORK/r36-link"
 R36_UNIT="$WORK/r36-unit.service"
@@ -3262,7 +3409,54 @@ if [[ $r36_rc -eq 0 && "$(cat "$P1_SYSTEMD_UNIT_DIR/redis_exporter.service")" ==
 else
     r36_fail "R-36 ② 回滚 file 态：rc=$r36_rc 内容「$(cat "$P1_SYSTEMD_UNIT_DIR/redis_exporter.service" 2>/dev/null)」"
 fi
-skip "R-36 ① 回滚 file + 锚点已被安装改成链接：需真实符号链接（S1/Linux）"
+# ① file 态 + 锚点已被安装改成链接（指向 installed_target）→ 先删链接，再恢复旧文件
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_R="$WORK/r36-rb1"; r36_rollback_env "$R36_R"
+    mkdir -p "$P1_SYSTEMD_DIR"
+    printf '# installed unit\n' > "$P1_SYSTEMD_DIR/redis_exporter.service"
+    R36_A1="$P1_SYSTEMD_UNIT_DIR/redis_exporter.service"
+    ln -s "$P1_SYSTEMD_DIR/redis_exporter.service" "$R36_A1" 2>/dev/null || true
+    printf 'file|/old/state/manifest.list|\n' > "$BK_EXPORTER/manifest.list"
+    printf 'old anchor file\n' > "$BK_EXPORTER/anchor.file"
+    printf 'different manifest\n' > "$P1_MANIFEST"
+    ANCHOR_TYPE="file"; MANIFEST_EXISTED=1; BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0
+    SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0; SECRETS_DIR_CREATED=0; USER_CREATED=0
+    errs_out="$(exporter_rollback 2>&1)"; r36_rc=$?
+    if [[ $r36_rc -eq 0 && ! -L "$R36_A1" && -f "$R36_A1" && "$(cat "$R36_A1" 2>/dev/null)" == "old anchor file" && "$errs_out" != *"回滚存在失败项"* ]]; then
+        r36_pass "R-36 ① 回滚 file 态 + 锚点已被安装改成链接：先删链接再恢复旧文件、errs 为空"
+    else
+        r36_fail "R-36 ①：rc=$r36_rc 仍为链接=$([[ -L "$R36_A1" ]] && echo yes || echo no) 内容「$(cat "$R36_A1" 2>/dev/null)」"
+    fi
+    r36_end
+else
+    skip "R-36 ① 回滚 file + 锚点已被安装改成链接：本平台不支持符号链接（S1/Linux）"
+fi
+
+# ①′ file 态 + 锚点是指向他处的链接 → 拒绝写穿（restore-anchor-file），锚点保留不被替换
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_R="$WORK/r36-rb1b"; r36_rollback_env "$R36_R"
+    mkdir -p "$P1_SYSTEMD_DIR"
+    printf '# installed unit\n' > "$P1_SYSTEMD_DIR/redis_exporter.service"
+    R36_A1B="$P1_SYSTEMD_UNIT_DIR/redis_exporter.service"
+    printf 'third-party target\n' > "$R36_R/third-party.service"
+    ln -s "$R36_R/third-party.service" "$R36_A1B" 2>/dev/null || true
+    printf 'file|/old/state/manifest.list|\n' > "$BK_EXPORTER/manifest.list"
+    printf 'old anchor file\n' > "$BK_EXPORTER/anchor.file"
+    printf 'different manifest\n' > "$P1_MANIFEST"
+    ANCHOR_TYPE="file"; MANIFEST_EXISTED=1; BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0
+    SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0; SECRETS_DIR_CREATED=0; USER_CREATED=0
+    errs_out="$(exporter_rollback 2>&1)"; r36_rc=$?
+    if [[ $r36_rc -eq 1 && -L "$R36_A1B" && "$(readlink -- "$R36_A1B" 2>/dev/null)" == "$R36_R/third-party.service" && "$errs_out" == *"restore-anchor-file"* ]]; then
+        r36_pass "R-36 ①′ 回滚 file 态 + 锚点是指向他处的链接：拒绝写穿、记 restore-anchor-file、链接未被替换"
+    else
+        r36_fail "R-36 ①′：rc=$r36_rc 指向「$(readlink -- "$R36_A1B" 2>/dev/null || echo '?')」错误「$(printf '%s' "$errs_out" | grep -F '回滚存在失败项' || true)」"
+    fi
+    r36_end
+else
+    skip "R-36 ①′ 回滚 file + 锚点是他人链接（拒绝写穿）：本平台不支持符号链接（S1/Linux）"
+fi
 r36_end
 
 # ④symlink + 锚点仍指向安装前目标 T → 不删、ensure 幂等、rc=0
@@ -3271,6 +3465,9 @@ r36_begin
 R36_R="$WORK/r36-rb4"; r36_rollback_env "$R36_R"
 R36_ANCHOR="$P1_SYSTEMD_UNIT_DIR/redis_exporter.service"
 R36_T="$R36_R/old/redis_exporter.service"
+# P2-1 后 ensure 会校验「目标可达」：安装前的真实目标必须真实存在，
+# 否则「回滚到原链接」会被判悬空而失败（这正是旧实现缺的判定）。
+mkdir -p "$R36_R/old"; printf 'old target\n' > "$R36_T"
 printf 'file|/old/state/manifest.list|\n' > "$BK_EXPORTER/manifest.list"
 printf '%s\n' "$R36_T" > "$BK_EXPORTER/symlink.target"
 printf 'pre-existing link stand-in\n' > "$R36_ANCHOR"
@@ -3286,8 +3483,58 @@ if [[ $r36_rc -eq 0 && -e "$R36_ANCHOR" && "$errs_out" != *"回滚存在失败�
 else
     r36_fail "R-36 ④：rc=$r36_rc 错误「$(printf '%s' "$errs_out" | grep -F '回滚存在失败项' || true)」"
 fi
-skip "R-36 ③ symlink + 锚点指向 P（先删后按 T 重建）：需真实链接的两次不同 readlink（S1/Linux）"
-skip "R-36 ⑤ symlink + 锚点指向他处（不删、ensure 拒绝、errs 含 restore-symlink）：需真实链接（S1/Linux）"
+# ③ symlink 态 + 锚点已指向 installed_target → 先删，再按安装前目标 T 重建
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_R="$WORK/r36-rb3"; r36_rollback_env "$R36_R"
+    mkdir -p "$P1_SYSTEMD_DIR" "$R36_R/old"
+    printf '# installed unit\n' > "$P1_SYSTEMD_DIR/redis_exporter.service"
+    R36_T3="$R36_R/old/redis_exporter.service"
+    printf 'old target\n' > "$R36_T3"
+    R36_A3="$P1_SYSTEMD_UNIT_DIR/redis_exporter.service"
+    ln -s "$P1_SYSTEMD_DIR/redis_exporter.service" "$R36_A3" 2>/dev/null || true
+    printf 'file|/old/state/manifest.list|\n' > "$BK_EXPORTER/manifest.list"
+    printf '%s\n' "$R36_T3" > "$BK_EXPORTER/symlink.target"
+    printf 'different manifest\n' > "$P1_MANIFEST"
+    ANCHOR_TYPE="symlink"; MANIFEST_EXISTED=1; BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0
+    SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0; SECRETS_DIR_CREATED=0; USER_CREATED=0
+    errs_out="$(exporter_rollback 2>&1)"; r36_rc=$?
+    if [[ $r36_rc -eq 0 && -L "$R36_A3" && "$(readlink -- "$R36_A3" 2>/dev/null)" == "$R36_T3" && "$errs_out" != *"回滚存在失败项"* ]]; then
+        r36_pass "R-36 ③ 回滚 symlink 态 + 锚点指向安装目标：先删除再按旧目标 T 重建、errs 为空"
+    else
+        r36_fail "R-36 ③：rc=$r36_rc 指向「$(readlink -- "$R36_A3" 2>/dev/null || echo '?')」错误「$(printf '%s' "$errs_out" | grep -F '回滚存在失败项' || true)」"
+    fi
+    r36_end
+else
+    skip "R-36 ③ symlink + 锚点指向 P（先删后按 T 重建）：本平台不支持符号链接（S1/Linux）"
+fi
+
+# ⑤ symlink 态 + 锚点指向他处 → 不删、ensure 拒绝覆盖、errs 含 mismatch 与 restore-symlink
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_R="$WORK/r36-rb5"; r36_rollback_env "$R36_R"
+    mkdir -p "$P1_SYSTEMD_DIR" "$R36_R/old"
+    printf '# installed unit\n' > "$P1_SYSTEMD_DIR/redis_exporter.service"
+    R36_T5="$R36_R/old/redis_exporter.service"
+    printf 'old target\n' > "$R36_T5"
+    R36_A5="$P1_SYSTEMD_UNIT_DIR/redis_exporter.service"
+    printf 'third-party target\n' > "$R36_R/third-party.service"
+    ln -s "$R36_R/third-party.service" "$R36_A5" 2>/dev/null || true
+    printf 'file|/old/state/manifest.list|\n' > "$BK_EXPORTER/manifest.list"
+    printf '%s\n' "$R36_T5" > "$BK_EXPORTER/symlink.target"
+    printf 'different manifest\n' > "$P1_MANIFEST"
+    ANCHOR_TYPE="symlink"; MANIFEST_EXISTED=1; BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0
+    SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0; SECRETS_DIR_CREATED=0; USER_CREATED=0
+    errs_out="$(exporter_rollback 2>&1)"; r36_rc=$?
+    if [[ $r36_rc -eq 1 && -L "$R36_A5" && "$(readlink -- "$R36_A5" 2>/dev/null)" == "$R36_R/third-party.service" && "$errs_out" == *"rm-anchor-target-mismatch"* && "$errs_out" == *"restore-symlink"* ]]; then
+        r36_pass "R-36 ⑤ 回滚 symlink 态 + 锚点指向他处：不删、记 mismatch、ensure 拒绝并记 restore-symlink"
+    else
+        r36_fail "R-36 ⑤：rc=$r36_rc 指向「$(readlink -- "$R36_A5" 2>/dev/null || echo '?')」错误「$(printf '%s' "$errs_out" | grep -F '回滚存在失败项' || true)」"
+    fi
+    r36_end
+else
+    skip "R-36 ⑤ symlink + 锚点指向他处（不删、ensure 拒绝、errs 含 restore-symlink）：本平台不支持符号链接（S1/Linux）"
+fi
 r36_end
 
 # ⑥none + 锚点是并发异物（普通文件）→ 不删、errs 含 rm-anchor-foreign、rc=1
@@ -3454,8 +3701,45 @@ if [[ $r36_rc -eq 0 ]]; then
 else
     r36_fail "R-36 ⑨h 条目门 helper：期望 0，实际 $r36_rc"
 fi
-skip "R-36 ⑨h 端到端（锚点已存在、属主受信、ensure 幂等 + 1-c 放行）：需真实符号链接（S1/Linux）"
-skip "R-36 ⑨k 安装非 0 端到端（1-c 失败必须让安装失败）：本机副本为适配无符号链接已跳过 1-c 复核 → 归 S1/Linux"
+# ⑨h 端到端（P2-10）：真实符号链接 + 真实 readlink/stat（不装 path 桩）
+#   ensure 走「已存在且同目标」幂等 0 → 1-c 复核真实放行 0 → 锚点未被改动
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_H="$WORK/r36-anchor-h"
+    rm -rf -- "$R36_H"; mkdir -p "$R36_H"
+    R36_HL="$R36_H/redis_exporter.service"
+    ln -s "$R36_UNIT" "$R36_HL" 2>/dev/null || true
+    linux_path_symlink_ensure "$R36_HL" "$R36_UNIT" 2>/dev/null; r36_rc1=$?
+    ( exporter_check_anchor_entry_trust_after_ensure "$R36_HL" "$R36_UNIT" ) >/dev/null 2>&1; r36_rc2=$?
+    if [[ $r36_rc1 -eq 0 && $r36_rc2 -eq 0 && -L "$R36_HL" && "$(readlink -- "$R36_HL" 2>/dev/null)" == "$R36_UNIT" ]]; then
+        r36_pass "R-36 ⑨h 端到端（真实链接）：ensure 幂等 0 + 1-c 放行 0 + 锚点仍指向 unit"
+    else
+        r36_fail "R-36 ⑨h 端到端：ensure=$r36_rc1 1-c=$r36_rc2 锚点=$(readlink -- "$R36_HL" 2>/dev/null || echo '?')"
+    fi
+    r36_end
+else
+    skip "R-36 ⑨h 端到端（锚点已存在、属主受信、ensure 幂等 + 1-c 放行）：本平台不支持符号链接（S1/Linux）"
+fi
+
+# ⑨k 端到端（P2-11）：真实符号链接 + 属主覆盖为不可信 → 1-c 必须返回 1 且不删锚点
+#   原 skip 文案「本机副本已跳过 1-c」只在 MSYS 成立，Linux 上该 skip 属死代码。
+if symlink_supported "$WORK"; then
+    r36_begin
+    R36_K="$WORK/r36-anchor-k"
+    rm -rf -- "$R36_K"; mkdir -p "$R36_K"
+    R36_KL="$R36_K/redis_exporter.service"
+    ln -s "$R36_UNIT" "$R36_KL" 2>/dev/null || true
+    printf '%s=65534:65534\n' "$R36_KL" > "$R36_STATE/owner_overrides"
+    r36_err="$( { exporter_check_anchor_entry_trust_after_ensure "$R36_KL" "$R36_UNIT"; } 2>&1 )"; r36_rc=$?
+    if [[ $r36_rc -eq 1 && "$r36_err" == *"锚点属主不可信"* && -L "$R36_KL" ]]; then
+        r36_pass "R-36 ⑨k 端到端（真实链接 + 属主不可信）：1-c 返回 1、锚点未被删除"
+    else
+        r36_fail "R-36 ⑨k 端到端：rc=$r36_rc 错误「${r36_err//$'\n'/ }」"
+    fi
+    r36_end
+else
+    skip "R-36 ⑨k 端到端（真实链接 + 属主不可信 → 1-c 必须失败）：本平台不支持符号链接（S1/Linux）"
+fi
 skip "R-36 ⑨m 真机端到端复核时序（真实链接 + PATH 包装 readlink 返回后 rm 掉锚点）：Linux 真机，与 ⑨j 桩序列互不替代"
 skip "R-36 ⑩ Linux 真机锚点目录链 ls -ld / /etc /etc/systemd /etc/systemd/system：硬闸门 E-3 未取得（Linux）"
 skip "R-36 ⑫ Linux 真实替换竞态（PATH 包装 readlink + 真实 rm/重建）：不可 SKIP 项归 Linux 真机"

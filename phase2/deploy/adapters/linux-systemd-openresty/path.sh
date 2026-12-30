@@ -44,6 +44,16 @@ linux_path_is_symlink() {
     [[ -L "${1:-}" ]]
 }
 
+# 目标可达性（P2-1，G4 审计）：0 = 可达（实体存在）；1 = 不可达（不存在/悬空）；2 = 空入参
+# 私有辅助（下划线前缀）：不属于 §2.5 D 组公开契约，仅供 ensure 判定悬空使用。
+# 只判「目标」不判「链接」：判链接是否还在会误杀「处理期间链接被删除」的时序（⑨m）。
+_linux_path_target_reachable() {
+    local t="${1:-}"
+    [[ -n "$t" ]] || { printf '_linux_path_target_reachable：目标为空\n' >&2; return 2; }
+    [[ -e "$t" ]] && return 0
+    return 1
+}
+
 # 读取链接目标：0 + 一行目标；读不到（不是链接/不存在/无权限）→ 2
 linux_path_readlink() {
     local p="${1:-}" out=""
@@ -72,8 +82,14 @@ linux_path_symlink_ensure() {
             return 1
         }
         if [[ "$actual" == "$target" ]]; then
-            printf 'linux_path_symlink_ensure：已存在且指向同一目标，按幂等成功处理：%s → %s\n' "$link" "$actual" >&2
-            return 0
+            # 文本目标相同还不够：目标不可达（悬空链接）必须 fail-closed（M2-1:366）
+            if _linux_path_target_reachable "$target" 2>/dev/null; then
+                printf 'linux_path_symlink_ensure：已存在且指向同一目标，按幂等成功处理：%s → %s\n' "$link" "$actual" >&2
+                return 0
+            fi
+            printf 'linux_path_symlink_ensure：已存在同名链接但目标不可达（悬空），按 fail-closed 拒绝：%s → %s\n' \
+                "$link" "$actual" >&2
+            return 1
         fi
         printf 'linux_path_symlink_ensure：已存在指向其它目标的链接，拒绝覆盖：%s（现有 %s，期望 %s）\n' \
             "$link" "$actual" "$target" >&2
