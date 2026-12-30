@@ -19,9 +19,22 @@ stub "$STUB/promtool" '#!/usr/bin/env bash
 exit 0'
 stub "$STUB/flock" '#!/usr/bin/env bash
 exit 0'
+# 路由 apply 在 command -v openresty 命中时会跑真实 openresty -t + reload_openresty（真实 systemctl）。
+# 本用例只验渲染内容，不依赖也不得触碰宿主机 OpenResty（否则装了 openresty 的机器会假红、且会真 reload 现网）。
+stub "$STUB/openresty" '#!/usr/bin/env bash
+exit 0'
+stub "$STUB/systemctl" '#!/usr/bin/env bash
+exit 0'
 
 cp "$PHASE1_DIR/deploy/inventory/prod.env.example" "$ROOT/etc/env/prod.env"
-cp "$PHASE1_DIR/deploy/inventory/hosts.tsv.example" "$INV/hosts.tsv"
+# 主机清单用 TEST-NET 段生成，不复制示例里的 192.168.1.x：
+# render-config 会用 ip 地址反查 hosts.tsv 判定本机身份，示例 IP 一旦撞上执行机真实网卡，
+# --host server2 就会被「只能在目标主机上渲染」拒绝，结果随机器漂移（SERVER3 eno4=192.168.1.3 即此例）。
+printf '%s\n' \
+    $'server1\thost\t192.0.2.2\t9443\tserver1\t192.0.2.2\ttrue' \
+    $'server2\thost\t192.0.2.1\t9443\tserver2\t192.0.2.1\ttrue' \
+    $'server3\tmonitor\t192.0.2.3\t9443\tserver3\t172.31.240.1\ttrue' \
+    > "$INV/hosts.tsv"
 cp "$PHASE1_DIR/deploy/monitor/docker-compose.yml" "$ROOT/etc/compose/docker-compose.yml"
 printf 'gateway\tserver1\t8080\t/metrics/jvm/gateway\tenv=prod;tier=gateway\ttrue\t192.168.1.2\n' > "$INV/jvm.tsv"
 printf '# services\n' > "$INV/services.tsv"
@@ -73,8 +86,8 @@ MW_HEALTH_JSON="$ROOT/etc/prometheus/targets/middleware-health.json"
 assert_contains "$MW_JSON" '"name":"nacos"' "middleware.json 含 Nacos 实例"
 assert_contains "$MW_JSON" '"component":"nacos"' "middleware.json 含 component 标签"
 assert_contains "$MW_JSON" '"env":"prod"' "middleware.json 含 env 标签"
-assert_contains "$MW_HEALTH_JSON" 'https://192.168.1.1:9443/health/mw/nacos' "middleware-health.json 含 Nacos 健康探测"
-assert_contains "$MW_HEALTH_JSON" 'https://192.168.1.1:9443/health/mw/xxl-job' "middleware-health.json 含 xxl-job 健康探测"
+assert_contains "$MW_HEALTH_JSON" 'https://192.0.2.1:9443/health/mw/nacos' "middleware-health.json 含 Nacos 健康探测"
+assert_contains "$MW_HEALTH_JSON" 'https://192.0.2.1:9443/health/mw/xxl-job' "middleware-health.json 含 xxl-job 健康探测"
 assert_not_contains "$MW_HEALTH_JSON" 'health/mw/rabbitmq' "middleware-health.json 不包含未配置 health_path 的 RabbitMQ"
 assert_contains "$ROOT/etc/prometheus/prometheus.yml" 'job_name: middleware-health' "prometheus.yml 含 middleware-health job"
 assert_contains "$ROOT/etc/prometheus/prometheus.yml" "files: ['/etc/prometheus/targets/middleware-health.json']" "prometheus.yml 引用 middleware-health targets"

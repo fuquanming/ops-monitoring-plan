@@ -2589,7 +2589,13 @@ mkdir -p "$R34_R/state" "$R34_R/runtime" "$R34_R/secrets" "$R34_R/etc/systemd" \
 printf 'fake-binary\n' > "$R34_R/runtime/redis_exporter"
 printf 'REDIS_PASSWORD="x"\n' > "$R34_R/secrets/redis_exporter.env"
 printf '[Service]\nExecStart=/bin/true\n' > "$R34_R/etc/systemd/redis_exporter.service"
-cp -f "$R34_R/etc/systemd/redis_exporter.service" "$R34_R/systemd-anchor/redis_exporter.service"
+# Manifest 记录的是 symlink：支持符号链接的平台必须建真实链接；仅无链接平台用普通文件替代（副本校验已放宽）
+if symlink_supported "$R34_R"; then
+    ln -s "$R34_R/etc/systemd/redis_exporter.service" "$R34_R/systemd-anchor/redis_exporter.service"
+else
+    cp -f "$R34_R/etc/systemd/redis_exporter.service" "$R34_R/systemd-anchor/redis_exporter.service"
+fi
+rm -f -- "$R34_R/.symlink-target"
 {
     printf 'dir|%s|\n' "$R34_R"
     printf 'file|%s/runtime/redis_exporter|\n' "$R34_R"
