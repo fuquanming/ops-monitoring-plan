@@ -17,6 +17,29 @@ pass() { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL+1)); printf '  [FAIL] %s\n' "$*" >&2; }
 skip() { SKIP=$((SKIP+1)); printf '  [SKIP] %s\n' "$*"; }
 
+# 设备节点能力探针：<能创建> 与 <能删除> 必须同时成立。
+#   为什么不能只看 mknod 返回值：MSYS 下 mknod 返回 0，实际生成的是带只读属性的
+#   `chardev.lnk`，`rm`/`rmdir` 一律 Operation not permitted。这种节点一旦落在
+#   测试工作根里，本组必然以 rc=20 退出并遗留 `.tar-test.*`，还会连带让
+#   platform-safety 的 A42（依赖本组 rc=0 与「无残留工作区」）失败。
+#   探针固定落 OS 临时目录（不在工作根内），故最坏情况只是 /tmp 下留一个固定路径。
+device_node_usable() {
+    local dir="${TMPDIR:-/tmp}/.phase2-tar-devprobe"
+    local node="$dir/chardev"
+    mkdir -p "$dir" 2>/dev/null || return 1
+    rm -f "$node" "$node.lnk" 2>/dev/null || true
+    if ! mknod "$node" c 1 3 2>/dev/null; then
+        rmdir "$dir" 2>/dev/null || true
+        return 1
+    fi
+    if rm -f "$node" 2>/dev/null; then
+        rmdir "$dir" 2>/dev/null || true
+        return 0
+    fi
+    rmdir "$dir" 2>/dev/null || true
+    return 1
+}
+
 # 取锁 → 建目录 → 装 trap → 登记（顺序不可换：锁早于建区防启动清理互删，trap 早于登记防无人回收）
 WORKROOT_CANON="$(workroot_require)" || exit $?
 WR="$WORKROOT_CANON"
@@ -146,8 +169,10 @@ else
     skip "当前环境不支持硬链接（ln 失败），hardlink 成员拒绝未在本地验证；目标 Linux 必须执行"
 fi
 
-# 9) 设备特殊文件（需要特权/内核支持；无权限则显式 SKIP）
-if mknod "$SRC/chardev" c 1 3 2>/dev/null; then
+# 9) 设备特殊文件（需要特权/内核支持；无权限或节点不可删除则显式 SKIP）
+if ! device_node_usable; then
+    skip "当前环境 mknod 不可用或其产物不可删除（MSYS 以只读 .lnk 模拟），设备成员拒绝未本地验证；目标 Linux 必须验证"
+elif mknod "$SRC/chardev" c 1 3 2>/dev/null; then
     tar -czf "$TMP/device.tar.gz" -C "$SRC" chardev
     run_expect_fail "字符设备成员" "$TMP/device.tar.gz" "类型"
     rm -f "$SRC/chardev"

@@ -90,7 +90,7 @@ bash tests/baseline-phase1/run-regression.sh     # phase1 原始 82 项基线（
 bash tests/target-negative-selftest.sh /home/deploy   # 目标机负向安全自检（只写 /tmp，不碰 /opt/monitoring）
 ```
 
-测试只读调用 phase1/临时 fixture，不碰真实 `/etc/systemd/system`、真实用户/组、宿主机 `/tmp`；Windows 不支持真实 symlink 的恶意归档 fixture 会记录 `[SKIP]` 并说明（目标 Linux 必须验证）。`target-negative-selftest.sh` 在本地 Windows 为 4 PASS + 2 SKIP（symlink 项）；目标 Linux 实测 `PASS=8 FAIL=0 SKIP=0`（证据 `docs/temp/M1-验收测试.md`）。
+测试只读调用 phase1/临时 fixture，不碰真实 `/etc/systemd/system`、真实用户/组、宿主机 `/tmp`；Windows 不支持真实 symlink 的恶意归档 fixture 会记录 `[SKIP]` 并说明（目标 Linux 必须验证）。**设备节点夹具同理会先做"能创建且能删除"探针**：MSYS 下 `mknod` 返回 0 却生成只读 `chardev.lnk`（`rm` 报 `Operation not permitted`），此时显式 `[SKIP]` 而不是让清理失败污染工作根。`target-negative-selftest.sh` 在本地 Windows 为 4 PASS + 2 SKIP（symlink 项）；目标 Linux 实测 `PASS=8 FAIL=0 SKIP=0`（证据 `docs/temp/M1-验收测试.md`）。
 
 **M3-1 新增断言（`test-platform-safety.sh` 的 R-38…R-50）**：五域命令集三方一致（usage == `route_exec` == 注册表 `CLI_CMD`，且等于 `_reg_domains`）；R-23 由"一个全局动作并集"改为"逐域各一个并集"（收紧）；`monitor install stack`→75、`config render`→75、错误分派矩阵 70/71/72/73；形状与域动作违规在加载期被 65/64 拦下、解析期逐行授权给出 74；`exporter` 回归逐字节比对；五域 `--help` 不 exec 未实现脚本；`list` 只列组件且拒绝多余参数；`reserved` 与域级行不进 `registry_modules_for`（该函数保持 M2-2 冻结签名，无"全量"开关，完整展示走 `registry_units`）。
 
