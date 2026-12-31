@@ -2,7 +2,7 @@
 
 > **阶段命名（定稿）**：本工程内一律写 **M0～M4**，不再使用 “Phase N”（避免与目录名 `phase2/` 混淆）。对照关系：M0 = 原 Phase 0 / Phase 0.3（已合并）、M1 = 原 Phase 1、M2 = 原 Phase 2、M3 = 原 Phase 3、M4 = 原 Phase 4；子步骤写 `M2-0`…`M2-6`，门禁写 `G0`～`G5`、组合写 `M2-G0`。历史归档文档保留原措辞，不做回改。
 
-> 状态：**M0 设计基线已冻结（FROZEN v1.0）；M1（平台核心 + Linux 适配 + Exporter 首个模块）已完成并通过验收（本地 G0～G4 + G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/M1-验收测试.md`）；M2 进行中（当前 M2-G0 事实核对）；9443 mTLS 采集链路待后续 middleware/路由模块与现场验证，平台整体 GO 待该项完成**。
+> 状态：**M0 设计基线已冻结（FROZEN v1.0）；M1（平台核心 + Linux 适配 + Exporter 首个模块）已完成并通过验收（本地 G0～G4 + G5 目标 Linux 实机：在线/首次离线安装、幂等、verify、list、uninstall、卸载后检查、负向安全自检全部通过，证据 `docs/temp/M1-验收测试.md`）；M2-3 已完成并通过 G4；M2-4/M2-5/M2-6 已终止，由 M3 承接（编号与范围见 `docs/temp/M3/M3-总体设计.md` §1）；当前已交付 M3-1（多域命令面），M3-2 及之后未开工；9443 mTLS 采集链路待后续模块与现场验证，平台整体 GO 待该项完成**。
 > 旧 `phase1/` 只读保留为生产基线；`temp-exporter/` 为历史归档，不是运行时依赖。
 
 ## 一、目标服务器硬约束（写死）
@@ -26,6 +26,18 @@ sudo bash deploy/platform-ctl.sh exporter uninstall redis
 # 兼容薄入口（转发到 platform-ctl.sh exporter）
 sudo bash deploy/install-exporter.sh install redis [--auto|--online|--offline] [--bin <离线二进制>]
 ```
+
+**命令面（M3-1 起为五个域）**：参数顺序固定 `<域> <动作> [组件]`。
+
+| 域 | 动作 | 形状 | 落地阶段 | 当前状态 |
+|---|---|---|---|---|
+| `exporter` | list, install, verify, uninstall | 组件级 | M1（已交付） | 可执行 |
+| `monitor` | list, install, verify, uninstall, status | 组件级 | M3-3 | 已登记 `reserved`：只支持 `--help`／`list` |
+| `gateway` | list, install, verify, uninstall | 组件级 | M3-7 | 已登记 `reserved`：只支持 `--help`／`list` |
+| `config` | render, plan, apply | 域级（无组件） | M3-4 | 已登记 `reserved`：只支持 `--help` |
+| `ops` | backup, restore, verify | 域级（无组件） | M3-8 | 已登记 `reserved`：只支持 `--help` |
+
+未实现的域不会去执行不存在的脚本：入口在 `registry_resolve` 阶段按 `rc=75`（预留）明确拒绝，`--help` 由平台侧代码常量打印（不读注册表，注册表损坏时仍可用）。`list` 是平台只读能力，可列出 `enabled` 与 `reserved`。动作集**不含** `repair`/`reconcile`（第一版裁定，修复只能由操作者显式发起 `apply`/`install`/`restore`）。
 
 **`--root` 说明**：生产默认 `/opt/monitoring`，强制使用 `/etc/systemd/system` 与 `/tmp`；**非默认 `--root` 仅用于 fixture/演练**，必须同时将 `P1_SYSTEMD_UNIT_DIR`、`P1_TMP_DIR` 隔离到该根内（不能用于真实 systemd 主机自定义根）。
 
@@ -57,7 +69,7 @@ phase2/
 │   └── temp/
 │       └── M1-验收测试.md           # M1 实机验收证据（2026-12-27 由 Phase 1测试.md 改名）
 ├── deploy/                          # 唯一部署目录（仅代码，无文档/测试）
-│   ├── platform-ctl.sh              # 统一入口（exporter 子命令）
+│   ├── platform-ctl.sh              # 统一入口（五域子命令，当前仅 exporter 可执行）
 │   ├── install-exporter.sh          # 兼容薄包装
 │   ├── lib/{paths,lib,manifest,evidence}.sh
 │   ├── adapters/linux-systemd-openresty/{network.sh,archive.sh}
@@ -79,6 +91,8 @@ bash tests/target-negative-selftest.sh /home/deploy   # 目标机负向安全自
 ```
 
 测试只读调用 phase1/临时 fixture，不碰真实 `/etc/systemd/system`、真实用户/组、宿主机 `/tmp`；Windows 不支持真实 symlink 的恶意归档 fixture 会记录 `[SKIP]` 并说明（目标 Linux 必须验证）。`target-negative-selftest.sh` 在本地 Windows 为 4 PASS + 2 SKIP（symlink 项）；目标 Linux 实测 `PASS=8 FAIL=0 SKIP=0`（证据 `docs/temp/M1-验收测试.md`）。
+
+**M3-1 新增断言（`test-platform-safety.sh` 的 R-38…R-50）**：五域命令集三方一致（usage == `route_exec` == 注册表 `CLI_CMD`，且等于 `_reg_domains`）；R-23 由"一个全局动作并集"改为"逐域各一个并集"（收紧）；`monitor install stack`→75、`config render`→75、错误分派矩阵 70/71/72/73；形状与域动作违规在加载期被 65/64 拦下、解析期逐行授权给出 74；`exporter` 回归逐字节比对；五域 `--help` 不 exec 未实现脚本；`list` 只列组件且拒绝多余参数；`reserved` 与域级行不进 `registry_modules_for`（该函数保持 M2-2 冻结签名，无"全量"开关，完整展示走 `registry_units`）。
 
 ## 六、阶段门禁（强制，详见 `docs/DESIGN-AND-ACCEPTANCE.md` 第 13 节）
 

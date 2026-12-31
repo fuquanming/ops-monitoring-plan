@@ -13,6 +13,11 @@
 #                           74=组件不支持该动作 75=预留(reserved) 76=单元配置无效
 #         pkg_resolve_rel / module_conf_get 的失败码见各自注释
 # 依赖：bash（含 declare -A）、realpath（-m / -e）、awk；不调用其他语言运行时
+# 域（M3-1）：命令面固定五个域——exporter/monitor/gateway/config/ops。
+#   域名与该域允许的动作只在 _reg_domains / _reg_domain_actions 定义；
+#   platform-ctl.sh 的 usage、域帮助、域 list 校验与测试断言都从这里取值。
+#   route_exec 的 case 分支是 bash 字面量（case 无法由数组生成），
+#   两处一致性由测试 R-38 锁定，属「受控重复」而非第二份注册表。
 # =============================================================================
 
 # 顶层初始化：全部给默认值，避免调用方开 `set -u` 时报「未绑定变量」
@@ -21,7 +26,8 @@ REG_FILE=""
 REG_ROWS=()            # 每元素一条记录原文（7 字段，| 分隔）
 REG_ROWNO=()           # 与 REG_ROWS 同下标：该记录在文件中的行号
 REG_ROW_INVALID=()     # 与 REG_ROWS 同下标：非空表示「单元配置无效」的原因
-REG_EXPORTER_SHAPE_CMDS=" exporter "   # 只有这些命令受「list/install/verify/uninstall」形状约束
+REG_COMPONENT_SHAPE_CMDS=" exporter monitor gateway "   # 受组件级形状约束的命令（list 只在无组件行）
+REG_DOMAIN_SHAPE_CMDS=" config ops "                    # 域级命令：CLI_SUB 必须为 -
 
 # 本文件所在目录 = <deploy>/lib，上两级即 <deploy> 根
 _REG_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -117,10 +123,61 @@ _reg_field_name() {
     esac
 }
 
-# 动作词表：与 platform-ctl.sh 路由、注册表 ACTIONS 三方一致（R-23 断言）
+# ---------------------------------------------------------------------------
+# 域与动作（M3-1 的唯一代码来源）
+#   域名只在这里出现一次；动作分三层：
+#     1. _reg_platform_actions：平台知道的全部动词（拼写白名单）
+#     2. _reg_domain_actions <cmd>：该域允许的动词（未知域返回 1）
+#     3. _reg_action_allowed <cmd> <act>：两者交集判定
+#   注册表 ACTIONS 必须落在 2 里；不在 2 里但拼写合法的动词一律 64 拒绝。
+# ---------------------------------------------------------------------------
+
+# 五个域（空格分隔，按 usage 展示顺序）
+_reg_domains() {
+    printf 'exporter monitor gateway config ops\n'
+}
+
+# 平台动作全集（只用于拼写校验；不是任何域的允许集）
+_reg_platform_actions() {
+    printf 'list install verify uninstall status render plan apply backup restore\n'
+}
+
+# 某域允许的动作集；未知域返回 1
+_reg_domain_actions() {
+    case "${1:-}" in
+        exporter) printf 'list install verify uninstall\n' ;;
+        monitor)  printf 'list install verify uninstall status\n' ;;
+        gateway)  printf 'list install verify uninstall\n' ;;
+        config)   printf 'render plan apply\n' ;;
+        ops)      printf 'backup restore verify\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# <cmd> <act>：动作是否被该域允许；未知域或空参数返回 1
 _reg_action_allowed() {
-    case "$1" in
-        list|install|verify|uninstall) return 0 ;;
+    local cmd="${1:-}" act="${2:-}" a acts
+    [[ -n "$cmd" && -n "$act" ]] || return 1
+    acts="$(_reg_domain_actions "$cmd" 2>/dev/null)" || return 1
+    [[ -n "$acts" ]] || return 1
+    for a in $acts; do
+        [[ "$a" == "$act" ]] && return 0
+    done
+    return 1
+}
+
+# 该命令是否受组件级形状约束（list 只在无组件行，其余动作只在带组件行）
+_reg_is_component_shaped() {
+    case "$REG_COMPONENT_SHAPE_CMDS" in
+        *" ${1:-} "*) return 0 ;;
+    esac
+    return 1
+}
+
+# 该命令是否域级（CLI_SUB 必须为 -）
+_reg_is_domain_shaped() {
+    case "$REG_DOMAIN_SHAPE_CMDS" in
+        *" ${1:-} "*) return 0 ;;
     esac
     return 1
 }
@@ -241,8 +298,8 @@ registry_load() {
                 return 64
                 ;;
         esac
-        if ! _reg_actions_ok "${_REG_F[5]}"; then
-            _reg_fail 64 "注册表第 ${REG_ROWNO[$i]} 行字段值非法：ACTIONS=${_REG_F[5]}（词表为 list/install/verify/uninstall，且不得重复）"
+        if ! _reg_actions_ok "${_REG_F[2]}" "${_REG_F[5]}"; then
+            _reg_fail 64 "注册表第 ${REG_ROWNO[$i]} 行字段值非法：ACTIONS=${_REG_F[5]}（${_REG_F[2]} 域允许：$(_reg_domain_actions "${_REG_F[2]}" 2>/dev/null || _reg_platform_actions)）"
             return 64
         fi
         if [[ "${_REG_F[3]}" != "-" && "${_REG_F[4]}" == "-" ]]; then
@@ -294,22 +351,33 @@ registry_load() {
     return 0
 }
 
-# ACTIONS 字段：逗号分隔，词表内、不重复、无空项
+# ACTIONS 字段：<cmd> <actions>；逗号分隔，拼写属平台词表、属该域允许集、不重复、无空项
+#   未知命令（不在五域内）只做拼写与去重校验，不拦域外动词——保持 M2-2 的既有行为，
+#   命令集本身的偏差由 R-23/R-38 在命令层拦截。
 _reg_actions_ok() {
-    local actions="$1" item
+    local cmd="${1:-}" actions="${2:-}" item dom
     local -a tokens=()
     local -A seen=()
+    dom="$(_reg_domain_actions "$cmd" 2>/dev/null || true)"
     IFS=',' read -r -a tokens <<< "$actions"
     for item in "${tokens[@]}"; do
-        _reg_action_allowed "$item" || return 1
+        case " $(_reg_platform_actions) " in
+            *" $item "*) ;;
+            *) return 1 ;;
+        esac
+        if [[ -n "$dom" ]] && ! _reg_action_allowed "$cmd" "$item"; then
+            return 1
+        fi
         [[ -n "${seen[$item]:-}" ]] && return 1
         seen["$item"]=1
     done
     return 0
 }
 
-# 形状校验：同一命令同一动作不得同时出现在无组件行与带组件行；
-#           exporter 形状下 list 只能在无组件行、install/verify/uninstall 只能在带组件行。
+# 形状校验（三件）：
+#   1. 同一命令同一动作不得同时出现在无组件行与带组件行；
+#   2. 组件级命令（exporter/monitor/gateway）：list 只能在无组件行，其余动作只能在带组件行；
+#   3. 域级命令（config/ops）：CLI_SUB 必须为 -。
 _reg_check_shapes() {
     local i cmd sub actions act
     local -a _REG_ACTS=()
@@ -342,18 +410,20 @@ _reg_check_shapes() {
                 _reg_fail 65 "注册表第 ${REG_ROWNO[$i]} 行形状冲突：动作 $act 同时出现在 $cmd 的无组件行与带组件行"
                 return 65
             fi
-            case "$REG_EXPORTER_SHAPE_CMDS" in
-                *" $cmd "*)
-                    if [[ "$sub" != "-" && "$act" == "list" ]]; then
-                        _reg_fail 65 "注册表第 ${REG_ROWNO[$i]} 行形状冲突：list 只能登记在 $cmd 的无组件行"
-                        return 65
-                    fi
-                    if [[ "$sub" == "-" && "$act" != "list" ]]; then
-                        _reg_fail 65 "注册表第 ${REG_ROWNO[$i]} 行形状冲突：$act 只能登记在 $cmd 的带组件行"
-                        return 65
-                    fi
-                    ;;
-            esac
+            if _reg_is_domain_shaped "$cmd" && [[ "$sub" != "-" ]]; then
+                _reg_fail 65 "注册表第 ${REG_ROWNO[$i]} 行形状冲突：$cmd 是域级命令，CLI_SUB 必须为 -"
+                return 65
+            fi
+            if _reg_is_component_shaped "$cmd"; then
+                if [[ "$sub" != "-" && "$act" == "list" ]]; then
+                    _reg_fail 65 "注册表第 ${REG_ROWNO[$i]} 行形状冲突：list 只能登记在 $cmd 的无组件行"
+                    return 65
+                fi
+                if [[ "$sub" == "-" && "$act" != "list" ]]; then
+                    _reg_fail 65 "注册表第 ${REG_ROWNO[$i]} 行形状冲突：$act 只能登记在 $cmd 的带组件行"
+                    return 65
+                fi
+            fi
         done
     done
     return 0
@@ -387,12 +457,21 @@ registry_list_subs() {
 }
 
 # registry_modules_for <action>：stdout 为 MODULE_ID<TAB>MODULE_DIR（文件顺序）
+#   三条件过滤：STATE=enabled 且 CLI_SUB != "-"（排除域级行）且 ACTIONS 含该动作。
+#   签名与输出形态保持 M2-2 冻结契约（只接受一个动作参数、只输出两列）；
+#   完整注册信息（含 reserved、含域级）请用 registry_units，本函数不加"全量"开关。
 registry_modules_for() {
     local action="${1:-}" i rc=0
+    if [[ $# -ne 1 || -z "$action" ]]; then
+        _reg_fail 2 "registry_modules_for 只接受一个动作参数"
+        return 2
+    fi
     if registry_ensure_loaded; then rc=0; else rc=$?; fi
     [[ "$rc" -eq 0 ]] || return "$rc"
     for i in "${!REG_ROWS[@]}"; do
         _reg_split_row "${REG_ROWS[$i]}"
+        [[ "${_REG_F[6]}" == "enabled" ]] || continue
+        [[ "${_REG_F[3]}" != "-" ]] || continue
         case ",${_REG_F[5]}," in
             *",$action,"*) printf '%s\t%s\n' "${_REG_F[0]}" "${_REG_F[1]}" ;;
         esac

@@ -1784,7 +1784,10 @@ echo
 echo "== 入口判定期（T 段：platform-ctl.sh 走真实入口） =="
 
 T_ROW_NODE='node_exporter|modules/monitored-host-base|monitored-host|-|modules/monitored-host-base/module.conf|install,verify,uninstall|reserved'
-T_ROW_GATEWAY='gateway_9443|modules/gateway-9443|gateway|-|modules/gateway-9443/module.conf|install,verify,uninstall|reserved'
+# M3-1 起 gateway 是组件级命令（REG_COMPONENT_SHAPE_CMDS）：无组件行只允许 list，
+# install/verify/uninstall 只能登记在带组件行（registry.sh 的 65 校验）。
+# 故这条夹具必须是组件行，且 T11 必须带组件参数才能命中它。
+T_ROW_GATEWAY='gateway_9443|modules/gateway-9443|gateway|gateway_9443|modules/gateway-9443/module.conf|install,verify,uninstall|reserved'
 T_BASE="$WORK/entry-base"
 T_OUT=""
 T_RC=0
@@ -1928,9 +1931,9 @@ t_expect_rc 'T10 monitored-host install → 1' 1
 t_out_has 'T10 文案含 registry rc=75' 'registry rc=75'
 t_out_has 'T10 提示单元处于预留状态' '模块 node_exporter 处于预留状态'
 
-# T11：gateway verify → 75（预留）
-t_run "$T_BASE" - '' gateway verify
-t_expect_rc 'T11 gateway verify → 1' 1
+# T11：gateway verify gateway_9443 → 75（预留）
+t_run "$T_BASE" - '' gateway verify gateway_9443
+t_expect_rc 'T11 gateway verify gateway_9443 → 1' 1
 t_out_has 'T11 文案含 registry rc=75' 'registry rc=75'
 t_out_has 'T11 提示单元处于预留状态' '模块 gateway_9443 处于预留状态'
 
@@ -2031,7 +2034,8 @@ t_expect_rc 'R-27 exporter --help → 0' 0
 t_out_has 'R-27 exporter --help 打印入口帮助' 'Exporter Framework'
 t_out_lacks 'R-27 exporter --help 不含 registry rc=' 'registry rc='
 
-# R-23：三方一致（usage 命令集 == 注册表 CLI_CMD 集 == route_exec 分支集；动作/组件一致）
+# R-23：三方一致（usage 命令集 == 注册表 CLI_CMD 集 == route_exec 分支集），
+#       动作集与组件集从「一个全局并集」改为「逐域各一个并集」（M3-1 收紧，不是放宽）。
 r23_usage_cmds="$(sed -n 's/^  platform-ctl\.sh \([a-z][a-z0-9-]*\) <.*/\1/p' "$REAL_DEPLOY/platform-ctl.sh" | sort -u)"
 r23_route_cmds="$(sed -n '/^route_exec() {/,/^}/p' "$REAL_DEPLOY/platform-ctl.sh" | sed -n 's/^        \([a-z][a-z0-9-]*\))$/\1/p' | sort -u)"
 r23_reg_dump="$(env -u P1_PACKAGE_DIR bash -c 'source "$1/lib/registry.sh" || exit 1; registry_load || exit $?; registry_units' _ "$REAL_DEPLOY" 2>/dev/null)"
@@ -2041,19 +2045,34 @@ if [[ -n "$r23_usage_cmds" && "$r23_usage_cmds" == "$r23_route_cmds" && "$r23_ro
 else
     fail "R-23 命令集不一致：usage=[$(printf '%s' "$r23_usage_cmds" | tr '\n' ' ')] route=[$(printf '%s' "$r23_route_cmds" | tr '\n' ' ')] reg=[$(printf '%s' "$r23_reg_cmds" | tr '\n' ' ')]"
 fi
-r23_usage_acts="$(sed -n 's/^  platform-ctl\.sh exporter <\([^>]*\)>.*/\1/p' "$REAL_DEPLOY/platform-ctl.sh" | tr '|' '\n' | sort -u | tr '\n' ',')"
-r23_reg_acts="$(printf '%s\n' "$r23_reg_dump" | cut -f6 | tr ',' '\n' | sort -u | tr '\n' ',')"
-if [[ -n "$r23_usage_acts" && "$r23_usage_acts" == "$r23_reg_acts" ]]; then
-    pass 'R-23 动作集一致（usage==注册表 ACTIONS 并集）'
+# 域名与域动作集只从 registry.sh 的代码常量取，不在测试里再写一份
+r23_domains="$(env -u P1_PACKAGE_DIR bash -c 'source "$1/lib/registry.sh" || exit 1; _reg_domains' _ "$REAL_DEPLOY" 2>/dev/null)"
+r23_bad_acts="" r23_bad_comps="" r23_act_detail="" r23_comp_detail=""
+for d in $r23_domains; do
+    # 动作集：usage 里该域那一行的 <...> vs 该域全部行 ACTIONS 的并集
+    u_acts="$(sed -n "s/^  platform-ctl\.sh $d <\([^>]*\)>.*/\1/p" "$REAL_DEPLOY/platform-ctl.sh" \
+        | tr '|' '\n' | sed '/^$/d' | sort -u | tr '\n' ',')"
+    r_acts="$(printf '%s\n' "$r23_reg_dump" | awk -F'\t' -v c="$d" '$3 == c {print $6}' \
+        | tr ',' '\n' | sed '/^$/d' | sort -u | tr '\n' ',')"
+    r23_act_detail="$r23_act_detail $d[u=$u_acts,r=$r_acts]"
+    [[ -n "$u_acts" && "$u_acts" == "$r_acts" ]] || r23_bad_acts="$r23_bad_acts $d"
+    # 组件集：usage 的「当前组件（<域>）：」段条目 vs 该域 CLI_SUB（排除 -）
+    u_comps="$(sed -n "/^当前组件（$d）：/,/^\$/p" "$REAL_DEPLOY/platform-ctl.sh" \
+        | sed -n 's/^  \([a-z][a-z0-9_-]*\)$/\1/p' | sort -u | tr '\n' ',')"
+    r_comps="$(printf '%s\n' "$r23_reg_dump" | awk -F'\t' -v c="$d" '$3 == c && $4 != "-" {print $4}' \
+        | sort -u | tr '\n' ',')"
+    r23_comp_detail="$r23_comp_detail $d[u=$u_comps,r=$r_comps]"
+    [[ "$u_comps" == "$r_comps" ]] || r23_bad_comps="$r23_bad_comps $d"
+done
+if [[ -n "$r23_domains" && -z "$r23_bad_acts" ]]; then
+    pass "R-23 动作集逐域一致（$(printf '%s' "$r23_domains" | tr '\n' ' ')）：$r23_act_detail"
 else
-    fail "R-23 动作集不一致：usage=[$r23_usage_acts] reg=[$r23_reg_acts]"
+    fail "R-23 动作集逐域不一致，域：$r23_bad_acts；明细：$r23_act_detail"
 fi
-r23_usage_comps="$(sed -n '/^当前组件（exporter）：/,/^$/p' "$REAL_DEPLOY/platform-ctl.sh" | sed -n 's/^  \([a-z][a-z0-9_-]*\)$/\1/p' | sort -u)"
-r23_reg_comps="$(printf '%s\n' "$r23_reg_dump" | awk -F'\t' '$4 != "-" {print $4}' | sort -u)"
-if [[ -n "$r23_reg_comps" && "$r23_usage_comps" == "$r23_reg_comps" ]]; then
-    pass 'R-23 组件集一致（usage==注册表 CLI_SUB）'
+if [[ -n "$r23_domains" && -z "$r23_bad_comps" ]]; then
+    pass "R-23 组件集逐域一致（config/ops 两侧均为空）：$r23_comp_detail"
 else
-    fail "R-23 组件集不一致：usage=[$(printf '%s' "$r23_usage_comps" | tr '\n' ' ')] reg=[$(printf '%s' "$r23_reg_comps" | tr '\n' ' ')]"
+    fail "R-23 组件集逐域不一致，域：$r23_bad_comps；明细：$r23_comp_detail"
 fi
 
 # R-25：发布清单（M2-1 §7.4 的 M2-2 子集）+ deploy/registry/ 之外无注册表副本
@@ -2088,6 +2107,210 @@ if [[ -z "$r25_copies" ]]; then
 else
     fail "R-25 deploy/registry/ 之外存在注册表副本：$r25_copies"
 fi
+
+# ===========================================================================
+# R-38…R-50：多域命令面（M3-1）
+#   验证对象 = 真实 deploy（真实注册表 5 域 8 行）+ 临时夹具（形状/动作违规）
+#   前提：exporter 行为零变化（R-43）；未实现域只支持 --help 与 list
+# ===========================================================================
+echo
+echo "== 多域命令面（R-38…R-50） =="
+
+M3_DOMAINS="$(env -u P1_PACKAGE_DIR bash -c 'source "$1/lib/registry.sh" || exit 1; _reg_domains' _ "$REAL_DEPLOY" 2>/dev/null)"
+
+# R-38：五域命令集三方一致，且恰为 _reg_domains 的 5 个
+m3_reg_cmds="$(printf '%s\n' "$r23_reg_dump" | cut -f3 | sort -u)"
+m3_route_cmds="$(sed -n '/^route_exec() {/,/^}/p' "$REAL_DEPLOY/platform-ctl.sh" | sed -n 's/^        \([a-z][a-z0-9-]*\))$/\1/p' | sort -u)"
+m3_usage_cmds="$(sed -n 's/^  platform-ctl\.sh \([a-z][a-z0-9-]*\) <.*/\1/p' "$REAL_DEPLOY/platform-ctl.sh" | sort -u)"
+m3_domain_list="$(printf '%s' "$M3_DOMAINS" | tr ' ' '\n' | sed '/^$/d' | sort -u)"
+if [[ "$(printf '%s' "$m3_domain_list" | grep -c .)" -eq 5 \
+   && "$m3_domain_list" == "$m3_usage_cmds" \
+   && "$m3_domain_list" == "$m3_route_cmds" \
+   && "$m3_domain_list" == "$m3_reg_cmds" ]]; then
+    pass "R-38 五域命令集三方一致：$(printf '%s' "$m3_domain_list" | tr '\n' ' ')"
+else
+    fail "R-38 五域命令集不一致：_reg_domains=[$(printf '%s' "$m3_domain_list" | tr '\n' ' ')] usage=[$(printf '%s' "$m3_usage_cmds" | tr '\n' ' ')] route=[$(printf '%s' "$m3_route_cmds" | tr '\n' ' ')] reg=[$(printf '%s' "$m3_reg_cmds" | tr '\n' ' ')]"
+fi
+
+# R-39：monitor install stack → 75（reserved 拦截，且带组件行走的是逐行授权）
+t_run "$REAL_DEPLOY" - '' monitor install stack
+t_expect_rc 'R-39 monitor install stack → 1' 1
+t_out_has 'R-39 文案含 registry rc=75' 'registry rc=75'
+t_out_has 'R-39 提示预留状态' '处于预留状态'
+t_out_lacks 'R-39 未进入安装动作' '[安装] 已加载模块'
+
+# R-40：config render（域级动作、无组件）→ 75（证明命中域级行，未误报 72 缺组件）
+t_run "$REAL_DEPLOY" - '' config render
+t_expect_rc 'R-40 config render → 1' 1
+t_out_has 'R-40 文案含 registry rc=75' 'registry rc=75'
+t_out_lacks 'R-40 未误报缺组件 rc=72' 'registry rc=72'
+t_out_lacks 'R-40 未误报未登记组件 rc=73' 'registry rc=73'
+
+# R-41：错误分派矩阵（70/71/72/73 各一格）
+t_run "$REAL_DEPLOY" - '' nosuch-domain install
+t_expect_rc 'R-41 未知域 → 1' 1
+t_out_has 'R-41 未知域 → 70' 'registry rc=70'
+t_run "$REAL_DEPLOY" - '' config install
+t_expect_rc 'R-41 config install → 1' 1
+t_out_has 'R-41 config install → 71' 'registry rc=71'
+t_run "$REAL_DEPLOY" - '' monitor install
+t_expect_rc 'R-41 monitor install → 1' 1
+t_out_has 'R-41 monitor install → 72' 'registry rc=72'
+t_out_has 'R-41 列出 monitor 已登记组件' '已登记：stack'
+t_run "$REAL_DEPLOY" - '' monitor install nosuch
+t_expect_rc 'R-41 monitor install nosuch → 1' 1
+t_out_has 'R-41 monitor install nosuch → 73' 'registry rc=73'
+t_out_has 'R-41 报出未登记组件' '未登记组件 nosuch'
+
+# R-42：形状与域动作违规（加载期 64/65 + 解析期 74）
+r_load_case 'R-42a monitor 的 install 登记到 CLI_SUB=- 行 → 65' 65 \
+    'monitor|modules/monitor|monitor|-|-|install,verify,uninstall,status|reserved'
+r_load_case 'R-42b config 登记为带组件行 → 65' 65 \
+    'config|modules/config|config|config|modules/config/module.conf|render,plan,apply|reserved'
+r_load_case 'R-42c config 行写域外动词 install → 64' 64 \
+    'config|modules/config|config|-|-|install|reserved'
+r_load_case 'R-42d ops 行写 exporter 动词 uninstall → 64' 64 \
+    'ops|modules/ops|ops|-|-|uninstall|reserved'
+write_registry_fixture "$R_BASE" \
+    'monitor|modules/monitor|monitor|-|-|list|reserved' \
+    'stack|modules/monitor/stack|monitor|stack|modules/monitor/stack/module.conf|install,verify,uninstall,status|reserved' \
+    'console|modules/monitor/console|monitor|console|modules/monitor/console/module.conf|install,verify|reserved' >/dev/null
+r_run "$R_BASE" 'registry_resolve monitor status console'
+r_rc 'R-42e monitor status console → 74' 74
+r_err_has 'R-42e 报出该组件不支持 status' '该组件不支持 status'
+r_run "$R_BASE" 'registry_resolve monitor status stack'
+r_rc 'R-42f monitor status stack（reserved）→ 75' 75
+
+# R-43：exporter 回归（R-01/T1/T2/T3 的语义在改动后必须不变）
+t_run "$REAL_DEPLOY" - '' exporter list
+t_expect_rc 'R-43 exporter list → 0' 0
+t_out_has 'R-43 list 仍含 redis_exporter' 'redis_exporter'
+M3R43_LIST="$(printf '%s' "$T_OUT")"
+t_run "$REAL_DEPLOY" - '' exporter list redis
+t_expect_rc 'R-43 exporter list redis → 0' 0
+if [[ "$(printf '%s' "$T_OUT")" == "$M3R43_LIST" ]]; then
+    pass 'R-43 exporter list redis 与 exporter list 逐字节相同（组件仍被忽略）'
+else
+    fail 'R-43 exporter list redis 与 exporter list 不再逐字节相同'
+fi
+M3R43_ROOT="$(t_new_root m3r43)"
+t_run "$REAL_DEPLOY" "$M3R43_ROOT" '1\n16379\n' exporter install redis --root "$M3R43_ROOT" --dry-run
+t_expect_rc 'R-43 exporter install redis --dry-run → 0' 0
+t_out_has 'R-43 仍进入安装动作' '[安装] 已加载模块'
+t_out_lacks 'R-43 未被注册表拒绝' 'registry rc='
+
+# R-44：五域 --help 均不 exec 未实现脚本
+t_run "$REAL_DEPLOY" - '' exporter --help
+t_expect_rc 'R-44 exporter --help → 0' 0
+t_out_has 'R-44 exporter --help 仍打印入口帮助' 'Exporter Framework'
+for m3d in monitor gateway config ops; do
+    t_run "$REAL_DEPLOY" - '' "$m3d" --help
+    t_expect_rc "R-44 $m3d --help → 0" 0
+    t_out_has "R-44 $m3d --help 打印域用法" '用法'
+    t_out_has "R-44 $m3d --help 含域名" "platform-ctl.sh $m3d <"
+    t_out_lacks "R-44 $m3d --help 无 No such file" 'No such file'
+    t_out_lacks "R-44 $m3d --help 无 127" '127'
+    t_out_lacks "R-44 $m3d --help 未读注册表" 'registry rc='
+done
+
+# R-45：list 只读可用（含 reserved），且不打印 CLI_SUB=- 的域级行
+t_run "$REAL_DEPLOY" - '' monitor list
+t_expect_rc 'R-45 monitor list → 0' 0
+t_out_has 'R-45 monitor list 列出 stack' 'stack'
+t_out_has 'R-45 monitor list 标出 reserved' 'reserved'
+if printf '%s\n' "$T_OUT" | grep -q '^-'; then
+    fail "R-45 monitor list 打印了域级行（CLI_SUB=- 未排除）：$(printf '%s' "$T_OUT" | tr '\n' ' ')"
+else
+    pass 'R-45 monitor list 无 CLI_SUB=- 的域级行'
+fi
+t_run "$REAL_DEPLOY" - '' gateway list
+t_expect_rc 'R-45 gateway list → 0' 0
+t_out_has 'R-45 gateway list 列出 edge' 'edge'
+t_run "$REAL_DEPLOY" - '' config list
+t_expect_rc 'R-45 config list → 1' 1
+t_out_has 'R-45 config list → 71' 'registry rc=71'
+t_run "$REAL_DEPLOY" - '' ops list
+t_expect_rc 'R-45 ops list → 1' 1
+t_out_has 'R-45 ops list → 71' 'registry rc=71'
+
+# R-46：reserved 与域级行不入跨模块清单；registry_modules_for 冻结签名（无 --all）
+r_run "$REAL_DEPLOY" 'registry_modules_for install'
+r_rc 'R-46 registry_modules_for install → 0' 0
+r_out_has 'R-46 仍返回已启用组件 redis' 'redis'
+m3_rmf_out="$R_OUT"
+if printf '%s' "$m3_rmf_out" | grep -q 'stack\|edge'; then
+    fail "R-46 reserved 行被纳入 install 清单：$m3_rmf_out"
+else
+    pass 'R-46 reserved 行（stack/edge）不入 install 清单'
+fi
+m3_rmf_body="$(sed -n '/^registry_modules_for() {/,/^}/p' "$REAL_DEPLOY/lib/registry.sh")"
+if printf '%s' "$m3_rmf_body" | grep -q -- '--all'; then
+    fail 'R-46 registry_modules_for 出现 --all 分支（冻结签名被破坏）'
+else
+    pass 'R-46 registry_modules_for 无 --all 分支'
+fi
+if printf '%s' "$m3_rmf_body" | grep -Fq '$# -ne 1'; then
+    pass 'R-46 registry_modules_for 校验参数个数为 1'
+else
+    fail 'R-46 registry_modules_for 缺少 $# 参数个数校验'
+fi
+r_run "$REAL_DEPLOY" 'registry_modules_for'
+r_rc 'R-46 registry_modules_for（无参数）→ 2' 2
+r_run "$REAL_DEPLOY" 'registry_modules_for install verify'
+r_rc 'R-46 registry_modules_for（两参数）→ 2' 2
+
+# R-47：注册表损坏时域帮助仍可用（证明 domain_usage 未读注册表）
+M3R47="$WORK/m3-help-broken"
+r_make_copy "$M3R47"
+write_registry_fixture "$M3R47" 'exporter|modules/exporter-framework|exporter|-|-|list' >/dev/null
+t_run "$M3R47" - '' monitor --help
+t_expect_rc 'R-47 损坏注册表下 monitor --help → 0' 0
+t_out_has 'R-47 仍打印域帮助' 'platform-ctl.sh monitor <'
+t_out_lacks 'R-47 不含 registry rc=' 'registry rc='
+t_run "$M3R47" - '' config --help
+t_expect_rc 'R-47 损坏注册表下 config --help → 0' 0
+t_out_has 'R-47 config 帮助列出 render' 'render'
+
+# R-48/R-49：域级行置 enabled 后仍不入模块清单；展示一律走 registry_units
+M3R48="$WORK/m3-domain-enabled"
+r_make_copy "$M3R48"
+mkdir -p -- "$M3R48/modules/config" "$M3R48/modules/ops"
+write_registry_fixture "$M3R48" \
+    "$R_ROW_EXPORTER" "$R_ROW_REDIS" \
+    'config|modules/config|config|-|-|render,plan,apply|enabled' \
+    'ops|modules/ops|ops|-|-|backup,restore,verify|enabled' \
+    'monitor|modules/monitor|monitor|-|-|list|reserved' >/dev/null
+r_run "$M3R48" 'registry_modules_for verify'
+r_rc 'R-48 registry_modules_for verify → 0' 0
+if printf '%s' "$R_OUT" | grep -q 'config\|ops'; then
+    fail "R-48 域级能力混入模块清单：$R_OUT"
+else
+    pass 'R-48 域级能力（config/ops）不入 verify 清单'
+fi
+r_run "$M3R48" 'registry_modules_for restore'
+if [[ -z "$R_OUT" ]]; then
+    pass 'R-48 ops restore 仍不产生任何可安装模块'
+else
+    fail "R-48 ops restore 输出了模块行：$R_OUT"
+fi
+r_run "$M3R48" 'registry_units'
+r_out_has 'R-49 registry_units 列出 config 域级行' 'modules/config'
+r_out_has 'R-49 registry_units 列出 ops 域级行' 'modules/ops'
+r_out_has 'R-49 registry_units 列出 reserved 行' 'reserved'
+m3_all_hits="$(grep -c -- '--all' "$REAL_DEPLOY/lib/registry.sh" || true)"
+if [[ "${m3_all_hits:-0}" -eq 0 ]]; then
+    pass 'R-49 registry.sh 全文无 --all（完整展示只走 registry_units）'
+else
+    fail "R-49 registry.sh 出现 --all（${m3_all_hits} 处）"
+fi
+
+# R-50：list 不接受组件参数（仅新域严格；exporter 的忽略行为见 R-43）
+t_run "$REAL_DEPLOY" - '' monitor list stack
+t_expect_rc 'R-50 monitor list stack → 1' 1
+t_out_has 'R-50 提示 list 不接受组件参数' 'list 不接受组件参数'
+t_run "$REAL_DEPLOY" - '' gateway list edge
+t_expect_rc 'R-50 gateway list edge → 1' 1
+t_out_has 'R-50 gateway 同样拒绝组件参数' 'list 不接受组件参数'
 
 # ===========================================================================
 # R-33：systemd Adapter（9 函数）+ 调用方谓词（M2-3 批 1）
