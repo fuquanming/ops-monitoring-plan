@@ -881,8 +881,18 @@ t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
 WORKROOT_CANON="$1"
-workroot_lock || exit 90
-PHASE2_TEST_WORKROOT="$1" bash "$SCRIPT_DIR/test-tar-safety.sh" >/dev/null 2>&1; a=$?
+# 取锁失败时必须留下原因（否则 stdout 为空，断言只剩「缺 a=0」无法定位）
+workroot_lock || { printf "lockrc=%s R=[%s]\n" "$?" "$1"; exit 90; }
+# 嵌套运行输出必须落盘再取失败行：本组曾被 PATH 中的 id 桩误判成 a=1，
+# 当时把输出丢给 /dev/null，排查只能靠猜；现在失败即回显嵌套 [FAIL] 行。
+# 日志写在本次独占的工作根内（不写 TMPDIR：那里按 §10 S-04 本就不可信，
+# 且 A42 只校验 $R 下有无 .tar-test.*，多一个自有日志不影响断言）。
+a_log="$1/.a42-nested.log"
+PHASE2_TEST_WORKROOT="$1" bash "$SCRIPT_DIR/test-tar-safety.sh" >"$a_log" 2>&1; a=$?
+if [[ $a -ne 0 ]]; then
+  printf "嵌套a=rc%s 失败行=[%s]\n" "$a" "$(grep -F "[FAIL]" "$a_log" | tr "\n" " " | cut -c1-400)"
+fi
+rm -f "$a_log"
 if [[ -d "$1/.phase2-test-lock" ]]; then lk=yes; else lk=no; fi
 PHASE2_TEST_WORKROOT="$1" bash -c "unset PHASE2_TEST_LOCK_PID; exec bash \"$SCRIPT_DIR/test-tar-safety.sh\"" >/dev/null 2>&1; b=$?
 if ls -d "$1"/.tar-test.* >/dev/null 2>&1; then res=yes; else res=no; fi

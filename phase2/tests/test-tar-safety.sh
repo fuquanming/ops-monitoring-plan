@@ -17,40 +17,90 @@ pass() { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL+1)); printf '  [FAIL] %s\n' "$*" >&2; }
 skip() { SKIP=$((SKIP+1)); printf '  [SKIP] %s\n' "$*"; }
 
-# 设备节点能力探针：<能创建> 与 <能删除> 必须同时成立。
+# 临时父目录信任判定：<候选父目录>，可信则打印其物理路径（pwd -P）并返回 0。
+#   mktemp -d 只保证「名字唯一 + 新目录私有」，它不保证**父目录**可信：若父目录
+#   别人可写又无 sticky 位，别人能在我们 mkdir 之后把该目录改名并放一个符号链接，
+#   后续 mknod/rm 就会顺着链接落到别处（root 下尤其危险）。故必须先验父目录：
+#     1) 必须已存在且不是符号链接（用 pwd -P 取物理路径后再判一次）；
+#     2) 属于自己且组/其他人不可写 → 私有目录，可信；
+#     3) 不带 sticky 位判否；带 sticky 位的共享临时目录（/tmp、/var/tmp 的 1xxx）
+#        才可信——这是 POSIX 对"多用户共享可写目录"的唯一正确姿势；
+#     4) 拿不到属主/权限（stat 不可用）一律判否，fail-closed；
+#     5) 属主判定只能用 bash 内建（`[[ -O ]]` / `$EUID`），不得调 `id`：本组可能被
+#        platform-safety 等套件嵌套调用，而它们会把测试桩目录前置到 PATH，那里的
+#        `id` 桩对 `-u` 直接 `exit 1` 且无输出（桩只模拟 redis 用户存在性），
+#        一旦用 `$(id -u)` 比较属主就会恒不相等、把可信父目录误判为不可信
+#        （2026-12-31 全量复跑 a=1 的真实成因）。mode 仍用 stat：bash 无等价内建。
+_device_probe_base() {
+    local base="${1:-}" real owner mode
+    [[ -n "$base" && -d "$base" ]] || return 1
+    [[ -L "$base" ]] && return 1
+    real="$(cd -P -- "$base" 2>/dev/null && pwd -P)" || return 1
+    [[ -n "$real" && -d "$real" && ! -L "$real" ]] || return 1
+    owner="$(stat -c '%u' "$real" 2>/dev/null || stat -f '%u' "$real" 2>/dev/null)"
+    mode="$(stat -c '%a' "$real" 2>/dev/null || stat -f '%Lp' "$real" 2>/dev/null)"
+    [[ -n "$owner" && -n "$mode" ]] || return 1
+    if [[ "$owner" == "${EUID:-}" ]] && [[ -O "$real" ]]; then
+        case "$mode" in
+            *[2367]) : ;;                        # 组/其他人可写 → 不能仅凭属主放行
+            *) printf '%s\n' "$real"; return 0 ;;
+        esac
+    fi
+    case "$mode" in
+        1[0-7][0-7][0-7]) printf '%s\n' "$real"; return 0 ;;   # 共享临时目录：必须有 sticky
+    esac
+    return 1
+}
+
+# 设备节点能力探针：<能创建>、<能删除>、<清理干净> 三者必须同时成立。
 #   为什么不能只看 mknod 返回值：MSYS 下 mknod 返回 0，实际生成的是带只读属性的
 #   `chardev.lnk`，`rm`/`rmdir` 一律 Operation not permitted。这种节点一旦落在
 #   测试工作根里，本组必然以 rc=20 退出并遗留 `.tar-test.*`，还会连带让
 #   platform-safety 的 A42（依赖本组 rc=0 与「无残留工作区」）失败。
 #   安全约束（固定路径会带来复用/符号链接跟随/root 误删风险，故全部禁止）：
-#     1) 只认本进程新建的唯一目录：mktemp -d + umask 077，不复用任何已存在路径；
-#     2) 不 -L 跟随、不清理他人内容，只删自己创建的 node 与自己创建的目录；
-#     3) MSYS/CYGWIN 直接判否，连节点都不创建（该平台 mknod 语义即 .lnk 模拟，
+#     1) 父目录先过 `_device_probe_base` 信任判定，不可信直接判否，不静默降级；
+#     2) 只认本进程新建的唯一目录：mktemp -d + umask 077，建后复核非链接/属主/权限；
+#     3) 不 -L 跟随、不清理他人内容，只删自己创建的 node 与自己创建的目录；
+#     4) MSYS/CYGWIN 直接判否，连节点都不创建（该平台 mknod 语义即 .lnk 模拟，
 #        判否是确定结论，不需要用一次"造了再删不掉"去证明）；
-#     4) 探针目录落 OS 临时目录而非工作根：判否时不会污染工作根，也不会让本组 rc≠0。
+#     5) 清理必须闭环：节点残留或 rmdir 失败一律把探针判为失败并打印绝对路径，
+#        绝不因为"想让测试全绿"而吞掉清理失败。
 #   已知限制：探针与真正夹具不在同一文件系统。本组的退出清理本身就要求 `rm` 在
 #   工作根可用，探针只用来判定"这台机器的 mknod 语义是否可清理"；两者结论一致时
 #   用例才执行，见设计文档 §8.1。
 device_node_usable() {
-    local old_umask dir node rc=1
+    local old_umask base dir node rc=1
     case "$(uname -s 2>/dev/null || printf 'unknown')" in
         MSYS*|MINGW*|CYGWIN*) return 1 ;;
     esac
+    base="$(_device_probe_base "${TMPDIR:-/tmp}")" || return 1
     old_umask="$(umask)"
     umask 077
-    dir="$(mktemp -d "${TMPDIR:-/tmp}/.phase2-tar-devprobe.XXXXXX" 2>/dev/null)"
-    if [[ -z "$dir" || ! -d "$dir" ]]; then
+    dir="$(mktemp -d "$base/.phase2-tar-devprobe.XXXXXX" 2>/dev/null)"
+    if [[ -z "$dir" || ! -d "$dir" || -L "$dir" ]]; then
+        [[ -n "$dir" ]] && printf '[提示] 设备探针目录不可信（可能是链接或被替换）：%s\n' "$dir" >&2
+        umask "$old_umask"
+        return 1
+    fi
+    if [[ ! -O "$dir" ]]; then
+        printf '[提示] 设备探针目录属主不是当前用户：%s\n' "$dir" >&2
         umask "$old_umask"
         return 1
     fi
     node="$dir/chardev"
-    if mknod "$node" c 1 3 2>/dev/null && rm -f "$node" 2>/dev/null; then
+    if mknod "$node" c 1 3 2>/dev/null \
+        && rm -f "$node" 2>/dev/null \
+        && [[ ! -e "$node" && ! -L "$node" ]]; then
         rc=0
     fi
     if [[ -e "$node" || -L "$node" ]]; then
-        printf '[提示] 设备节点探针残留（本机 mknod 产物不可删除）：%s\n' "$node" >&2
+        printf '[提示] 设备节点探针残留（不可删除，探针判失败）：%s\n' "$node" >&2
+        rc=1
     fi
-    rmdir "$dir" 2>/dev/null || true
+    if ! rmdir "$dir" 2>/dev/null; then
+        printf '[提示] 设备探针目录未能删除（残留，探针判失败）：%s\n' "$dir" >&2
+        rc=1
+    fi
     umask "$old_umask"
     return "$rc"
 }
@@ -182,6 +232,57 @@ if ln "$SRC/redis_exporter-v1/LICENSE" "$SRC/hardlic" 2>/dev/null; then
     rm -f "$SRC/hardlic"
 else
     skip "当前环境不支持硬链接（ln 失败），hardlink 成员拒绝未在本地验证；目标 Linux 必须执行"
+fi
+
+# 9a) TMPDIR 信任边界（S-04）：私有目录放行，组/其他人可写且无 sticky 的判否
+PROBE_TRUSTED="$TMP/probe-trusted"
+PROBE_UNTRUSTED="$TMP/probe-untrusted"
+mkdir -p "$PROBE_TRUSTED" "$PROBE_UNTRUSTED"
+chmod 700 "$PROBE_TRUSTED" 2>/dev/null || true
+chmod 777 "$PROBE_UNTRUSTED" 2>/dev/null || true
+if _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1; then
+    pass "设备探针放行属主私有临时目录（0700）"
+else
+    fail "设备探针误拒属主私有临时目录（0700）：$PROBE_TRUSTED"
+fi
+# 负例只在「本平台 stat 能如实反映 chmod」时才有意义（MSYS 一律报 755）
+if [[ "$(stat -c '%a' "$PROBE_TRUSTED" 2>/dev/null || stat -f '%Lp' "$PROBE_TRUSTED" 2>/dev/null)" == "700" ]]; then
+    if _device_probe_base "$PROBE_UNTRUSTED" >/dev/null 2>&1; then
+        fail "设备探针放行了不可信父目录（组/其他人可写、无 sticky）：$PROBE_UNTRUSTED"
+    else
+        pass "设备探针拒绝不可信父目录（组/其他人可写、无 sticky）"
+    fi
+else
+    skip "本平台 stat 不反映 chmod 权限位（MSYS 恒报 755），父目录可写性负例未本地验证；目标 Linux 必须执行"
+fi
+
+# 9c) PATH 污染免疫（回归）：套件把测试桩目录前置到 PATH，其中 id 桩对 -u 无输出；
+#     属主判定若走 `$(id -u)` 就会恒不相等、把可信父目录误判为不可信（a=1 的成因）
+BROKEN_BIN="$TMP/broken-bin"
+mkdir -p "$BROKEN_BIN"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$BROKEN_BIN/id"
+chmod +x "$BROKEN_BIN/id" 2>/dev/null || true
+if ( PATH="$BROKEN_BIN:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
+    pass "设备探针不受 PATH 中 id 桩影响（属主判定走 bash 内建）"
+else
+    fail "设备探针受 PATH 中 id 桩影响（属主判定仍依赖外部 id）：$PROBE_TRUSTED"
+fi
+
+# 9b) 探针并发隔离（S-06）：两实例并行，结论必须一致且都不留目录
+PROBE_PAR="$TMP/probe-parallel.txt"
+: > "$PROBE_PAR"
+( device_node_usable; printf 'a=%s\n' "$?" >> "$PROBE_PAR" ) &
+probe_pid_a=$!
+( device_node_usable; printf 'b=%s\n' "$?" >> "$PROBE_PAR" ) &
+probe_pid_b=$!
+wait "$probe_pid_a" "$probe_pid_b" 2>/dev/null || true
+probe_a="$(sed -n 's/^a=//p' "$PROBE_PAR" | head -1)"
+probe_b="$(sed -n 's/^b=//p' "$PROBE_PAR" | head -1)"
+probe_left="$(ls -d "${TMPDIR:-/tmp}"/.phase2-tar-devprobe.* 2>/dev/null | head -3 | tr '\n' ' ')"
+if [[ -n "$probe_a" && "$probe_a" == "$probe_b" && -z "$probe_left" ]]; then
+    pass "设备探针并发两实例结论一致（rc=$probe_a）且无目录残留"
+else
+    fail "设备探针并发异常：a=${probe_a:-空} b=${probe_b:-空} 残留=[${probe_left}]"
 fi
 
 # 9) 设备特殊文件（需要特权/内核支持；无权限或节点不可删除则显式 SKIP）
