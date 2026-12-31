@@ -27,34 +27,63 @@ skip() { SKIP=$((SKIP+1)); printf '  [SKIP] %s\n' "$*"; }
 #     B) 属主不是自己：仅当「带 sticky 位 且 属主是 root(0)」才可信。
 #        sticky 只挡"非属主改别人的条目"，目录属主本人仍可改名/替换，
 #        所以任何非 root 拥有的 1xxx 目录都不算可信临时目录（旧实现整类放行）。
-#     C) 权限串非 3/4 位八进制、属主为空 → 判否（fail-closed）。
-_device_probe_perm_ok() {
-    local owner="${1:-}" mode="${2:-}" perm g o
-    [[ -n "$owner" ]] || return 1
+#     C) 属主为空、权限串不是 3 位或 4 位**纯八进制** → 判否（fail-closed）。
+#        旧实现只校验末三位，`8700`/`x700` 这类首位非法的串会被当成 `700` 放行
+#        （审计 A-04），现在整串先过 `^[0-7]{3}$` / `^[0-7]{4}$` 再取末三位。
+_device_probe_parse_mode() {
+    # 内部辅助：校验权限串，把「末三位」与「sticky 位」写进 _DP_PERM / _DP_STICKY。
+    #   只在同进程内紧邻调用（不进子 shell、不跨调用方读），调用方必须先判返回值。
+    local mode="${1:-}"
+    _DP_PERM=""
+    _DP_STICKY=0
     case "${#mode}" in
-        3) perm="$mode" ;;
-        4) perm="${mode:1:3}" ;;
+        3) [[ "$mode" =~ ^[0-7]{3}$ ]] || return 1
+           _DP_PERM="$mode" ;;
+        4) [[ "$mode" =~ ^[0-7]{4}$ ]] || return 1
+           _DP_PERM="${mode:1:3}"
+           case "${mode:0:1}" in
+               1|3|5|7) _DP_STICKY=1 ;;                  # sticky = 八进制 1000
+           esac ;;
         *) return 1 ;;
     esac
-    [[ "$perm" =~ ^[0-7]{3}$ ]] || return 1
+    return 0
+}
+
+_device_probe_perm_ok() {
+    local owner="${1:-}" mode="${2:-}"
+    [[ -n "$owner" ]] || return 1
+    _device_probe_parse_mode "$mode" || return 1
     if [[ "$owner" == "${EUID:-}" ]]; then
-        if [[ ${#mode} -eq 4 ]]; then
-            case "${mode:0:1}" in
-                1|3|5|7) return 0 ;;              # 自己的 sticky 目录：他人改不动我的条目
-            esac
-        fi
-        g="${perm:1:1}"
-        o="${perm:2:1}"
-        case "$g" in [2367]) return 1 ;; esac     # 组可写 → 不可信
-        case "$o" in [2367]) return 1 ;; esac     # 其他人可写 → 不可信
+        (( _DP_STICKY )) && return 0                  # 自己的 sticky 目录：他人改不动我的条目
+        case "${_DP_PERM:1:1}" in [2367]) return 1 ;; esac   # 组可写 → 不可信
+        case "${_DP_PERM:2:1}" in [2367]) return 1 ;; esac   # 其他人可写 → 不可信
         return 0
     fi
-    if [[ ${#mode} -eq 4 ]]; then
-        case "${mode:0:1}" in
-            1|3|5|7) [[ "$owner" == 0 ]] && return 0 ;;   # sticky 且 root 拥有
-        esac
-    fi
+    (( _DP_STICKY )) && [[ "$owner" == 0 ]] && return 0      # sticky 且 root 拥有
     return 1
+}
+
+# 祖先目录信任判定（纯函数，审计 A-01）：<属主 uid> <权限串>
+#   「最终目录可信」不等于「通往它的路径可信」：一个 0700 的目录完全可能挂在他
+#   可写的祖先下面，那个祖先的属主仍能把我们那一级目录改名换掉。祖先的判定口径
+#   与最终目录不同——祖先只需要「除我和 root 之外没人能改这一级的条目」：
+#     A) 属主是自己 → 复用 `_device_probe_perm_ok`（组/其他人不可写，或 sticky）。
+#     B) 属主是 root → 带 sticky（/tmp 形态），或 组/其他人不可写（/ 0755 形态）
+#        → 可信；root 本就在威胁模型之外（它能改任何路径，挡它没有意义）。
+#     C) 其他属主 → 一律不可信：那个属主本人就能改名/替换我们那一级条目。
+_device_probe_ancestor_ok() {
+    local owner="${1:-}" mode="${2:-}"
+    [[ -n "$owner" ]] || return 1
+    _device_probe_parse_mode "$mode" || return 1
+    if [[ "$owner" == "${EUID:-}" ]]; then
+        _device_probe_perm_ok "$owner" "$mode"
+        return $?
+    fi
+    [[ "$owner" == 0 ]] || return 1
+    (( _DP_STICKY )) && return 0
+    case "${_DP_PERM:1:1}" in [2367]) return 1 ;; esac
+    case "${_DP_PERM:2:1}" in [2367]) return 1 ;; esac
+    return 0
 }
 
 # 临时父目录信任判定：<候选父目录>，可信则打印其物理路径（pwd -P）并返回 0。
@@ -64,13 +93,16 @@ _device_probe_perm_ok() {
 #     1) 必须已存在且不是符号链接（用 pwd -P 取物理路径后再判一次）；
 #     2) 属主/权限交给 `_device_probe_perm_ok` 判（S-11 组位、S-12 sticky 属主）；
 #     3) 属主是自己时再加一道 `[[ -O ]]`（euid 由内核给，不吃 stat 桩的答案），
-#        两道同时成立才放行，任一说"不是我的"就判否；
+#        两道同时成立才放行；反向也判：`[[ -O ]]` 说是我、stat 说不是我 → 矛盾，
+#        一律判否（stat 被桩伪造属主时报的攻击面，审计 A-12/T16）；
 #     4) 拿不到属主/权限（stat 不可用）一律判否，fail-closed；
 #     5) 属主判定只能用 bash 内建（`[[ -O ]]` / `$EUID`），不得调 `id`：本组可能被
 #        platform-safety 等套件嵌套调用，而它们会把测试桩目录前置到 PATH，那里的
 #        `id` 桩对 `-u` 直接 `exit 1` 且无输出（桩只模拟 redis 用户存在性），
 #        一旦用 `$(id -u)` 比较属主就会恒不相等、把可信父目录误判为不可信
 #        （2026-12-31 全量复跑 a=1 的真实成因）。mode 仍用 stat：bash 无等价内建。
+#     6) 再从父目录一路判到 `/`（`_device_probe_chain_ok`）：最终目录可信不代表
+#        路径可信，任一祖先可被他人改条目就判否（审计 A-01）。
 _device_probe_base() {
     local base="${1:-}" real owner mode
     [[ -n "$base" && -d "$base" ]] || return 1
@@ -83,9 +115,36 @@ _device_probe_base() {
     if [[ "$owner" == "${EUID:-}" ]] && [[ ! -O "$real" ]]; then
         return 1
     fi
+    if [[ -O "$real" ]] && [[ "$owner" != "${EUID:-}" ]]; then
+        return 1
+    fi
     _device_probe_perm_ok "$owner" "$mode" || return 1
+    _device_probe_chain_ok "$real" || return 1
     printf '%s\n' "$real"
     return 0
+}
+
+# 祖先链判定：<已规范化的绝对路径>，从它的父目录一路判到 `/`。
+#   不强求逐级 stat 的原子性：bash 没有"基于目录 fd 相对操作"的能力，
+#   这条检查只能缩小窗口、不能消灭窗口（残留风险见设计文档 §10.7）。
+#   但凡是判定不出来的（stat 缺失/无输出、`-O` 与 stat 打架）一律判否。
+_device_probe_chain_ok() {
+    local real="${1:-}" parent owner mode
+    [[ -n "$real" && "$real" == /* ]] || return 1
+    parent="${real%/*}"
+    [[ -z "$parent" ]] && parent="/"
+    while :; do
+        owner="$(stat -c '%u' -- "$parent" 2>/dev/null || stat -f '%u' "$parent" 2>/dev/null)"
+        mode="$(stat -c '%a' -- "$parent" 2>/dev/null || stat -f '%Lp' "$parent" 2>/dev/null)"
+        [[ -n "$owner" && -n "$mode" ]] || return 1
+        if [[ -O "$parent" ]] && [[ "$owner" != "${EUID:-}" ]]; then
+            return 1
+        fi
+        _device_probe_ancestor_ok "$owner" "$mode" || return 1
+        [[ "$parent" == "/" ]] && return 0
+        parent="${parent%/*}"
+        [[ -z "$parent" ]] && parent="/"
+    done
 }
 
 # 设备节点能力探针：<能创建>、<能删除>、<清理干净> 三者必须同时成立。
@@ -94,51 +153,86 @@ _device_probe_base() {
 #   测试工作根里，本组必然以 rc=20 退出并遗留 `.tar-test.*`，还会连带让
 #   platform-safety 的 A42（依赖本组 rc=0 与「无残留工作区」）失败。
 #   安全约束（固定路径会带来复用/符号链接跟随/root 误删风险，故全部禁止）：
-#     1) 父目录先过 `_device_probe_base` 信任判定，不可信直接判否，不静默降级；
-#     2) 只认本进程新建的唯一目录：mktemp -d + umask 077，建后复核非链接/属主/权限；
+#     1) 父目录先过 `_device_probe_base` 信任判定（含祖先链），不可信直接判否，不静默降级；
+#     2) 只认本进程新建的唯一目录：mktemp -d + umask 077，建后复核 真目录/非链接/属主/
+#        实际权限必须是 0700（不能让"umask 077 + mktemp 的期望行为"替代复核，审计 A-03）；
 #     3) 不 -L 跟随、不清理他人内容，只删自己创建的 node 与自己创建的目录；
-#     4) MSYS/CYGWIN 直接判否，连节点都不创建（该平台 mknod 语义即 .lnk 模拟，
-#        判否是确定结论，不需要用一次"造了再删不掉"去证明）；
+#     4) 平台判不出来就不创建节点：`$OSTYPE` 内建 + `uname -s` 白名单双判，MSYS/CYGWIN
+#        直接判否（该平台 mknod 语义即 .lnk 模拟，判否是确定结论，不需要用一次
+#        "造了再删不掉"去证明）；uname 不可用/输出不认识一律判否（审计 A-11）；
 #     5) 清理必须闭环：节点残留或 rmdir 失败一律把探针判为失败并打印绝对路径，
-#        绝不因为"想让测试全绿"而吞掉清理失败。
-#   已知限制：探针与真正夹具不在同一文件系统。本组的退出清理本身就要求 `rm` 在
+#        绝不因为"想让测试全绿"而吞掉清理失败；复核不过的目录无法证明归属，
+#        **不删**，只打印绝对路径交给人工（审计 A-06）；
+#     6) umask 与 INT/TERM/HUP 清理 trap 都在子 shell 内，异常退出不留目录、
+#        也不污染调用方的 umask（审计 A-05）。SIGKILL 无法拦，只能靠残留路径识别。
+#   已知限制：① 探针与真正夹具不在同一文件系统。本组的退出清理本身就要求 `rm` 在
 #   工作根可用，探针只用来判定"这台机器的 mknod 语义是否可清理"；两者结论一致时
-#   用例才执行，见设计文档 §8.1。
+#   用例才执行，见设计文档 §8.1。② 检查与使用之间仍有 TOCTOU 窗口，bash 无目录 fd
+#   相对操作能力，无法消除（审计 A-02），只能靠祖先链 + sticky 收紧，见 §10.7。
 device_node_usable() {
-    local old_umask base dir node rc=1
-    case "$(uname -s 2>/dev/null || printf 'unknown')" in
+    local base plat
+    # 平台判定先用 bash 内建 $OSTYPE（不吃 PATH），再用 uname 交叉确认；
+    # uname 缺失/被桩替换/输出不认识 → 判否（fail-closed，审计 A-11）。
+    case "${OSTYPE:-}" in
+        msys*|cygwin*|mingw*|win32*) return 1 ;;
+    esac
+    plat="$(uname -s 2>/dev/null)" || plat=''
+    case "$plat" in
         MSYS*|MINGW*|CYGWIN*) return 1 ;;
+        Linux|FreeBSD|OpenBSD|NetBSD|Darwin) : ;;
+        *)
+            printf '[提示] 平台不可判定（uname 输出「%s」），不创建设备探针\n' "${plat:-空}" >&2
+            return 1
+            ;;
     esac
     base="$(_device_probe_base "${TMPDIR:-/tmp}")" || return 1
-    old_umask="$(umask)"
-    umask 077
-    dir="$(mktemp -d "$base/.phase2-tar-devprobe.XXXXXX" 2>/dev/null)"
-    if [[ -z "$dir" || ! -d "$dir" || -L "$dir" ]]; then
-        [[ -n "$dir" ]] && printf '[提示] 设备探针目录不可信（可能是链接或被替换）：%s\n' "$dir" >&2
-        umask "$old_umask"
-        return 1
-    fi
-    if [[ ! -O "$dir" ]]; then
-        printf '[提示] 设备探针目录属主不是当前用户：%s\n' "$dir" >&2
-        umask "$old_umask"
-        return 1
-    fi
-    node="$dir/chardev"
-    if mknod "$node" c 1 3 2>/dev/null \
-        && rm -f "$node" 2>/dev/null \
-        && [[ ! -e "$node" && ! -L "$node" ]]; then
-        rc=0
-    fi
-    if [[ -e "$node" || -L "$node" ]]; then
-        printf '[提示] 设备节点探针残留（不可删除，探针判失败）：%s\n' "$node" >&2
+    # 子 shell 执行：umask 变更与信号 trap 都不外泄到调用方（审计 A-05）。
+    (
+        dir=''
+        node=''
         rc=1
-    fi
-    if ! rmdir "$dir" 2>/dev/null; then
-        printf '[提示] 设备探针目录未能删除（残留，探针判失败）：%s\n' "$dir" >&2
-        rc=1
-    fi
-    umask "$old_umask"
-    return "$rc"
+        cleanup_probe() {
+            [[ -n "${node:-}" ]] && rm -f -- "$node" 2>/dev/null
+            [[ -n "${dir:-}" ]] && rmdir -- "$dir" 2>/dev/null
+            dir=''
+        }
+        trap 'cleanup_probe; exit 1' INT TERM HUP
+        umask 077
+        dir="$(mktemp -d "$base/.phase2-tar-devprobe.XXXXXX" 2>/dev/null)" || exit 1
+        # 建后复核：真目录、非链接、属主是自己、权限必须是 0700（A-03）。
+        # 复核不过一律判否；无法证明归属时不删（删错别人的东西更糟），只打绝对路径。
+        if [[ ! -d "$dir" || -L "$dir" ]]; then
+            printf '[提示] 设备探针目录不可信（可能是链接或被替换），未删除，待人工确认：%s\n' "$dir" >&2
+            exit 1
+        fi
+        if [[ ! -O "$dir" ]]; then
+            printf '[提示] 设备探针目录属主不是当前用户，未删除，待人工清理：%s\n' "$dir" >&2
+            exit 1
+        fi
+        dmode="$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%Lp' "$dir" 2>/dev/null)"
+        if [[ "$dmode" != "700" ]]; then
+            printf '[提示] 设备探针目录权限不是 0700（实际「%s」），未删除，待人工清理：%s\n' "${dmode:-空}" "$dir" >&2
+            exit 1
+        fi
+        node="$dir/chardev"
+        if mknod "$node" c 1 3 2>/dev/null \
+            && rm -f -- "$node" 2>/dev/null \
+            && [[ ! -e "$node" && ! -L "$node" ]]; then
+            rc=0
+        fi
+        if [[ -e "$node" || -L "$node" ]]; then
+            printf '[提示] 设备节点探针残留（不可删除，探针判失败）：%s\n' "$node" >&2
+            rc=1
+        fi
+        if rmdir -- "$dir" 2>/dev/null; then
+            dir=''
+        else
+            printf '[提示] 设备探针目录未能删除（残留，探针判失败）：%s\n' "$dir" >&2
+            rc=1
+        fi
+        trap - INT TERM HUP
+        exit "$rc"
+    )
 }
 
 # 取锁 → 建目录 → 装 trap → 登记（顺序不可换：锁早于建区防启动清理互删，trap 早于登记防无人回收）
@@ -150,8 +244,21 @@ TMP="$(mktemp -d "$WR/.tar-test.XXXXXX")" || {
     workroot_unlock
     exit 12
 }
+# 探针夹具根（TMPDIR 下本进程独占的 0700 目录）的退出清理：
+#   只删「名字符合预期 + 仍是我建的目录 + 不是链接」的那一个，其余只告警不删。
+_probe_root_cleanup() {
+    [[ -n "${PROBE_ROOT:-}" && -d "${PROBE_ROOT:-}" ]] || return 0
+    [[ -L "${PROBE_ROOT:-}" ]] && { printf '[告警] 探针根目录已被替换为链接，不自动清理：%s\n' "$PROBE_ROOT" >&2; return 0; }
+    [[ -O "${PROBE_ROOT:-}" ]] || { printf '[告警] 探针根目录属主已变，不自动清理：%s\n' "$PROBE_ROOT" >&2; return 0; }
+    case "${PROBE_ROOT##*/}" in
+        .phase2-probe.*) rm -rf -- "$PROBE_ROOT" 2>/dev/null || true ;;
+        *) printf '[告警] 探针根目录名不符预期，不自动清理：%s\n' "$PROBE_ROOT" >&2 ;;
+    esac
+    return 0
+}
 trap 'trap_rc=$?
       unset -f rm rmdir 2>/dev/null
+      _probe_root_cleanup
       workroot_script_exit "$TMP" "$trap_rc"' EXIT
 owned_dir_register "$TMP" || {
     rc=$?
@@ -270,26 +377,55 @@ else
     skip "当前环境不支持硬链接（ln 失败），hardlink 成员拒绝未在本地验证；目标 Linux 必须执行"
 fi
 
-# 9a) TMPDIR 信任边界（S-04）：私有目录放行，组/其他人可写且无 sticky 的判否
-PROBE_TRUSTED="$TMP/probe-trusted"
-PROBE_UNTRUSTED="$TMP/probe-untrusted"
-mkdir -p "$PROBE_TRUSTED" "$PROBE_UNTRUSTED"
-chmod 700 "$PROBE_TRUSTED" 2>/dev/null || true
-chmod 777 "$PROBE_UNTRUSTED" 2>/dev/null || true
-if _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1; then
-    pass "设备探针放行属主私有临时目录（0700）"
+# ---------------------------------------------------------------------------
+# 9) 探针夹具根：TMPDIR 下本进程独占的 0700 目录
+#    为什么不放工作根：工作根可能挂在组可写的仓库目录下，祖先链会（正确地）判否，
+#    从而让"0700 正例"误报 FAIL。夹具按探针真实使用位置（TMPDIR）构造，
+#    正例才只反映判定逻辑本身；退出清理见 `_probe_root_cleanup`。
+# ---------------------------------------------------------------------------
+_probe_stat_mode() { stat -c '%a' -- "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
+PROBE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/.phase2-probe.XXXXXX" 2>/dev/null)" || PROBE_ROOT=''
+[[ -n "$PROBE_ROOT" ]] && { chmod 700 "$PROBE_ROOT" 2>/dev/null || true; }
+
+# 9a) 父目录信任边界（S-04 + A-01）：私有目录放行；组/其他人可写且无 sticky 的判否；
+#     最终目录 0700 但祖先可写 → 必须判否（"最终目录可信"不等于"路径可信"）
+if [[ -z "$PROBE_ROOT" ]]; then
+    skip "无法在 TMPDIR（${TMPDIR:-/tmp}）下创建探针夹具根：父目录/祖先信任判定未本地验证"
 else
-    fail "设备探针误拒属主私有临时目录（0700）：$PROBE_TRUSTED"
-fi
-# 负例只在「本平台 stat 能如实反映 chmod」时才有意义（MSYS 一律报 755）
-if [[ "$(stat -c '%a' "$PROBE_TRUSTED" 2>/dev/null || stat -f '%Lp' "$PROBE_TRUSTED" 2>/dev/null)" == "700" ]]; then
-    if _device_probe_base "$PROBE_UNTRUSTED" >/dev/null 2>&1; then
-        fail "设备探针放行了不可信父目录（组/其他人可写、无 sticky）：$PROBE_UNTRUSTED"
+    PROBE_TRUSTED="$PROBE_ROOT/trusted"
+    PROBE_UNTRUSTED="$PROBE_ROOT/untrusted"
+    mkdir -p "$PROBE_TRUSTED" "$PROBE_UNTRUSTED"
+    chmod 700 "$PROBE_TRUSTED" 2>/dev/null || true
+    chmod 777 "$PROBE_UNTRUSTED" 2>/dev/null || true
+    if _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1; then
+        pass "设备探针放行属主私有临时目录（0700）"
     else
-        pass "设备探针拒绝不可信父目录（组/其他人可写、无 sticky）"
+        fail "设备探针误拒属主私有临时目录（0700）：$PROBE_TRUSTED"
     fi
-else
-    skip "本平台 stat 不反映 chmod 权限位（MSYS 恒报 755），父目录可写性负例未本地验证；目标 Linux 必须执行"
+    # 负例只在「本平台 stat 能如实反映 chmod」时才有意义（MSYS 一律报 755）
+    if [[ "$(_probe_stat_mode "$PROBE_TRUSTED")" == "700" ]]; then
+        if _device_probe_base "$PROBE_UNTRUSTED" >/dev/null 2>&1; then
+            fail "设备探针放行了不可信父目录（组/其他人可写、无 sticky）：$PROBE_UNTRUSTED"
+        else
+            pass "设备探针拒绝不可信父目录（组/其他人可写、无 sticky）"
+        fi
+        PROBE_OPEN="$PROBE_ROOT/open-ancestor"
+        PROBE_DEEP="$PROBE_OPEN/private"
+        mkdir -p "$PROBE_DEEP"
+        chmod 700 "$PROBE_DEEP" 2>/dev/null || true
+        chmod 777 "$PROBE_OPEN" 2>/dev/null || true
+        if [[ "$(_probe_stat_mode "$PROBE_OPEN")" == "777" && "$(_probe_stat_mode "$PROBE_DEEP")" == "700" ]]; then
+            if _device_probe_base "$PROBE_DEEP" >/dev/null 2>&1; then
+                fail "设备探针放行了祖先可写（0777、无 sticky）的 0700 目录：$PROBE_DEEP"
+            else
+                pass "设备探针拒绝祖先可写（0777、无 sticky）的 0700 目录（A-01）"
+            fi
+        else
+            skip "祖先 0777 未能生效（chmod/stat 不复现）：A-01 负例未本地验证；目标 Linux 必须执行"
+        fi
+    else
+        skip "本平台 stat 不反映 chmod 权限位（MSYS 恒报 755），父目录可写性负例未本地验证；目标 Linux 必须执行"
+    fi
 fi
 
 # 9b) 权限判定表（S-11 组写位 / S-12 sticky 属主）：逐行喂属主与权限串，纯函数判定，
@@ -316,112 +452,223 @@ perm_case deny  1001 700  "S-12-C2 他人 0700 判否"
 perm_case deny  ""   755  "属主为空判否（fail-closed）"
 perm_case deny  "$ME" 75   "权限串位数不足判否"
 perm_case deny  "$ME" 9999 "权限串非八进制判否"
+# A-04：四位串必须**整串**是八进制，不能只验末三位
+perm_case allow "$ME" 0700 "A-04 四位 0700 按实际属主放行"
+perm_case deny  "$ME" 8700 "A-04 四位首位非八进制 8700 判否"
+perm_case deny  "$ME" x700 "A-04 四位首位非数字 x700 判否"
+perm_case deny  "$ME" 00700 "五位串判否"
+# 祖先链判定（A-01）：祖先只需「除我和 root 外没人能改这一级条目」
+anc_case() {    # <allow|deny> <属主 uid> <权限串> <说明>
+    local want="$1" owner="$2" mode="$3" what="$4" got
+    if _device_probe_ancestor_ok "$owner" "$mode"; then got=allow; else got=deny; fi
+    if [[ "$got" == "$want" ]]; then pass "祖先判定 $what"; else fail "祖先判定 $what（期望 $want，实际 $got）"; fi
+}
+anc_case allow 0     755  "root 0755 祖先放行（/ 形态）"
+anc_case allow 0     1777 "root 1777 祖先放行（/tmp 形态）"
+anc_case deny  0     777  "root 0777 无 sticky 祖先判否（谁都能换条目）"
+anc_case deny  1001  755  "他人 0755 祖先判否（属主本人能换条目）"
+anc_case allow "$ME" 700  "自己 0700 祖先放行"
+anc_case deny  "$ME" 770  "自己 0770 祖先判否（组可写）"
+anc_case deny  ""    755  "祖先属主为空判否（fail-closed）"
 
 # 9c) 实机权限判定：真实 chmod 后调 _device_probe_base（只有 stat 如实反映权限时才有意义）
+#     A-07：先确认 chmod 真的生效（读回 stat）再断言判定结论；读不回就 SKIP 并写明，
+#     否则"chmod 没生效、目录仍是 0755 也被判否"会让用例在没测到 sticky 的情况下通过。
 _posix_mode_effective() {
     local d m
     d="$(mktemp -d "$TMP/modecheck.XXXXXX")" || return 1
     chmod 700 "$d" 2>/dev/null || { rmdir "$d" 2>/dev/null; return 1; }
-    m="$(stat -c '%a' "$d" 2>/dev/null || stat -f '%Lp' "$d" 2>/dev/null)"
+    m="$(_probe_stat_mode "$d")"
     rmdir "$d" 2>/dev/null || true
     [[ "$m" == 700 ]]
 }
-D_REAL="$TMP/real-perm"
-mkdir -p "$D_REAL/own770" "$D_REAL/own777" "$D_REAL/own1755"
-chmod 770 "$D_REAL/own770" 2>/dev/null || true
-chmod 777 "$D_REAL/own777" 2>/dev/null || true
-chmod 1755 "$D_REAL/own1755" 2>/dev/null || true
-if _posix_mode_effective; then
-    if _device_probe_base "$D_REAL/own770" >/dev/null 2>&1; then
-        fail "S-11-B 实机：自己拥有的 0770 目录被判可信（组可写必须判否）"
-    else
-        pass "S-11-B 实机：自己拥有的 0770 目录判否（组可写）"
-    fi
-    if _device_probe_base "$D_REAL/own777" >/dev/null 2>&1; then
-        fail "S-11-C 实机：自己拥有的 0777 目录被判可信（其他人可写必须判否）"
-    else
-        pass "S-11-C 实机：自己拥有的 0777 目录判否（其他人可写）"
-    fi
-    if _device_probe_base "$D_REAL/own1755" >/dev/null 2>&1; then
-        pass "S-11-A4 实机：自己拥有的 1755 放行（sticky）"
-    else
-        fail "S-11-A4 实机：自己拥有的 1755 被误拒"
-    fi
+if [[ -z "$PROBE_ROOT" ]]; then
+    skip "探针夹具根不可用：实机 chmod/chown 权限判定未本地验证"
 else
-    skip "本平台 stat 不反映 chmod（MSYS 恒报 755）：0770/0777/1755 实机负例未本地验证；目标 Linux 必须执行"
-fi
-# S-12 实机：非 root 拥有者做 sticky 目录 → 判否；root 拥有 → 放行（需 root 才能 chown）
-if [[ "$ME" == 0 ]] && _posix_mode_effective; then
-    mkdir -p "$D_REAL/root1777" "$D_REAL/other1777"
-    chmod 1777 "$D_REAL/root1777" 2>/dev/null || true
-    chmod 1777 "$D_REAL/other1777" 2>/dev/null || true
-    if _device_probe_base "$D_REAL/root1777" >/dev/null 2>&1; then
-        pass "S-12-A 实机：root 拥有的 1777 放行"
-    else
-        fail "S-12-A 实机：root 拥有的 1777 被误拒"
-    fi
-    if chown 65534:65534 "$D_REAL/other1777" 2>/dev/null; then
-        if _device_probe_base "$D_REAL/other1777" >/dev/null 2>&1; then
-            fail "S-12-B 实机：非 root 拥有的 1777 被判可信（必须判否）"
+    D_REAL="$PROBE_ROOT/real-perm"
+    mkdir -p "$D_REAL/own770" "$D_REAL/own777" "$D_REAL/own1755"
+    chmod 700 "$D_REAL" 2>/dev/null || true     # 祖先必须私有，否则 1755 正例会被祖先链正确判否
+    chmod 770 "$D_REAL/own770" 2>/dev/null || true
+    chmod 777 "$D_REAL/own777" 2>/dev/null || true
+    chmod 1755 "$D_REAL/own1755" 2>/dev/null || true
+    if _posix_mode_effective \
+        && [[ "$(_probe_stat_mode "$D_REAL/own770")" == "770" ]] \
+        && [[ "$(_probe_stat_mode "$D_REAL/own777")" == "777" ]] \
+        && [[ "$(_probe_stat_mode "$D_REAL/own1755")" == "1755" ]]; then
+        if _device_probe_base "$D_REAL/own770" >/dev/null 2>&1; then
+            fail "S-11-B 实机：自己拥有的 0770 目录被判可信（组可写必须判否）"
         else
-            pass "S-12-B 实机：非 root 拥有的 1777 判否"
+            pass "S-11-B 实机：自己拥有的 0770 目录判否（组可写）"
+        fi
+        if _device_probe_base "$D_REAL/own777" >/dev/null 2>&1; then
+            fail "S-11-C 实机：自己拥有的 0777 目录被判可信（其他人可写必须判否）"
+        else
+            pass "S-11-C 实机：自己拥有的 0777 目录判否（其他人可写）"
+        fi
+        if _device_probe_base "$D_REAL/own1755" >/dev/null 2>&1; then
+            pass "S-11-A4 实机：自己拥有的 1755 放行（sticky）"
+        else
+            fail "S-11-A4 实机：自己拥有的 1755 被误拒"
         fi
     else
-        skip "S-12-B 实机：chown 失败（容器/群组受限），非 root 拥有的 1777 负例未验证"
+        skip "本平台 stat 不反映 chmod（或 0770/0777/1755 读回不符）：实机权限负例未本地验证；目标 Linux 必须执行"
     fi
-elif [[ "$ME" != 0 ]]; then
-    skip "S-12 实机：非 root 无法 chown，root/非 root 拥有的 1777 实机用例需在目标 Linux 以 root 执行"
+    # S-12 实机：非 root 拥有者做 sticky 目录 → 判否；root 拥有 → 放行（需 root 才能 chown）
+    # 顺序固定为「先 chown 再 chmod」：chown 可能清掉特殊位，反序会白测
+    if [[ "$ME" == 0 ]] && _posix_mode_effective; then
+        mkdir -p "$D_REAL/root1777" "$D_REAL/other1777"
+        chmod 1777 "$D_REAL/root1777" 2>/dev/null || true
+        chown_other=0
+        chown 65534:65534 "$D_REAL/other1777" 2>/dev/null && chown_other=1
+        [[ $chown_other -eq 1 ]] && chmod 1777 "$D_REAL/other1777" 2>/dev/null
+        if [[ "$(_probe_stat_mode "$D_REAL/root1777")" == "1777" ]]; then
+            if _device_probe_base "$D_REAL/root1777" >/dev/null 2>&1; then
+                pass "S-12-A 实机：root 拥有的 1777 放行"
+            else
+                fail "S-12-A 实机：root 拥有的 1777 被误拒"
+            fi
+        else
+            skip "S-12-A 实机：chmod 1777 未生效（读回「$(_probe_stat_mode "$D_REAL/root1777")」），用例未验证"
+        fi
+        if [[ $chown_other -eq 1 ]]; then
+            if [[ "$(_probe_stat_mode "$D_REAL/other1777")" == "1777" ]] \
+                && [[ "$(stat -c '%u' -- "$D_REAL/other1777" 2>/dev/null)" == "65534" ]]; then
+                if _device_probe_base "$D_REAL/other1777" >/dev/null 2>&1; then
+                    fail "S-12-B 实机：非 root 拥有的 1777 被判可信（必须判否）"
+                else
+                    pass "S-12-B 实机：非 root 拥有的 1777 判否"
+                fi
+            else
+                skip "S-12-B 实机：chown/chmod 未同时生效，非 root 拥有的 1777 负例未验证"
+            fi
+        else
+            skip "S-12-B 实机：chown 失败（容器/群组受限），非 root 拥有的 1777 负例未验证"
+        fi
+    elif [[ "$ME" != 0 ]]; then
+        skip "S-12 实机：非 root 无法 chown，root/非 root 拥有的 1777 实机用例需在目标 Linux 以 root 执行"
+    fi
 fi
 
-# 9d) 判否时零副作用：不可信父目录下不得出现探针目录，原有内容也不得变化
-if _posix_mode_effective && chmod 777 "$D_REAL" 2>/dev/null; then
-    mkdir -p "$D_REAL/guard"
-    : > "$D_REAL/guard/marker"
-    chmod 777 "$D_REAL/guard" 2>/dev/null || true
-    if [[ "$(stat -c '%a' "$D_REAL/guard" 2>/dev/null || stat -f '%Lp' "$D_REAL/guard" 2>/dev/null)" == "777" ]]; then
-        before="$(ls -A "$D_REAL/guard" 2>/dev/null | sort | tr '\n' ' ')"
-        ( TMPDIR="$D_REAL/guard"; device_node_usable ) >/dev/null 2>&1
-        rc=$?
-        after="$(ls -A "$D_REAL/guard" 2>/dev/null | sort | tr '\n' ' ')"
-        if [[ $rc -ne 0 && "$before" == "$after" && -f "$D_REAL/guard/marker" ]]; then
-            pass "不可信 TMPDIR 被判否且零副作用（无探针目录、marker 未变）"
+# 9d) 判否时零副作用：不可信 TMPDIR 下不得出现探针目录，原有内容（含内容本身）不得变化。
+#     A-08：只比较目录项名字不够——把 marker 换成同名不同内容也算"无副作用"；故加 cmp。
+if [[ -z "$PROBE_ROOT" ]]; then
+    skip "探针夹具根不可用：判否零副作用断言未本地验证"
+else
+    GUARD="$PROBE_ROOT/guard777"
+    if _posix_mode_effective; then
+        mkdir -p "$GUARD"
+        printf 'guard-marker-original\n' > "$GUARD/marker"
+        chmod 777 "$GUARD" 2>/dev/null || true
+        if [[ "$(_probe_stat_mode "$GUARD")" == "777" ]]; then
+            before="$(ls -A "$GUARD" 2>/dev/null | sort | tr '\n' ' ')"
+            cp -- "$GUARD/marker" "$TMP/guard-marker.before" 2>/dev/null
+            ( TMPDIR="$GUARD"; device_node_usable ) >/dev/null 2>&1
+            rc=$?
+            after="$(ls -A "$GUARD" 2>/dev/null | sort | tr '\n' ' ')"
+            if [[ $rc -ne 0 && "$before" == "$after" && -f "$GUARD/marker" && ! -L "$GUARD/marker" ]] \
+                && cmp -s -- "$TMP/guard-marker.before" "$GUARD/marker"; then
+                pass "不可信 TMPDIR 被判否且零副作用（无探针目录、marker 名字与内容均未变）"
+            else
+                fail "不可信 TMPDIR 判否后仍有副作用（rc=$rc before=[$before] after=[$after]）"
+            fi
         else
-            fail "不可信 TMPDIR 判否后仍有副作用（rc=$rc before=[$before] after=[$after]）"
+            skip "本平台 chmod 不生效（stat 仍报非 777）：零副作用断言未本地验证"
         fi
     else
-        skip "本平台 chmod 不生效（stat 仍报非 777）：零副作用断言未本地验证"
+        skip "本平台 chmod 不生效：零副作用断言未本地验证"
     fi
-else
-    skip "本平台 chmod 不生效：零副作用断言未本地验证"
 fi
 
-# 9e) PATH 污染免疫（回归）：套件把测试桩目录前置到 PATH，其中 id 桩对 -u 无输出；
-#     属主判定若走 `$(id -u)` 就会恒不相等、把可信父目录误判为不可信（a=1 的成因）
-BROKEN_BIN="$TMP/broken-bin"
-mkdir -p "$BROKEN_BIN"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$BROKEN_BIN/id"
-chmod +x "$BROKEN_BIN/id" 2>/dev/null || true
-if ( PATH="$BROKEN_BIN:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
-    pass "设备探针不受 PATH 中 id 桩影响（属主判定走 bash 内建）"
+# 9e) PATH 污染免疫（回归 + A-11/A-12）：属主判定不得调 id；stat 不可用或伪造属主
+#     时必须 fail-closed（否则 PATH 上的桩就能把他人目录说成 root 所有）；
+#     uname 不可用时不得把未知平台当成"可探针平台"
+if [[ -z "$PROBE_ROOT" ]]; then
+    skip "探针夹具根不可用：PATH 污染免疫断言未本地验证"
 else
-    fail "设备探针受 PATH 中 id 桩影响（属主判定仍依赖外部 id）：$PROBE_TRUSTED"
+    BROKEN_BIN="$TMP/broken-bin"
+    mkdir -p "$BROKEN_BIN"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$BROKEN_BIN/id"
+    chmod +x "$BROKEN_BIN/id" 2>/dev/null || true
+    if ( PATH="$BROKEN_BIN:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
+        pass "设备探针不受 PATH 中 id 桩影响（属主判定走 bash 内建）"
+    else
+        fail "设备探针受 PATH 中 id 桩影响（属主判定仍依赖外部 id）：$PROBE_TRUSTED"
+    fi
+
+    STUB_NOSTAT="$TMP/stub-nostat"
+    mkdir -p "$STUB_NOSTAT"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_NOSTAT/stat"
+    chmod +x "$STUB_NOSTAT/stat" 2>/dev/null || true
+    if ( PATH="$STUB_NOSTAT:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
+        fail "stat 不可用时设备探针仍放行父目录（应 fail-closed）：$PROBE_TRUSTED"
+    else
+        pass "stat 不可用时设备探针 fail-closed"
+    fi
+
+    # stat 谎报「属主 root + 1777」：内核 `[[ -O ]]` 说目录是我的，两说矛盾 → 必须判否
+    STUB_LIE="$TMP/stub-lie"
+    mkdir -p "$STUB_LIE"
+    printf '#!/usr/bin/env bash\ncase "$*" in *%%u*) printf "0\\n" ;; *%%a*) printf "1777\\n" ;; *) printf "0\\n" ;; esac\n' > "$STUB_LIE/stat"
+    chmod +x "$STUB_LIE/stat" 2>/dev/null || true
+    if [[ "$ME" != 0 ]]; then
+        if ( PATH="$STUB_LIE:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
+            fail "stat 谎报属主为 root 时设备探针仍放行（-O 与 stat 的交叉校验失效）"
+        else
+            pass "stat 谎报属主为 root 时判否（-O 与 stat 交叉校验）"
+        fi
+    else
+        skip "以 root 运行时 stat 谎报属主 0 与真实属主不可区分（-O 恒真），该负例需非 root 执行"
+    fi
+
+    STUB_UNAME="$TMP/stub-uname"
+    mkdir -p "$STUB_UNAME"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_UNAME/uname"
+    chmod +x "$STUB_UNAME/uname" 2>/dev/null || true
+    if ( PATH="$STUB_UNAME:$PATH"; TMPDIR="$PROBE_ROOT"; device_node_usable ) >/dev/null 2>&1; then
+        fail "uname 不可用时设备探针仍判可用（应 fail-closed，不得把未知平台当 Linux）"
+    else
+        pass "uname 不可用时设备探针 fail-closed（A-11）"
+    fi
 fi
 
-# 9f) 探针并发隔离（S-06）：两实例并行，结论必须一致且都不留目录
-PROBE_PAR="$TMP/probe-parallel.txt"
-: > "$PROBE_PAR"
-( device_node_usable; printf 'a=%s\n' "$?" >> "$PROBE_PAR" ) &
-probe_pid_a=$!
-( device_node_usable; printf 'b=%s\n' "$?" >> "$PROBE_PAR" ) &
-probe_pid_b=$!
-wait "$probe_pid_a" "$probe_pid_b" 2>/dev/null || true
-probe_a="$(sed -n 's/^a=//p' "$PROBE_PAR" | head -1)"
-probe_b="$(sed -n 's/^b=//p' "$PROBE_PAR" | head -1)"
-probe_left="$(ls -d "${TMPDIR:-/tmp}"/.phase2-tar-devprobe.* 2>/dev/null | head -3 | tr '\n' ' ')"
-if [[ -n "$probe_a" && "$probe_a" == "$probe_b" && -z "$probe_left" ]]; then
-    pass "设备探针并发两实例结论一致（rc=$probe_a）且无目录残留"
+# 9f) 探针并发隔离（S-06 + A-09/A-10）：两实例并行。判定三分：
+#     都成功 + 无新增目录 → PASS；两实例都失败 → SKIP（环境无探针能力，不得记 PASS：
+#     否则"两个都失败且返回码相同"会被误判成并发隔离通过）；一成一败 / 取不到码 → FAIL。
+#     残留只看本夹具根内「并发前后新增」的目录名，可归因到本次并发（A-10）。
+if [[ -z "$PROBE_ROOT" ]]; then
+    skip "探针夹具根不可用：并发隔离断言未本地验证"
 else
-    fail "设备探针并发异常：a=${probe_a:-空} b=${probe_b:-空} 残留=[${probe_left}]"
+    PROBE_PAR="$TMP/probe-parallel.txt"
+    : > "$PROBE_PAR"
+    _probe_dirs_list() {
+        local n
+        for n in "$PROBE_ROOT"/.phase2-tar-devprobe.*; do
+            [[ -e "$n" || -L "$n" ]] || continue
+            printf '%s ' "${n##*/}"
+        done
+    }
+    dirs_before="$(_probe_dirs_list)"
+    ( TMPDIR="$PROBE_ROOT"; device_node_usable; printf 'a=%s\n' "$?" >> "$PROBE_PAR" ) &
+    probe_pid_a=$!
+    ( TMPDIR="$PROBE_ROOT"; device_node_usable; printf 'b=%s\n' "$?" >> "$PROBE_PAR" ) &
+    probe_pid_b=$!
+    wait "$probe_pid_a" "$probe_pid_b" 2>/dev/null || true
+    probe_a="$(sed -n 's/^a=//p' "$PROBE_PAR" | head -1)"
+    probe_b="$(sed -n 's/^b=//p' "$PROBE_PAR" | head -1)"
+    dirs_after="$(_probe_dirs_list)"
+    if [[ -z "$probe_a" || -z "$probe_b" ]]; then
+        fail "设备探针并发未取到返回码：a=${probe_a:-空} b=${probe_b:-空}"
+    elif [[ "$probe_a" == 0 && "$probe_b" == 0 ]]; then
+        if [[ "$dirs_after" == "$dirs_before" ]]; then
+            pass "设备探针并发两实例均成功且无目录残留（前后目录集合一致：[${dirs_after:-无}]）"
+        else
+            fail "设备探针并发成功但残留目录：前=[${dirs_before}] 后=[${dirs_after}]"
+        fi
+    elif [[ "$probe_a" == "$probe_b" ]]; then
+        skip "环境不具备设备探针能力（两实例均 rc=$probe_a，未创建节点），并发隔离未本地验证；目标 Linux 必须执行"
+    else
+        fail "设备探针并发结论不一致：a=$probe_a b=$probe_b"
+    fi
 fi
 
 # 9) 设备特殊文件（需要特权/内核支持；无权限或节点不可删除则显式 SKIP）

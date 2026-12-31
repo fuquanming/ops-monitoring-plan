@@ -1274,10 +1274,27 @@ t2_err_has "A59 清理退出码=20" "清理退出码=20"
 t2_err_has "A59 最终退出码=20" "最终退出码=20"
 t2_err_has "A59 现场=保留" "现场=保留"
 
+# 取「以 ' EXIT 收尾的 trap」的语句块。
+#   旧实现用「从第一个 trap ' 打到 ' EXIT」的 awk 区间：一旦被测脚本里出现**别的**
+#   trap（例如探针子 shell 的 `trap '...' INT TERM HUP`），区间就会从那个信号 trap
+#   开始，把整段探针代码都算成 trap 体（整改 5 第一次就踩了这个假阳性）。
+#   现在改为：定位 `' EXIT` 行，再从该行往前找最近的顶格 `trap '` 行，只取这一段。
+a59_trap_body() {
+    local f="$1" i e=-1 s=-1 line
+    local -a L=()
+    [[ -f "$f" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do L+=("$line"); done < "$f"
+    for i in "${!L[@]}"; do [[ "${L[$i]}" == *"' EXIT" ]] && e=$i; done
+    [[ $e -ge 0 ]] || return 1
+    for (( i=e; i>=0; i-- )); do [[ "${L[$i]}" == "trap '"* ]] && { s=$i; break; }; done
+    [[ $s -ge 0 && $s -lt $e ]] || return 1
+    printf '%s\n' "${L[@]:s:e-s+1}"
+}
+
 a59_static() {
     local f body seg bad=0
     for f in "$SCRIPT_DIR/test-tar-safety.sh" "$SCRIPT_DIR/target-negative-selftest.sh"; do
-        body="$(awk "/trap '/{flag=1} flag{print} /' EXIT/{flag=0}" "$f")"
+        body="$(a59_trap_body "$f")"
         [[ -n "$body" ]] || { bad=1; continue; }
         while IFS= read -r seg; do
             seg="${seg%"${seg##*[![:space:]]}"}"
@@ -1290,6 +1307,11 @@ a59_static() {
                 "trap_rc=\$?"|"rc=\$?") ;;
                 "unset -f rm rmdir 2>/dev/null") ;;
                 workroot_script_exit\ \"\$TMP\"\ \"\$trap_rc\"|workroot_script_exit\ \"\$TMP\"\ \"\$rc\") ;;
+                # 探针夹具根清理（M3-1 整改 5）：允许的唯一扩展点。白名单的意图是
+                # 「trap 体不得吞掉原始退出码、不得塞业务逻辑」，这条仍满足——它排在
+                # `trap_rc=$?` 之后、只删「名字符合 .phase2-probe.* + 属主仍是自己 +
+                # 不是符号链接」三重复核通过的那一个目录，删不了就只告警。
+                _probe_root_cleanup) ;;
                 *) bad=1 ;;
             esac
         done < <(printf '%s\n' "$body" | tr ';' '\n')
