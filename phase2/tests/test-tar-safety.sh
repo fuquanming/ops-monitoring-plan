@@ -17,14 +17,54 @@ pass() { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL+1)); printf '  [FAIL] %s\n' "$*" >&2; }
 skip() { SKIP=$((SKIP+1)); printf '  [SKIP] %s\n' "$*"; }
 
+# 父目录信任**判定**（纯函数，不碰文件系统、不吃 PATH）：<属主 uid> <权限串>
+#   返回 0 = 可信，1 = 不可信。规则（对应 §10 S-11 / S-12 两个 P1）：
+#     A) 属主是自己：**组位与其他人位都不许有写位**（w 位 = 2,3,6,7）。
+#        只查其他人位（旧实现 `*[2367]` 只看最后一位）会把 0770 放行，
+#        而同组用户能在我们 mkdir 之后把它改名换链接。
+#        例外：自己拥有且带 sticky 位（如 root 跑测试时的 /tmp 1777）放行——
+#        sticky 禁止非条目属主改名/删除别人的条目，我们的目录正是自己建的。
+#     B) 属主不是自己：仅当「带 sticky 位 且 属主是 root(0)」才可信。
+#        sticky 只挡"非属主改别人的条目"，目录属主本人仍可改名/替换，
+#        所以任何非 root 拥有的 1xxx 目录都不算可信临时目录（旧实现整类放行）。
+#     C) 权限串非 3/4 位八进制、属主为空 → 判否（fail-closed）。
+_device_probe_perm_ok() {
+    local owner="${1:-}" mode="${2:-}" perm g o
+    [[ -n "$owner" ]] || return 1
+    case "${#mode}" in
+        3) perm="$mode" ;;
+        4) perm="${mode:1:3}" ;;
+        *) return 1 ;;
+    esac
+    [[ "$perm" =~ ^[0-7]{3}$ ]] || return 1
+    if [[ "$owner" == "${EUID:-}" ]]; then
+        if [[ ${#mode} -eq 4 ]]; then
+            case "${mode:0:1}" in
+                1|3|5|7) return 0 ;;              # 自己的 sticky 目录：他人改不动我的条目
+            esac
+        fi
+        g="${perm:1:1}"
+        o="${perm:2:1}"
+        case "$g" in [2367]) return 1 ;; esac     # 组可写 → 不可信
+        case "$o" in [2367]) return 1 ;; esac     # 其他人可写 → 不可信
+        return 0
+    fi
+    if [[ ${#mode} -eq 4 ]]; then
+        case "${mode:0:1}" in
+            1|3|5|7) [[ "$owner" == 0 ]] && return 0 ;;   # sticky 且 root 拥有
+        esac
+    fi
+    return 1
+}
+
 # 临时父目录信任判定：<候选父目录>，可信则打印其物理路径（pwd -P）并返回 0。
 #   mktemp -d 只保证「名字唯一 + 新目录私有」，它不保证**父目录**可信：若父目录
-#   别人可写又无 sticky 位，别人能在我们 mkdir 之后把该目录改名并放一个符号链接，
-#   后续 mknod/rm 就会顺着链接落到别处（root 下尤其危险）。故必须先验父目录：
+#   别人可写，别人能在我们 mkdir 之后把该目录改名并放一个符号链接，后续
+#   mknod/rm 就会顺着链接落到别处（root 下尤其危险）。故必须先验父目录：
 #     1) 必须已存在且不是符号链接（用 pwd -P 取物理路径后再判一次）；
-#     2) 属于自己且组/其他人不可写 → 私有目录，可信；
-#     3) 不带 sticky 位判否；带 sticky 位的共享临时目录（/tmp、/var/tmp 的 1xxx）
-#        才可信——这是 POSIX 对"多用户共享可写目录"的唯一正确姿势；
+#     2) 属主/权限交给 `_device_probe_perm_ok` 判（S-11 组位、S-12 sticky 属主）；
+#     3) 属主是自己时再加一道 `[[ -O ]]`（euid 由内核给，不吃 stat 桩的答案），
+#        两道同时成立才放行，任一说"不是我的"就判否；
 #     4) 拿不到属主/权限（stat 不可用）一律判否，fail-closed；
 #     5) 属主判定只能用 bash 内建（`[[ -O ]]` / `$EUID`），不得调 `id`：本组可能被
 #        platform-safety 等套件嵌套调用，而它们会把测试桩目录前置到 PATH，那里的
@@ -40,16 +80,12 @@ _device_probe_base() {
     owner="$(stat -c '%u' "$real" 2>/dev/null || stat -f '%u' "$real" 2>/dev/null)"
     mode="$(stat -c '%a' "$real" 2>/dev/null || stat -f '%Lp' "$real" 2>/dev/null)"
     [[ -n "$owner" && -n "$mode" ]] || return 1
-    if [[ "$owner" == "${EUID:-}" ]] && [[ -O "$real" ]]; then
-        case "$mode" in
-            *[2367]) : ;;                        # 组/其他人可写 → 不能仅凭属主放行
-            *) printf '%s\n' "$real"; return 0 ;;
-        esac
+    if [[ "$owner" == "${EUID:-}" ]] && [[ ! -O "$real" ]]; then
+        return 1
     fi
-    case "$mode" in
-        1[0-7][0-7][0-7]) printf '%s\n' "$real"; return 0 ;;   # 共享临时目录：必须有 sticky
-    esac
-    return 1
+    _device_probe_perm_ok "$owner" "$mode" || return 1
+    printf '%s\n' "$real"
+    return 0
 }
 
 # 设备节点能力探针：<能创建>、<能删除>、<清理干净> 三者必须同时成立。
@@ -256,7 +292,110 @@ else
     skip "本平台 stat 不反映 chmod 权限位（MSYS 恒报 755），父目录可写性负例未本地验证；目标 Linux 必须执行"
 fi
 
-# 9c) PATH 污染免疫（回归）：套件把测试桩目录前置到 PATH，其中 id 桩对 -u 无输出；
+# 9b) 权限判定表（S-11 组写位 / S-12 sticky 属主）：逐行喂属主与权限串，纯函数判定，
+#     不依赖本机 chmod 是否生效（MSYS 上 chmod 无效，只能在目标 Linux 做实机负例）
+perm_case() {   # <allow|deny> <属主 uid> <权限串> <说明>
+    local want="$1" owner="$2" mode="$3" what="$4" got
+    if _device_probe_perm_ok "$owner" "$mode"; then got=allow; else got=deny; fi
+    if [[ "$got" == "$want" ]]; then pass "权限判定 $what"; else fail "权限判定 $what（期望 $want，实际 $got）"; fi
+}
+ME="${EUID:-}"
+perm_case allow "$ME" 700  "S-11-A 自己 0700 放行"
+perm_case allow "$ME" 755  "S-11-A2 自己 0755 放行"
+perm_case allow "$ME" 750  "S-11-A3 自己 0750 放行"
+perm_case deny  "$ME" 770  "S-11-B 自己 0770 判否（组可写）"
+perm_case deny  "$ME" 777  "S-11-C 自己 0777 判否（其他人可写）"
+perm_case deny  "$ME" 775  "S-11-C2 自己 0775 判否（其他人可写）"
+perm_case deny  "$ME" 2760 "S-11-C3 自己 2760 判否（setgid + 组可写）"
+perm_case allow "$ME" 1755 "S-11-A4 自己 1755 放行（sticky 挡住他人改我的条目）"
+perm_case allow "$ME" 1777 "S-11-A5 自己 1777 放行（root 跑测试时 /tmp 的形态）"
+perm_case allow 0    1777 "S-12-A root 拥有 1777 放行"
+perm_case deny  1001 1777 "S-12-B 他人 1777 判否（sticky 不挡属主本人改名）"
+perm_case deny  1001 755  "S-12-C 他人 0755 判否"
+perm_case deny  1001 700  "S-12-C2 他人 0700 判否"
+perm_case deny  ""   755  "属主为空判否（fail-closed）"
+perm_case deny  "$ME" 75   "权限串位数不足判否"
+perm_case deny  "$ME" 9999 "权限串非八进制判否"
+
+# 9c) 实机权限判定：真实 chmod 后调 _device_probe_base（只有 stat 如实反映权限时才有意义）
+_posix_mode_effective() {
+    local d m
+    d="$(mktemp -d "$TMP/modecheck.XXXXXX")" || return 1
+    chmod 700 "$d" 2>/dev/null || { rmdir "$d" 2>/dev/null; return 1; }
+    m="$(stat -c '%a' "$d" 2>/dev/null || stat -f '%Lp' "$d" 2>/dev/null)"
+    rmdir "$d" 2>/dev/null || true
+    [[ "$m" == 700 ]]
+}
+D_REAL="$TMP/real-perm"
+mkdir -p "$D_REAL/own770" "$D_REAL/own777" "$D_REAL/own1755"
+chmod 770 "$D_REAL/own770" 2>/dev/null || true
+chmod 777 "$D_REAL/own777" 2>/dev/null || true
+chmod 1755 "$D_REAL/own1755" 2>/dev/null || true
+if _posix_mode_effective; then
+    if _device_probe_base "$D_REAL/own770" >/dev/null 2>&1; then
+        fail "S-11-B 实机：自己拥有的 0770 目录被判可信（组可写必须判否）"
+    else
+        pass "S-11-B 实机：自己拥有的 0770 目录判否（组可写）"
+    fi
+    if _device_probe_base "$D_REAL/own777" >/dev/null 2>&1; then
+        fail "S-11-C 实机：自己拥有的 0777 目录被判可信（其他人可写必须判否）"
+    else
+        pass "S-11-C 实机：自己拥有的 0777 目录判否（其他人可写）"
+    fi
+    if _device_probe_base "$D_REAL/own1755" >/dev/null 2>&1; then
+        pass "S-11-A4 实机：自己拥有的 1755 放行（sticky）"
+    else
+        fail "S-11-A4 实机：自己拥有的 1755 被误拒"
+    fi
+else
+    skip "本平台 stat 不反映 chmod（MSYS 恒报 755）：0770/0777/1755 实机负例未本地验证；目标 Linux 必须执行"
+fi
+# S-12 实机：非 root 拥有者做 sticky 目录 → 判否；root 拥有 → 放行（需 root 才能 chown）
+if [[ "$ME" == 0 ]] && _posix_mode_effective; then
+    mkdir -p "$D_REAL/root1777" "$D_REAL/other1777"
+    chmod 1777 "$D_REAL/root1777" 2>/dev/null || true
+    chmod 1777 "$D_REAL/other1777" 2>/dev/null || true
+    if _device_probe_base "$D_REAL/root1777" >/dev/null 2>&1; then
+        pass "S-12-A 实机：root 拥有的 1777 放行"
+    else
+        fail "S-12-A 实机：root 拥有的 1777 被误拒"
+    fi
+    if chown 65534:65534 "$D_REAL/other1777" 2>/dev/null; then
+        if _device_probe_base "$D_REAL/other1777" >/dev/null 2>&1; then
+            fail "S-12-B 实机：非 root 拥有的 1777 被判可信（必须判否）"
+        else
+            pass "S-12-B 实机：非 root 拥有的 1777 判否"
+        fi
+    else
+        skip "S-12-B 实机：chown 失败（容器/群组受限），非 root 拥有的 1777 负例未验证"
+    fi
+elif [[ "$ME" != 0 ]]; then
+    skip "S-12 实机：非 root 无法 chown，root/非 root 拥有的 1777 实机用例需在目标 Linux 以 root 执行"
+fi
+
+# 9d) 判否时零副作用：不可信父目录下不得出现探针目录，原有内容也不得变化
+if _posix_mode_effective && chmod 777 "$D_REAL" 2>/dev/null; then
+    mkdir -p "$D_REAL/guard"
+    : > "$D_REAL/guard/marker"
+    chmod 777 "$D_REAL/guard" 2>/dev/null || true
+    if [[ "$(stat -c '%a' "$D_REAL/guard" 2>/dev/null || stat -f '%Lp' "$D_REAL/guard" 2>/dev/null)" == "777" ]]; then
+        before="$(ls -A "$D_REAL/guard" 2>/dev/null | sort | tr '\n' ' ')"
+        ( TMPDIR="$D_REAL/guard"; device_node_usable ) >/dev/null 2>&1
+        rc=$?
+        after="$(ls -A "$D_REAL/guard" 2>/dev/null | sort | tr '\n' ' ')"
+        if [[ $rc -ne 0 && "$before" == "$after" && -f "$D_REAL/guard/marker" ]]; then
+            pass "不可信 TMPDIR 被判否且零副作用（无探针目录、marker 未变）"
+        else
+            fail "不可信 TMPDIR 判否后仍有副作用（rc=$rc before=[$before] after=[$after]）"
+        fi
+    else
+        skip "本平台 chmod 不生效（stat 仍报非 777）：零副作用断言未本地验证"
+    fi
+else
+    skip "本平台 chmod 不生效：零副作用断言未本地验证"
+fi
+
+# 9e) PATH 污染免疫（回归）：套件把测试桩目录前置到 PATH，其中 id 桩对 -u 无输出；
 #     属主判定若走 `$(id -u)` 就会恒不相等、把可信父目录误判为不可信（a=1 的成因）
 BROKEN_BIN="$TMP/broken-bin"
 mkdir -p "$BROKEN_BIN"
@@ -268,7 +407,7 @@ else
     fail "设备探针受 PATH 中 id 桩影响（属主判定仍依赖外部 id）：$PROBE_TRUSTED"
 fi
 
-# 9b) 探针并发隔离（S-06）：两实例并行，结论必须一致且都不留目录
+# 9f) 探针并发隔离（S-06）：两实例并行，结论必须一致且都不留目录
 PROBE_PAR="$TMP/probe-parallel.txt"
 : > "$PROBE_PAR"
 ( device_node_usable; printf 'a=%s\n' "$?" >> "$PROBE_PAR" ) &
