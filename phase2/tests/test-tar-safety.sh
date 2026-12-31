@@ -22,22 +22,37 @@ skip() { SKIP=$((SKIP+1)); printf '  [SKIP] %s\n' "$*"; }
 #   `chardev.lnk`，`rm`/`rmdir` 一律 Operation not permitted。这种节点一旦落在
 #   测试工作根里，本组必然以 rc=20 退出并遗留 `.tar-test.*`，还会连带让
 #   platform-safety 的 A42（依赖本组 rc=0 与「无残留工作区」）失败。
-#   探针固定落 OS 临时目录（不在工作根内），故最坏情况只是 /tmp 下留一个固定路径。
+#   安全约束（固定路径会带来复用/符号链接跟随/root 误删风险，故全部禁止）：
+#     1) 只认本进程新建的唯一目录：mktemp -d + umask 077，不复用任何已存在路径；
+#     2) 不 -L 跟随、不清理他人内容，只删自己创建的 node 与自己创建的目录；
+#     3) MSYS/CYGWIN 直接判否，连节点都不创建（该平台 mknod 语义即 .lnk 模拟，
+#        判否是确定结论，不需要用一次"造了再删不掉"去证明）；
+#     4) 探针目录落 OS 临时目录而非工作根：判否时不会污染工作根，也不会让本组 rc≠0。
+#   已知限制：探针与真正夹具不在同一文件系统。本组的退出清理本身就要求 `rm` 在
+#   工作根可用，探针只用来判定"这台机器的 mknod 语义是否可清理"；两者结论一致时
+#   用例才执行，见设计文档 §8.1。
 device_node_usable() {
-    local dir="${TMPDIR:-/tmp}/.phase2-tar-devprobe"
-    local node="$dir/chardev"
-    mkdir -p "$dir" 2>/dev/null || return 1
-    rm -f "$node" "$node.lnk" 2>/dev/null || true
-    if ! mknod "$node" c 1 3 2>/dev/null; then
-        rmdir "$dir" 2>/dev/null || true
+    local old_umask dir node rc=1
+    case "$(uname -s 2>/dev/null || printf 'unknown')" in
+        MSYS*|MINGW*|CYGWIN*) return 1 ;;
+    esac
+    old_umask="$(umask)"
+    umask 077
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/.phase2-tar-devprobe.XXXXXX" 2>/dev/null)"
+    if [[ -z "$dir" || ! -d "$dir" ]]; then
+        umask "$old_umask"
         return 1
     fi
-    if rm -f "$node" 2>/dev/null; then
-        rmdir "$dir" 2>/dev/null || true
-        return 0
+    node="$dir/chardev"
+    if mknod "$node" c 1 3 2>/dev/null && rm -f "$node" 2>/dev/null; then
+        rc=0
+    fi
+    if [[ -e "$node" || -L "$node" ]]; then
+        printf '[提示] 设备节点探针残留（本机 mknod 产物不可删除）：%s\n' "$node" >&2
     fi
     rmdir "$dir" 2>/dev/null || true
-    return 1
+    umask "$old_umask"
+    return "$rc"
 }
 
 # 取锁 → 建目录 → 装 trap → 登记（顺序不可换：锁早于建区防启动清理互删，trap 早于登记防无人回收）
