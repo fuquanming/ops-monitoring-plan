@@ -184,13 +184,17 @@ T2_ERR="$WORK/.t2.err"
 T2_OUT=""
 T2_ERRTXT=""
 T2_RC=0
-T2_ROOTS=()
+# 隔离根登记表：必须是文件，不能是数组。调用点形如 R="$(t2_root a2)"，
+# 在命令替换的子 shell 里执行，对数组的追加回不到父 shell——旧实现 T2_ROOTS
+# 恒为空，收尾循环一次都没删过，每跑一遍全量就在 tests/.tmp 漏下 58 个空目录。
+T2_ROOTS_FILE="$WORK/.t2-roots"
+: > "$T2_ROOTS_FILE" 2>/dev/null || true
 export SCRIPT_DIR TESTS_DIR PHASE2_DIR WORKROOT_CANON
 
 t2_root() {
     local R
     R="$(mktemp -d "$WORKROOT_CANON/t2-$1.XXXXXX")" || return 1
-    T2_ROOTS+=("$R")
+    printf '%s\n' "$R" >> "$T2_ROOTS_FILE" 2>/dev/null || true
     printf '%s\n' "$R"
 }
 
@@ -1499,10 +1503,28 @@ t2_err_has "A70 启动清理 [跳过]" "[跳过]"
 t2_run bash -c 'source "$SCRIPT_DIR/lib/workroot.sh"; WORKROOT_CANON="$1"; workroot_pending_prune; grep -Fq -- "B $1/regression.busy" "$1/.phase2-test-pending"; printf "b=%s\n" "$?"' _ "$R"
 t2_out_has "A70 prune 不剔 B 行" "b=0"
 
-# 收尾：只删本节自己创建的隔离根（不动 .evidence 历史）
-for r in ${T2_ROOTS[@]+"${T2_ROOTS[@]}"}; do
-    rm -rf -- "$r" 2>/dev/null || true
-done
+# 收尾：只删本节自己创建的隔离根（不动 .evidence 历史）；删完复核，残留必红
+t2_roots_n=0
+t2_roots_left=0
+if [[ -f "$T2_ROOTS_FILE" ]]; then
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        t2_roots_n=$((t2_roots_n + 1))
+        rm -rf -- "$r" 2>/dev/null
+        if [[ -e "$r" || -L "$r" ]]; then
+            printf '[告警] T2 隔离根删除失败，仍在：%s\n' "$r" >&2
+            t2_roots_left=$((t2_roots_left + 1))
+        fi
+    done < "$T2_ROOTS_FILE"
+fi
+# 守门：登记为空说明登记链路本身塌陷（清理等于没跑），必须变红而不是静默跳过
+if [[ $t2_roots_n -eq 0 ]]; then
+    fail "T2 收尾：隔离根登记为空（登记链路塌陷，收尾实际未清理任何目录）"
+elif [[ $t2_roots_left -ne 0 ]]; then
+    fail "T2 收尾：$t2_roots_left/$t2_roots_n 个隔离根残留（见上方绝对路径）"
+else
+    pass "T2 收尾：$t2_roots_n 个隔离根已全部删除"
+fi
 
 # ===========================================================================
 # 模块注册表（R 段）：加载期 60–65、判定期 70–76、目录一致性

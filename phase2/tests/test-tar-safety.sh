@@ -462,20 +462,69 @@ fi
 #    正例才只反映判定逻辑本身；退出清理见 `_probe_root_cleanup`。
 # ---------------------------------------------------------------------------
 _probe_stat_mode() { stat -c '%a' -- "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
+# 「本机 stat 是否如实反映 chmod」的一次性探测（A-07 的判据，9c/9d 与夹具根读回共用）。
+#   定义提前到夹具根创建之前：夹具根的 0700 读回也要用它区分「读回不是 700」与
+#   「本机 stat 根本反映不了 chmod」（MSYS 恒报 755），否则会把"读不出"误判成"不私密"。
+_posix_mode_effective() {
+    local d m
+    d="$(mktemp -d "$TMP/modecheck.XXXXXX")" || return 1
+    chmod 700 "$d" 2>/dev/null || { rmdir "$d" 2>/dev/null; return 1; }
+    m="$(_probe_stat_mode "$d")"
+    rmdir "$d" 2>/dev/null || true
+    [[ "$m" == 700 ]]
+}
 PROBE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/.phase2-probe.XXXXXX" 2>/dev/null)" || PROBE_ROOT=''
+PROBE_ROOT_TOKEN=''
+PROBE_ROOT_MODE=''
+PROBE_ROOT_0700=''
+PROBE_ROOT_CREATED=0
+PROBE_ABANDON=''
+[[ -n "$PROBE_ROOT" ]] && PROBE_ROOT_CREATED=1
 # 身份标记（审计 A-15）：退出时的递归删除不能只凭「名字像 + 属主是我 + 不是链接」，
 #   再加一条「目录里有我建根时写下的标记，内容等于该根的绝对路径」。标记写不进去
 #   说明这个根不可信，直接放弃使用（此刻目录还是空的，rmdir 就能干净收场）。
-PROBE_ROOT_TOKEN=''
+# 权限读回（审计 修订09 的 P1）：`chmod 700 … || true` 之后不读回，等于假设 chmod 一定
+#   成功；这里按三态处理——读回 700 = 已验证；本机 stat 反映不了 chmod = 不可验证
+#   （记 `unverifiable`，断言走 SKIP，不假装验过）；chmod 确实生效但读回不是 700 =
+#   这个根不私有，直接放弃使用并告警。
 if [[ -n "$PROBE_ROOT" ]]; then
     chmod 700 "$PROBE_ROOT" 2>/dev/null || true
+    PROBE_ROOT_MODE="$(_probe_stat_mode "$PROBE_ROOT")"
+    if [[ "$PROBE_ROOT_MODE" == "700" ]]; then
+        PROBE_ROOT_0700=verified
+    elif _posix_mode_effective; then
+        printf '[告警] 探针夹具根权限读回不是 0700（实际「%s」），放弃使用该根：%s\n' "${PROBE_ROOT_MODE:-空}" "$PROBE_ROOT" >&2
+        rmdir -- "$PROBE_ROOT" 2>/dev/null || printf '[告警] 探针夹具根残留待人工清理：%s\n' "$PROBE_ROOT" >&2
+        PROBE_ABANDON="权限读回不是 0700（实际「${PROBE_ROOT_MODE:-空}」）"
+        PROBE_ROOT=''
+    else
+        PROBE_ROOT_0700=unverifiable
+    fi
+fi
+if [[ -n "$PROBE_ROOT" ]]; then
     PROBE_ROOT_TOKEN="$PROBE_ROOT"
     if ! printf '%s\n' "$PROBE_ROOT_TOKEN" > "$PROBE_ROOT/.phase2-probe-root" 2>/dev/null; then
         printf '[告警] 探针夹具根身份标记写入失败，放弃使用该根：%s\n' "$PROBE_ROOT" >&2
         rmdir -- "$PROBE_ROOT" 2>/dev/null || printf '[告警] 探针夹具根残留待人工清理：%s\n' "$PROBE_ROOT" >&2
+        PROBE_ABANDON='身份标记写入失败'
         PROBE_ROOT=''
         PROBE_ROOT_TOKEN=''
     fi
+fi
+# 9a 之前的第零条断言（也是"覆盖塌陷"的守门）：夹具根必须在，且必须真的是 0700。
+#   为什么这里不是"空就 SKIP"了事：9a/9c/9d/9e/9f/9g 六段全部挂在 `-n "$PROBE_ROOT"`
+#   上，根一旦被清空，18 条断言会**静默**变成 SKIP 而整组仍报 FAIL=0（本轮自审就
+#   真踩过：给初始化补变量时多写一行 `PROBE_ROOT=''`，把刚建好的根抹掉了）。
+#   所以口径改成：mktemp 建不出来 = 环境限制 → SKIP；建出来了又没了 = 我方缺陷 → FAIL。
+if [[ $PROBE_ROOT_CREATED -eq 1 && -z "$PROBE_ROOT" ]]; then
+    fail "探针夹具根建好后丢失（原因：${PROBE_ABANDON:-无，检查是否有赋值把它清空}）：9a 起的 6 段用例全部未执行，属覆盖塌陷，不得静默降级"
+elif [[ -z "$PROBE_ROOT" ]]; then
+    skip "探针夹具根不可用（TMPDIR 无法创建私有目录）：0700 读回与 9a 起六段用例未本地验证"
+elif [[ "$PROBE_ROOT_0700" == verified ]]; then
+    pass "探针夹具根读回权限为 0700（私密性已验证）"
+else
+    skip "本平台 stat 不反映 chmod（读回「${PROBE_ROOT_MODE:-空}」）：探针根 0700 读回未本地验证；目标 Linux 必须执行"
+
 fi
 
 # 9a) 父目录信任边界（S-04 + A-01）：私有目录放行；组/其他人可写且无 sticky 的判否；
@@ -571,14 +620,7 @@ anc_case deny  ""    755  "祖先属主为空判否（fail-closed）"
 # 9c) 实机权限判定：真实 chmod 后调 _device_probe_base（只有 stat 如实反映权限时才有意义）
 #     A-07：先确认 chmod 真的生效（读回 stat）再断言判定结论；读不回就 SKIP 并写明，
 #     否则"chmod 没生效、目录仍是 0755 也被判否"会让用例在没测到 sticky 的情况下通过。
-_posix_mode_effective() {
-    local d m
-    d="$(mktemp -d "$TMP/modecheck.XXXXXX")" || return 1
-    chmod 700 "$d" 2>/dev/null || { rmdir "$d" 2>/dev/null; return 1; }
-    m="$(_probe_stat_mode "$d")"
-    rmdir "$d" 2>/dev/null || true
-    [[ "$m" == 700 ]]
-}
+#     判据函数 `_posix_mode_effective` 已上移到夹具根创建之前（同一套判据两处共用）。
 if [[ -z "$PROBE_ROOT" ]]; then
     skip "探针夹具根不可用：实机 chmod/chown 权限判定未本地验证"
 else
@@ -893,7 +935,41 @@ else
     fi
     rm -rf -- "$PR_RC"
 
+    # 9g-9 T-08：注入 `rm -f` 失败——节点仍在时必须报告并返回非 0。
+    #   做法：在子 shell 里把 `rm` 定义成恒失败的函数（EXIT trap 里的 `unset -f rm`
+    #   说明这套件本来就允许存在这种桩函数），探针就会走到"节点残留"分支。
+    SIG_RMFAIL="$PROBE_ROOT/signal-rmfail"
+    mkdir -p "$SIG_RMFAIL"
+    printf 'nodepayload\n' > "$SIG_RMFAIL/chardev"
+    rmfail_err="$TMP/signal-rmfail.err"
+    ( rm() { return 1; }; _probe_signal_cleanup "$SIG_RMFAIL" "$SIG_RMFAIL/chardev" ) 2> "$rmfail_err"; sig_rc=$?
+    if [[ $sig_rc -ne 0 && -e "$SIG_RMFAIL/chardev" ]] && grep -qF -- "$SIG_RMFAIL/chardev" "$rmfail_err" 2>/dev/null; then
+        pass "rm -f 失败时报告节点残留并返回非 0（T-08）"
+    else
+        fail "rm -f 失败未被报告（rc=$sig_rc，节点仍在=$( [[ -e "$SIG_RMFAIL/chardev" ]] && printf 是 || printf 否 )，输出：$(tr '\n' ' ' < "$rmfail_err" 2>/dev/null)）"
+    fi
+    rm -rf -- "$SIG_RMFAIL"
+
+    # 9g-10 T-09：注入 `rm -rf` 失败——四项条件全过、真正执行递归删除时失败，
+    #   必须保留现场、返回非 0，并把 EXIT trap 的 `trap_rc` 抬到 21。
+    #   这一条补的是 9g-5/9g-6（删除**前**拒绝）够不到的分支。
+    PR_RMFAIL="$PROBE_ROOT/.phase2-probe.rmfail"
+    mkdir -p "$PR_RMFAIL/inner"
+    printf '%s\n' "$PR_RMFAIL" > "$PR_RMFAIL/.phase2-probe-root"
+    rmfail2_err="$TMP/probe-root-rmfail.err"
+    ( rm() { return 1; }; trap_rc=0; PROBE_ROOT="$PR_RMFAIL"; PROBE_ROOT_TOKEN="$PR_RMFAIL"
+      _probe_root_cleanup; printf 'rc=%s trap_rc=%s\n' "$?" "$trap_rc" ) > "$TMP/probe-root-rmfail.out" 2> "$rmfail2_err"; pr_rc=$?
+    IFS= read -r fold2 < "$TMP/probe-root-rmfail.out" 2>/dev/null || fold2=''
+    if [[ $pr_rc -eq 0 && "$fold2" == "rc=1 trap_rc=21" && -d "$PR_RMFAIL" ]] \
+        && grep -qF -- "$PR_RMFAIL" "$rmfail2_err" 2>/dev/null; then
+        pass "rm -rf 失败时保留现场、返回非 0 且 trap_rc 抬到 21（T-09）"
+    else
+        fail "rm -rf 失败未正确传播（子 shell rc=$pr_rc，输出「${fold2}」，目录仍在=$( [[ -d "$PR_RMFAIL" ]] && printf 是 || printf 否 )）"
+    fi
+    rm -rf -- "$PR_RMFAIL"
+
     # 9g-8 T-07：两套清理机制分离——探针临时目录只落在 TMPDIR（PROBE_ROOT），
+
     #     不会落进测试工作区 $TMP，因此工作区 EXIT trap 与探针清理互不依赖。
     tmp_before="$(_probe_list_in "$TMP")"
     ( TMPDIR="$PROBE_ROOT"; device_node_usable ) >/dev/null 2>&1 || true
