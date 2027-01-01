@@ -1,0 +1,830 @@
+# shellcheck shell=bash
+# =============================================================================
+# 所有权账本（M3-3-A / ledger 层）
+# 契约：docs/temp/M3/M3-3-实施设计.md §4（位置 / 行格式 / 状态机 / 锁 / 原子写 / 恢复）
+#
+# 四条铁律：
+#   1) ledger.v1 是"谁拥有这个资源、能不能删"的唯一权威；txn/*.txn 只回答
+#      "这个对象是不是本事务写的"，不参与任何归属或删除判定。
+#   2) 一切变更函数（put / set_state / drop / txn_* / recover）必须在 ledger_lock
+#      持锁后调用（LEDGER_HELD=1），否则 rc=5。没有锁就没有"读-改-写"的原子性。
+#   3) 写入一律"同目录临时文件 + 重新解析校验 + mv"，禁止原地 sed / 追加改单行。
+#   4) 失败一律 fail-closed（rc=5），不修复、不猜测、不降级。
+#
+# 承诺边界：只承诺"进程崩溃一致性"（rename 语义），不承诺"掉电持久性"（§4.6）。
+# 依赖：P1_STATE（paths.sh）；audit_log（lib.sh，缺失时静默降级）。
+# 本文件不调用 docker / docker compose / curl（R-58 静态半边），外部命令一律经 ledger_run_ext。
+# 注意：这里刻意不设模块级 umask。source 即改调用者 umask 会外泄成全局副作用
+# （同进程内其它模块随后创建的文件会被静默改成 600，下游服务可能读不到，S-28 / A-6）。
+# 需要 600 的地方都显式保证：mktemp 默认 600、写入后 chmod 600 + 属性复核、建锁走子 shell umask。
+# =============================================================================
+
+LEDGER_HELD="${LEDGER_HELD:-0}"
+LEDGER_DIR_ID="${LEDGER_DIR_ID:-}"
+LEDGER_ST_ID="${LEDGER_ST_ID:-}"
+LEDGER_ROWS=()
+
+# ---------------------------------------------------------------------------
+# 内部：路径 / 审计 / 时间
+# ---------------------------------------------------------------------------
+_ledger_paths() {
+    LEDGER_ST="${P1_STATE:?ledger.sh 需要先 source deploy/lib/paths.sh}"
+    LEDGER_DIR="$LEDGER_ST/ownership"
+    LEDGER_FILE="$LEDGER_DIR/ledger.v1"
+    LEDGER_LOCK="$LEDGER_DIR/ledger.lock"
+    LEDGER_TXN_DIR="$LEDGER_DIR/txn"
+}
+
+_ledger_audit() { # <action> [result]：安全拒绝必须落审计（dry-run 也记）
+    if declare -F audit_log >/dev/null 2>&1; then
+        audit_log "ledger $1" "${2:-1}" 1 || true
+    fi
+    return 0
+}
+
+_ledger_now()       { date -u +%Y%m%dT%H%M%SZ 2>/dev/null || printf '19700101T000000Z'; }
+_ledger_now_lower() { date -u +%Y%m%dt%H%M%Sz 2>/dev/null || printf '19700101t000000z'; }
+
+_ledger_require_lock() {
+    [[ "${LEDGER_HELD:-0}" == "1" ]] && return 0
+    _ledger_audit "lock-required"
+    return 5
+}
+
+# 目录身份（§4.7：持锁后记 inode，落盘前后各复核一次）
+_ledger_dir_ok() {
+    [[ -n "${LEDGER_DIR_ID:-}" ]] || return 0
+    [[ "$(stat -c '%d:%i' "$LEDGER_DIR" 2>/dev/null)" == "$LEDGER_DIR_ID" ]]
+}
+
+# ---------------------------------------------------------------------------
+# 校验器（只判不修）
+# ---------------------------------------------------------------------------
+ledger_attr_ok() { # <path> <want_mode>：属主按运行身份判（EUID=0 → 0:0）
+    local want_ug
+    [[ -e "$1" ]] || return 1
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then want_ug="0:0"; else want_ug="$(id -u):$(id -g)"; fi
+    [[ "$(stat -c '%u:%g' "$1" 2>/dev/null)" == "$want_ug" ]] || return 1
+    [[ "$(stat -c '%a' "$1" 2>/dev/null)" == "$2" ]]
+}
+
+ledger_fd_is_path() { # <fd> <path> [expected_dev:ino]：三方对齐才算"锁住的正是校验过的那个对象"
+    local fd="$1" p="$2" want="${3:--}" fd_id path_id
+    [[ -L "$p" ]] && return 1
+    path_id="$(stat -Lc '%d:%i' "$p" 2>/dev/null)" || return 1
+    if [[ -e "/proc/self/fd/$fd" ]]; then
+        fd_id="$(stat -Lc '%d:%i' "/proc/self/fd/$fd" 2>/dev/null)" || return 1
+    else
+        # MSYS 无 /proc/self/fd：fd 这条腿降级为"视为与路径同一"，真身只能 Linux 实机验（R-113）
+        fd_id="$path_id"
+    fi
+    [[ "$fd_id" == "$path_id" ]] || return 1
+    [[ "$want" == "-" || "$want" == "$path_id" ]]
+}
+
+ledger_txn_file_ok() { # <file>：名字合规 + 普通文件、非链接、600、属主按运行身份
+    local base
+    base="$(basename -- "$1" 2>/dev/null)"
+    [[ "$base" =~ ^txn-[a-z0-9-]{8,40}\.txn$ ]] || return 1
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    ledger_attr_ok "$1" 600
+}
+
+# ---------------------------------------------------------------------------
+# 字段校验（§4.2）
+# ---------------------------------------------------------------------------
+_ledger_clean() { # 无 |、无控制字符、无 ..
+    [[ "$1" != *"|"* && "$1" != *[[:cntrl:]]* && "$1" != *".."* ]]
+}
+
+_ledger_ok_res_id()  { [[ "$1" =~ ^[a-z][a-z0-9_]{1,31}$ ]]; }
+_ledger_ok_owner()   { [[ "$1" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; }
+_ledger_ok_state()   { [[ "$1" =~ ^(PREPARING|CREATED|ACTIVE|DELETING|ERROR)$ ]]; }
+_ledger_ok_delete()  { [[ "$1" =~ ^(exact|keep|manual)$ ]]; }
+_ledger_ok_type()    { [[ "$1" =~ ^(dir|file|docker-network|docker-image|compose-project)$ ]]; }
+_ledger_ok_txn_id()  { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{7,39}$ ]]; }
+_ledger_ok_session() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$ ]]; }
+_ledger_ok_ts()      { [[ "$1" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; }
+
+_ledger_name_ok() { # <type> <name>
+    local t="$1" n="$2"
+    _ledger_clean "$n" || return 1
+    [[ -n "$n" ]] || return 1
+    case "$t" in
+        dir|file)                       [[ "$n" == /* && "$n" != *"//"* ]] ;;
+        docker-image)                   [[ "$n" == *"@sha256:"* ]] ;;
+        docker-network|compose-project) [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+_ledger_delete_ok() { # <type> <delete>
+    case "$1:$2" in
+        docker-image:keep)                return 0 ;;
+        docker-image:*)                   return 1 ;;
+        compose-project:exact)            return 0 ;;
+        compose-project:*)                return 1 ;;
+        *:exact|*:keep|*:manual)          return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_ledger_refs_ok() { # <refs> <owner>：逗号分隔模块 ID，必须含 owner，禁止空段
+    local refs="$1" owner="$2" m seen=0
+    local -a parts
+    _ledger_clean "$refs" || return 1
+    [[ -n "$refs" && "$refs" != ,* && "$refs" != *, && "$refs" != *,,* ]] || return 1
+    # 必须走 IFS 拆分，不能写 for m in ${refs//,/ }：后者会做路径名展开，
+    # 于是 REFS 里一个 '*' 的判定结果取决于调用时 CWD 有什么文件（S-28 / A-1 反例）。
+    IFS=',' read -r -a parts <<< "$refs"
+    for m in "${parts[@]}"; do
+        _ledger_ok_owner "$m" || return 1
+        [[ "$m" == "$owner" ]] && seen=1
+    done
+    [[ $seen -eq 1 ]]
+}
+
+_ledger_transition_ok() { # <from> <to>（§4.3；同值视为幂等）
+    [[ "$1" == "$2" ]] && return 0
+    case "$1:$2" in
+        PREPARING:CREATED|PREPARING:ACTIVE|PREPARING:DELETING|PREPARING:ERROR) return 0 ;;
+        CREATED:ACTIVE|CREATED:DELETING|CREATED:ERROR) return 0 ;;
+        ACTIVE:DELETING|ACTIVE:ERROR) return 0 ;;
+        DELETING:ERROR) return 0 ;;
+        ERROR:ACTIVE|ERROR:DELETING) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# 解析与校验（内部）：成功即把 _L_* 与 LEDGER_ROWS 换成该文件的内容
+# ---------------------------------------------------------------------------
+_ledger_reset_arrays() {
+    _L_VER=0
+    _L_N_RES=0; _L_N_REF=0; _L_N_TXN=0
+    _L_RES_ID=(); _L_TYPE=(); _L_NAME=(); _L_OWNER=(); _L_REFS=()
+    _L_STATE=(); _L_DELETE=(); _L_IDENT=(); _L_SESSION=(); _L_TXN=()
+    _L_REF_RES=(); _L_REF_MOD=(); _L_REF_KIND=(); _L_REF_STATE=()
+    _L_TXN_ID=(); _L_TXN_OP=(); _L_TXN_RES=(); _L_TXN_STATE=(); _L_TXN_START=(); _L_TXN_UPD=()
+    LEDGER_ROWS=()
+}
+
+_ledger_parse() { # <file>：0 合法 / 1 不合法（不打印理由，审计名由调用方定）
+    local f="$1" line n i j found ok have_owner
+    local -a fld
+    _ledger_reset_arrays
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" ]] && continue
+        [[ "$line" == '#'* ]] && continue
+        IFS='|' read -r -a fld <<< "$line"
+        case "${fld[0]:-}" in
+            LEDGER_VERSION)
+                [[ ${#fld[@]} -eq 2 && "${fld[1]}" == "1" ]] || return 1
+                _L_VER=$((_L_VER + 1))
+                [[ $_L_VER -eq 1 ]] || return 1                      # 头必须唯一
+                ;;
+            RESOURCE)
+                [[ ${#fld[@]} -eq 11 ]] || return 1
+                _ledger_ok_res_id "${fld[1]}" || return 1
+                _ledger_ok_type   "${fld[2]}" || return 1
+                _ledger_name_ok   "${fld[2]}" "${fld[3]}" || return 1
+                _ledger_ok_owner  "${fld[4]}" || return 1
+                _ledger_refs_ok   "${fld[5]}" "${fld[4]}" || return 1
+                _ledger_ok_state  "${fld[6]}" || return 1
+                _ledger_ok_delete "${fld[7]}" || return 1
+                _ledger_delete_ok "${fld[2]}" "${fld[7]}" || return 1
+                _ledger_clean     "${fld[8]}" || return 1
+                _ledger_ok_session "${fld[9]}" || return 1
+                _ledger_ok_txn_id "${fld[10]}" || return 1
+                n=$_L_N_RES
+                _L_RES_ID[$n]="${fld[1]}"; _L_TYPE[$n]="${fld[2]}";  _L_NAME[$n]="${fld[3]}"
+                _L_OWNER[$n]="${fld[4]}";  _L_REFS[$n]="${fld[5]}";  _L_STATE[$n]="${fld[6]}"
+                _L_DELETE[$n]="${fld[7]}"; _L_IDENT[$n]="${fld[8]}"; _L_SESSION[$n]="${fld[9]}"
+                _L_TXN[$n]="${fld[10]}"
+                LEDGER_ROWS[$n]="$line"
+                _L_N_RES=$((n + 1))
+                ;;
+            REF)
+                [[ ${#fld[@]} -eq 5 ]] || return 1
+                _ledger_ok_res_id "${fld[1]}" || return 1
+                _ledger_ok_owner  "${fld[2]}" || return 1
+                [[ "${fld[3]}" =~ ^(owner|consumer)$ ]] || return 1
+                [[ "${fld[4]}" =~ ^(active|released)$ ]] || return 1
+                n=$_L_N_REF
+                _L_REF_RES[$n]="${fld[1]}"; _L_REF_MOD[$n]="${fld[2]}"
+                _L_REF_KIND[$n]="${fld[3]}"; _L_REF_STATE[$n]="${fld[4]}"
+                _L_N_REF=$((n + 1))
+                ;;
+            TXN)
+                [[ ${#fld[@]} -eq 7 ]] || return 1
+                _ledger_ok_txn_id "${fld[1]}" || return 1
+                [[ "${fld[2]}" =~ ^(install|uninstall|adopt)$ ]] || return 1
+                _ledger_ok_res_id "${fld[3]}" || return 1
+                [[ "${fld[4]}" =~ ^(open|done|aborted)$ ]] || return 1
+                _ledger_ok_ts "${fld[5]}" || return 1
+                _ledger_ok_ts "${fld[6]}" || return 1
+                n=$_L_N_TXN
+                _L_TXN_ID[$n]="${fld[1]}"; _L_TXN_OP[$n]="${fld[2]}"; _L_TXN_RES[$n]="${fld[3]}"
+                _L_TXN_STATE[$n]="${fld[4]}"; _L_TXN_START[$n]="${fld[5]}"; _L_TXN_UPD[$n]="${fld[6]}"
+                _L_N_TXN=$((n + 1))
+                ;;
+            *) return 1 ;;
+        esac
+    done < "$f"
+    [[ $_L_VER -eq 1 ]] || return 1
+
+    # 唯一性：RES_ID / TXN_ID
+    for ((i = 0; i < _L_N_RES; i++)); do
+        for ((j = i + 1; j < _L_N_RES; j++)); do
+            [[ "${_L_RES_ID[$i]}" != "${_L_RES_ID[$j]}" ]] || return 1
+        done
+    done
+    for ((i = 0; i < _L_N_TXN; i++)); do
+        for ((j = i + 1; j < _L_N_TXN; j++)); do
+            [[ "${_L_TXN_ID[$i]}" != "${_L_TXN_ID[$j]}" ]] || return 1
+        done
+    done
+
+    # 交叉：RESOURCE.TXN_ID 必须对应到 TXN；每条 RESOURCE 至少一条 active owner REF
+    for ((i = 0; i < _L_N_RES; i++)); do
+        found=0
+        for ((j = 0; j < _L_N_TXN; j++)); do
+            [[ "${_L_TXN_ID[$j]}" == "${_L_TXN[$i]}" ]] && { found=1; break; }
+        done
+        [[ $found -eq 1 ]] || return 1
+        have_owner=0
+        for ((j = 0; j < _L_N_REF; j++)); do
+            [[ "${_L_REF_RES[$j]}" == "${_L_RES_ID[$i]}" ]] || continue
+            [[ "${_L_REF_KIND[$j]}" == "owner" && "${_L_REF_STATE[$j]}" == "active" ]] && have_owner=1
+        done
+        [[ $have_owner -eq 1 ]] || return 1
+    done
+    # 交叉：REF 不得悬空
+    for ((j = 0; j < _L_N_REF; j++)); do
+        ok=0
+        for ((i = 0; i < _L_N_RES; i++)); do
+            [[ "${_L_RES_ID[$i]}" == "${_L_REF_RES[$j]}" ]] && { ok=1; break; }
+        done
+        [[ $ok -eq 1 ]] || return 1
+    done
+    _ledger_refs_match || return 1
+    return 0
+}
+
+_ledger_refs_match() { # RESOURCE.REFS 集合 == 该 RES_ID 的 REF_MODULE 集合
+    local i j want got
+    for ((i = 0; i < _L_N_RES; i++)); do
+        want="$(printf '%s\n' "${_L_REFS[$i]}" | tr ',' '\n' | LC_ALL=C sort -u | tr '\n' ' ')"
+        got=""
+        for ((j = 0; j < _L_N_REF; j++)); do
+            [[ "${_L_REF_RES[$j]}" == "${_L_RES_ID[$i]}" ]] && got+="${_L_REF_MOD[$j]}"$'\n'
+        done
+        got="$(printf '%s' "$got" | LC_ALL=C sort -u | tr '\n' ' ')"
+        [[ "$want" == "$got" ]] || return 1
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 序列化 / 原子写
+# ---------------------------------------------------------------------------
+_ledger_serialize() {
+    local i
+    printf '%s\n' '# monitoring ownership ledger v1（只由 deploy/lib/ledger.sh 写）'
+    printf 'LEDGER_VERSION|1\n'
+    for ((i = 0; i < _L_N_RES; i++)); do
+        printf 'RESOURCE|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "${_L_RES_ID[$i]}" "${_L_TYPE[$i]}" "${_L_NAME[$i]}" "${_L_OWNER[$i]}" \
+            "${_L_REFS[$i]}" "${_L_STATE[$i]}" "${_L_DELETE[$i]}" "${_L_IDENT[$i]}" \
+            "${_L_SESSION[$i]}" "${_L_TXN[$i]}"
+    done
+    for ((i = 0; i < _L_N_REF; i++)); do
+        printf 'REF|%s|%s|%s|%s\n' \
+            "${_L_REF_RES[$i]}" "${_L_REF_MOD[$i]}" "${_L_REF_KIND[$i]}" "${_L_REF_STATE[$i]}"
+    done
+    for ((i = 0; i < _L_N_TXN; i++)); do
+        printf 'TXN|%s|%s|%s|%s|%s|%s\n' \
+            "${_L_TXN_ID[$i]}" "${_L_TXN_OP[$i]}" "${_L_TXN_RES[$i]}" \
+            "${_L_TXN_STATE[$i]}" "${_L_TXN_START[$i]}" "${_L_TXN_UPD[$i]}"
+    done
+}
+
+_ledger_write() { # 0 / 5：同目录临时文件 → 重新解析校验 → mv（禁止原地改）
+    local tmp
+    _ledger_dir_ok || { _ledger_audit "dir-swapped"; return 5; }
+    tmp="$(mktemp "$LEDGER_DIR/.ledger.XXXXXX" 2>/dev/null)" || { _ledger_audit "tmp-create"; return 5; }
+    if ! { _ledger_serialize > "$tmp"; } 2>/dev/null; then
+        rm -f -- "$tmp"; _ledger_audit "tmp-write"; return 5
+    fi
+    if ! chmod 600 "$tmp" 2>/dev/null; then
+        rm -f -- "$tmp"; _ledger_audit "tmp-mode"; return 5
+    fi
+    if ! _ledger_parse "$tmp"; then
+        rm -f -- "$tmp"; _ledger_audit "tmp-invalid"; return 5
+    fi
+    if ! _ledger_dir_ok; then
+        rm -f -- "$tmp"; _ledger_audit "dir-swapped"; return 5
+    fi
+    if ! mv -f -- "$tmp" "$LEDGER_FILE" 2>/dev/null; then
+        rm -f -- "$tmp"; _ledger_audit "ledger-replace"; return 5
+    fi
+    return 0
+}
+
+_ledger_discard() { # 写失败后把内存状态拉回磁盘真相
+    if [[ -f "$LEDGER_FILE" && ! -L "$LEDGER_FILE" ]]; then
+        _ledger_parse "$LEDGER_FILE" >/dev/null 2>&1 || _ledger_reset_arrays
+    else
+        _ledger_reset_arrays
+    fi
+    return 0
+}
+
+_ledger_find_res() { # <res_id> → 打印下标，0/1
+    local i
+    for ((i = 0; i < _L_N_RES; i++)); do
+        [[ "${_L_RES_ID[$i]}" == "$1" ]] && { printf '%s\n' "$i"; return 0; }
+    done
+    return 1
+}
+
+_ledger_find_txn() { # <txn_id> → 打印下标，0/1
+    local i
+    for ((i = 0; i < _L_N_TXN; i++)); do
+        [[ "${_L_TXN_ID[$i]}" == "$1" ]] && { printf '%s\n' "$i"; return 0; }
+    done
+    return 1
+}
+
+_ledger_has_ref() { # <res_id> <module> <kind>
+    local j
+    for ((j = 0; j < _L_N_REF; j++)); do
+        [[ "${_L_REF_RES[$j]}" == "$1" && "${_L_REF_MOD[$j]}" == "$2" && "${_L_REF_KIND[$j]}" == "$3" ]] && return 0
+    done
+    return 1
+}
+
+_ledger_add_ref() { # <res_id> <module> <kind>：已存在则跳过
+    local n
+    _ledger_has_ref "$1" "$2" "$3" && return 0
+    n=$_L_N_REF
+    _L_REF_RES[$n]="$1"; _L_REF_MOD[$n]="$2"; _L_REF_KIND[$n]="$3"; _L_REF_STATE[$n]="active"
+    _L_N_REF=$((n + 1))
+}
+
+_ledger_drop_refs() { # <res_id>：删掉该资源的全部 REF 行并压实数组
+    # 用途：ledger_put 覆盖已有资源时先清旧 REF。REFS 允许缩小，
+    # 但残留的旧 REF 会让"REFS 集合 == REF 集合"的自查失败 → 合法写入被 tmp-invalid 拒死（S-28 / A-2）。
+    local k r=0
+    local -a nres=() nmod=() nkind=() nstate=()
+    for ((k = 0; k < _L_N_REF; k++)); do
+        [[ "${_L_REF_RES[$k]}" == "$1" ]] && continue
+        nres[r]="${_L_REF_RES[$k]}"; nmod[r]="${_L_REF_MOD[$k]}"
+        nkind[r]="${_L_REF_KIND[$k]}"; nstate[r]="${_L_REF_STATE[$k]}"
+        r=$((r + 1))
+    done
+    _L_REF_RES=(${nres[@]+"${nres[@]}"});   _L_REF_MOD=(${nmod[@]+"${nmod[@]}"})
+    _L_REF_KIND=(${nkind[@]+"${nkind[@]}"}); _L_REF_STATE=(${nstate[@]+"${nstate[@]}"})
+    _L_N_REF=$r
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 读：load / get / probe_readonly
+# ---------------------------------------------------------------------------
+ledger_load() { # 0 通过（不存在＝空账本）/ 5 不可用
+    _ledger_paths
+    if [[ -L "$LEDGER_DIR" ]]; then _ledger_audit "dir-unsafe"; return 5; fi
+    if [[ -e "$LEDGER_DIR" && ! -d "$LEDGER_DIR" ]]; then _ledger_audit "dir-unsafe"; return 5; fi
+    if [[ -e "$LEDGER_FILE" || -L "$LEDGER_FILE" ]]; then
+        [[ -f "$LEDGER_FILE" && ! -L "$LEDGER_FILE" ]] || { _ledger_audit "ledger-unsafe"; return 5; }
+        ledger_attr_ok "$LEDGER_FILE" 600 || { _ledger_audit "ledger-attr"; return 5; }
+        _ledger_parse "$LEDGER_FILE" || { _ledger_audit "ledger-corrupt"; return 5; }
+    else
+        _ledger_reset_arrays
+    fi
+    return 0
+}
+
+ledger_get() { # <res_id> → 0 存在（填 LEDGER_F[]）/ 1 不存在 / 5 不可用
+    local i
+    LEDGER_F=()
+    ledger_load || return 5
+    i="$(_ledger_find_res "$1")" || return 1
+    LEDGER_F=(
+        "${_L_RES_ID[$i]}" "${_L_TYPE[$i]}" "${_L_NAME[$i]}" "${_L_OWNER[$i]}" "${_L_REFS[$i]}"
+        "${_L_STATE[$i]}" "${_L_DELETE[$i]}" "${_L_IDENT[$i]}" "${_L_SESSION[$i]}" "${_L_TXN[$i]}"
+    )
+    return 0
+}
+
+ledger_probe_readonly() { # 0 可读 / 1 不存在 / 5 不安全：不建目录、不建锁、不写任何文件
+    _ledger_paths
+    [[ -e "$LEDGER_ST" || -L "$LEDGER_ST" ]] || return 1
+    [[ -d "$LEDGER_ST" && ! -L "$LEDGER_ST" ]] || { _ledger_audit "state-unsafe"; return 5; }
+    [[ -e "$LEDGER_DIR" || -L "$LEDGER_DIR" ]] || return 1
+    [[ -d "$LEDGER_DIR" && ! -L "$LEDGER_DIR" ]] || { _ledger_audit "dir-unsafe"; return 5; }
+    [[ -e "$LEDGER_FILE" || -L "$LEDGER_FILE" ]] || return 1
+    [[ -f "$LEDGER_FILE" && ! -L "$LEDGER_FILE" ]] || { _ledger_audit "ledger-unsafe"; return 5; }
+    ledger_attr_ok "$LEDGER_FILE" 600 || { _ledger_audit "ledger-attr"; return 5; }
+    _ledger_parse "$LEDGER_FILE" || { _ledger_audit "ledger-corrupt"; return 5; }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 锁（§4.5）：先验证已存在路径 → 逐级创建并逐级复验 → 才碰锁文件
+# ---------------------------------------------------------------------------
+ledger_lock() {
+    _ledger_paths
+    local want_u want_g pre_id
+    local st="$LEDGER_ST" own="$LEDGER_DIR" lock="$LEDGER_LOCK"
+
+    command -v flock >/dev/null 2>&1 || { _ledger_audit "lock-unavailable"; return 5; }
+
+    # ① 已存在的路径先验证，绝不先创建（顺序即安全性）
+    [[ -e "$st" ]] || { _ledger_audit "state-missing"; return 5; }
+    [[ -d "$st" && ! -L "$st" ]] || { _ledger_audit "state-unsafe"; return 5; }
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then want_u=0 want_g=0; else want_u="$(id -u)" want_g="$(id -g)"; fi
+    [[ "$(stat -c '%u:%g' "$st" 2>/dev/null)" == "$want_u:$want_g" ]] || { _ledger_audit "state-owner"; return 5; }
+    [[ "$(stat -c '%a' "$st" 2>/dev/null)" == 700 ]] || chmod 700 "$st" 2>/dev/null \
+        || { _ledger_audit "state-mode"; return 5; }
+
+    # ② 父目录全部通过后才允许建子目录，每建一级复验一级
+    if [[ ! -e "$own" ]]; then mkdir -m 700 -- "$own" 2>/dev/null || { _ledger_audit "own-create"; return 5; }; fi
+    [[ -d "$own" && ! -L "$own" ]] || { _ledger_audit "own-unsafe"; return 5; }
+    [[ "$(stat -c '%u:%g' "$own" 2>/dev/null)" == "$want_u:$want_g" ]] || { _ledger_audit "own-owner"; return 5; }
+    [[ "$(stat -c '%a' "$own" 2>/dev/null)" == 700 ]] || chmod 700 "$own" 2>/dev/null \
+        || { _ledger_audit "own-mode"; return 5; }
+    if [[ ! -e "$LEDGER_TXN_DIR" ]]; then
+        mkdir -m 700 -- "$LEDGER_TXN_DIR" 2>/dev/null || { _ledger_audit "txn-create"; return 5; }
+    fi
+    [[ -d "$LEDGER_TXN_DIR" && ! -L "$LEDGER_TXN_DIR" ]] || { _ledger_audit "txn-unsafe"; return 5; }
+    ledger_attr_ok "$LEDGER_TXN_DIR" 700 || { _ledger_audit "txn-attr"; return 5; }
+
+    # ③ 锁文件：原子创建 → 钉住"已校验对象"的身份 → 打开 → 三方对齐
+    if [[ ! -e "$lock" ]]; then
+        ( set -C; umask 077; : > "$lock" ) 2>/dev/null
+    fi
+    [[ -e "$lock" ]] || { _ledger_audit "lock-create"; return 5; }
+    [[ -f "$lock" && ! -L "$lock" ]] || { _ledger_audit "lock-unsafe"; return 5; }
+    ledger_attr_ok "$lock" 600 || { _ledger_audit "lock-attr"; return 5; }
+    pre_id="$(stat -Lc '%d:%i' "$lock" 2>/dev/null)" || { _ledger_audit "lock-id"; return 5; }
+    exec 8>>"$lock" || { _ledger_audit "lock-open"; return 5; }
+    if ! ledger_fd_is_path 8 "$lock" "$pre_id"; then
+        exec 8>&- || true
+        _ledger_audit "lock-swapped"
+        return 5
+    fi
+    if ! flock -n 8; then
+        exec 8>&- || true                      # 竞争失败必须显式关 fd（LEDGER_HELD 未置 1，无人兜底）；不得挂重定向：exec 无命令会改掉本进程 stderr
+        _ledger_audit "failed-lock"
+        return 1
+    fi
+    LEDGER_HELD=1
+    LEDGER_DIR_ID="$(stat -c '%d:%i' "$own" 2>/dev/null)"
+    LEDGER_ST_ID="$(stat -c '%d:%i' "$st" 2>/dev/null)"
+
+    if [[ -e "$LEDGER_FILE" || -L "$LEDGER_FILE" ]]; then
+        if [[ ! -f "$LEDGER_FILE" || -L "$LEDGER_FILE" ]]; then
+            ledger_unlock; _ledger_audit "ledger-unsafe"; return 5
+        fi
+        if ! ledger_attr_ok "$LEDGER_FILE" 600; then
+            ledger_unlock; _ledger_audit "ledger-attr"; return 5
+        fi
+    fi
+    return 0
+}
+
+ledger_unlock() {
+    if [[ "${LEDGER_HELD:-0}" == "1" ]]; then
+        exec 8>&- || true
+        LEDGER_HELD=0
+    fi
+    return 0
+}
+
+ledger_run_ext() { "$@" 8>&- 9>&-; }
+
+# ---------------------------------------------------------------------------
+# 事务：begin / end / scan
+# ---------------------------------------------------------------------------
+ledger_txn_begin() { # <op> <res_id> → stdout <txn_id>；0 / 5
+    _ledger_require_lock || return 5
+    local op="$1" res="$2" id f n
+    [[ "$op" =~ ^(install|uninstall|adopt)$ ]] || { _ledger_audit "txn-op"; return 5; }
+    _ledger_ok_res_id "$res" || { _ledger_audit "txn-res"; return 5; }
+    ledger_load || return 5
+    _ledger_paths
+
+    id="txn-$(_ledger_now_lower)-$$"
+    n=0
+    while _ledger_find_txn "$id" >/dev/null 2>&1 || [[ -e "$LEDGER_TXN_DIR/$id.txn" ]]; do
+        n=$((n + 1))
+        (( n < 100 )) || { _ledger_audit "txn-id"; return 5; }
+        id="txn-$(_ledger_now_lower)-$$-$n"
+        _ledger_ok_txn_id "$id" || { _ledger_audit "txn-id"; return 5; }
+    done
+
+    # 先落现场文件，再落账本：反过来会留下"账本有意图、现场缺失"的窗口。
+    # 必须"创建即 600"：umask 只在这个子 shell 内生效（不外泄成全局副作用），
+    # 因为事后 chmod 不可靠——MSYS/Windows 上 chmod 改不了既有文件的读位（S-28 / A-6）。
+    f="$LEDGER_TXN_DIR/$id.txn"
+    if ! { ( umask 077; printf 'TXN_FILE|%s|%s|%s|open|%s\n' "$id" "$op" "$res" "$(_ledger_now)" > "$f" ); } 2>/dev/null; then
+        rm -f -- "$f"; _ledger_audit "txn-file"; return 5
+    fi
+    if ! chmod 600 "$f" 2>/dev/null || ! ledger_txn_file_ok "$f"; then
+        rm -f -- "$f"; _ledger_audit "txn-file-attr"; return 5
+    fi
+
+    n=$_L_N_TXN
+    _L_TXN_ID[$n]="$id"; _L_TXN_OP[$n]="$op"; _L_TXN_RES[$n]="$res"
+    _L_TXN_STATE[$n]="open"; _L_TXN_START[$n]="$(_ledger_now)"; _L_TXN_UPD[$n]="${_L_TXN_START[$n]}"
+    _L_N_TXN=$((n + 1))
+    if ! _ledger_write; then
+        _ledger_discard
+        rm -f -- "$f"
+        return 5
+    fi
+    printf '%s\n' "$id"
+    return 0
+}
+
+ledger_txn_end() { # <txn_id> <done|aborted>；0 / 1 / 5
+    _ledger_require_lock || return 5
+    local id="$1" how="$2" i f
+    [[ "$how" =~ ^(done|aborted)$ ]] || return 5
+    ledger_load || return 5
+    i="$(_ledger_find_txn "$id")" || { _ledger_audit "txn-missing"; return 1; }
+    [[ "${_L_TXN_STATE[$i]}" == "open" ]] || { _ledger_audit "txn-not-open"; return 1; }
+    _L_TXN_STATE[$i]="$how"
+    _L_TXN_UPD[$i]="$(_ledger_now)"
+    if ! _ledger_write; then _ledger_discard; return 5; fi
+    _ledger_paths
+    f="$LEDGER_TXN_DIR/$id.txn"
+    if [[ "$how" == "done" ]]; then
+        # 成功收尾：现场文件已无信息价值，删掉；未通过 ledger_txn_file_ok 的不动
+        if [[ -e "$f" ]] && ledger_txn_file_ok "$f"; then rm -f -- "$f"; fi
+    else
+        _ledger_audit "txn-aborted"        # 失败现场保留，供人工与 verify 取证
+    fi
+    return 0
+}
+
+ledger_txn_scan() { # stdout：<id>\t<op>\t<res>\t<started>；只列 open，无时间窗
+    _ledger_require_lock || return 5
+    local i
+    ledger_load || return 5
+    for ((i = 0; i < _L_N_TXN; i++)); do
+        [[ "${_L_TXN_STATE[$i]}" == "open" ]] || continue
+        printf '%s\t%s\t%s\t%s\n' "${_L_TXN_ID[$i]}" "${_L_TXN_OP[$i]}" "${_L_TXN_RES[$i]}" "${_L_TXN_START[$i]}"
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 写：put / set_state / drop / ref_add / ref_remove
+# ---------------------------------------------------------------------------
+ledger_put() { # <res_id> <type> <name> <owner> <refs> <state> <delete> <identity> <session> <txn_id>
+    _ledger_require_lock || return 5
+    local res="$1" type="$2" name="$3" owner="$4" refs="$5" state="$6" del="$7" ident="$8" sess="$9" txn="${10}"
+    local i t m
+    ledger_load || return 5
+
+    _ledger_ok_res_id "$res"       || { _ledger_audit "put-res"; return 5; }
+    _ledger_ok_type "$type"        || { _ledger_audit "put-type"; return 5; }
+    _ledger_name_ok "$type" "$name" || { _ledger_audit "put-name"; return 5; }
+    _ledger_ok_owner "$owner"      || { _ledger_audit "put-owner"; return 5; }
+    _ledger_refs_ok "$refs" "$owner" || { _ledger_audit "put-refs"; return 5; }
+    _ledger_ok_state "$state"      || { _ledger_audit "put-state"; return 5; }
+    _ledger_ok_delete "$del"       || { _ledger_audit "put-delete"; return 5; }
+    _ledger_delete_ok "$type" "$del" || { _ledger_audit "put-delete-combo"; return 5; }
+    _ledger_clean "$ident"         || { _ledger_audit "put-identity"; return 5; }
+    _ledger_ok_session "$sess"     || { _ledger_audit "put-session"; return 5; }
+    _ledger_ok_txn_id "$txn"       || { _ledger_audit "put-txn"; return 5; }
+
+    # 前置条件：TXN 已存在且 open（唯一允许的调用序 txn_begin → put → 动作 → set_state）
+    t="$(_ledger_find_txn "$txn")" || { _ledger_audit "put-txn-missing"; return 5; }
+    [[ "${_L_TXN_STATE[$t]}" == "open" ]] || { _ledger_audit "put-txn-closed"; return 5; }
+
+    if i="$(_ledger_find_res "$res")"; then
+        _ledger_transition_ok "${_L_STATE[$i]}" "$state" || { _ledger_audit "put-transition"; return 5; }
+        _ledger_drop_refs "$res"     # 覆盖已有资源：REFS 允许缩小，旧 REF 行必须先清（S-28 / A-2）
+    else
+        i=$_L_N_RES
+        _L_N_RES=$((i + 1))
+    fi
+    _L_RES_ID[$i]="$res"; _L_TYPE[$i]="$type";  _L_NAME[$i]="$name";   _L_OWNER[$i]="$owner"
+    _L_REFS[$i]="$refs";  _L_STATE[$i]="$state"; _L_DELETE[$i]="$del"; _L_IDENT[$i]="$ident"
+    _L_SESSION[$i]="$sess"; _L_TXN[$i]="$txn"
+
+    # 引用账：owner 一条必写；REFS 里其他模块补 consumer（保持 REFS 与 REF 行一致）
+    # 同 _ledger_refs_ok：必须 IFS 拆分，不能靠未加引号的 ${refs//,/ }（会做路径名展开）
+    _ledger_add_ref "$res" "$owner" owner
+    local -a refmods
+    IFS=',' read -r -a refmods <<< "$refs"
+    for m in "${refmods[@]}"; do
+        [[ "$m" == "$owner" ]] || _ledger_add_ref "$res" "$m" consumer
+    done
+
+    if ! _ledger_write; then _ledger_discard; return 5; fi
+    return 0
+}
+
+ledger_set_state() { # <res_id> <state> [identity]；0 / 1 / 5
+    _ledger_require_lock || return 5
+    local res="$1" state="$2" ident="${3:-}" i
+    # 参数合法性先于"资源是否存在"：非法入参一律 5，不许被 rc=1（不存在）掩盖（S-28 / A-5）
+    _ledger_ok_state "$state" || { _ledger_audit "state-invalid"; return 5; }
+    if [[ -n "$ident" ]]; then
+        _ledger_clean "$ident" || { _ledger_audit "state-identity"; return 5; }
+    fi
+    ledger_load || return 5
+    i="$(_ledger_find_res "$res")" || { _ledger_audit "state-missing-res"; return 1; }
+    _ledger_transition_ok "${_L_STATE[$i]}" "$state" || { _ledger_audit "state-transition"; return 1; }
+    if [[ -n "$ident" ]]; then
+        _L_IDENT[$i]="$ident"
+    fi
+    _L_STATE[$i]="$state"
+    if ! _ledger_write; then _ledger_discard; return 5; fi
+    return 0
+}
+
+ledger_drop() { # <res_id>；只在 PREPARING/ERROR 上允许（"风险已消除"的两种情形）
+    _ledger_require_lock || return 5
+    local res="$1" i j k n=0
+    ledger_load || return 5
+    i="$(_ledger_find_res "$res")" || { _ledger_audit "drop-missing"; return 1; }
+    case "${_L_STATE[$i]}" in
+        PREPARING|ERROR) : ;;
+        *) _ledger_audit "drop-refused"; return 1 ;;
+    esac
+
+    local -a a1=() a2=() a3=() a4=() a5=() a6=() a7=() a8=() a9=() a10=()
+    for ((k = 0; k < _L_N_RES; k++)); do
+        [[ $k -eq $i ]] && continue
+        a1[$n]="${_L_RES_ID[$k]}"; a2[$n]="${_L_TYPE[$k]}";  a3[$n]="${_L_NAME[$k]}"
+        a4[$n]="${_L_OWNER[$k]}";  a5[$n]="${_L_REFS[$k]}";  a6[$n]="${_L_STATE[$k]}"
+        a7[$n]="${_L_DELETE[$k]}"; a8[$n]="${_L_IDENT[$k]}"; a9[$n]="${_L_SESSION[$k]}"
+        a10[$n]="${_L_TXN[$k]}"
+        n=$((n + 1))
+    done
+    _L_RES_ID=("${a1[@]}"); _L_TYPE=("${a2[@]}"); _L_NAME=("${a3[@]}"); _L_OWNER=("${a4[@]}")
+    _L_REFS=("${a5[@]}"); _L_STATE=("${a6[@]}"); _L_DELETE=("${a7[@]}"); _L_IDENT=("${a8[@]}")
+    _L_SESSION=("${a9[@]}"); _L_TXN=("${a10[@]}")
+    _L_N_RES=$n
+    LEDGER_ROWS=()
+    for ((k = 0; k < n; k++)); do
+        LEDGER_ROWS[$k]="RESOURCE|${_L_RES_ID[$k]}|${_L_TYPE[$k]}|${_L_NAME[$k]}|${_L_OWNER[$k]}|${_L_REFS[$k]}|${_L_STATE[$k]}|${_L_DELETE[$k]}|${_L_IDENT[$k]}|${_L_SESSION[$k]}|${_L_TXN[$k]}"
+    done
+
+    local -a b1=() b2=() b3=() b4=()
+    n=0
+    for ((j = 0; j < _L_N_REF; j++)); do
+        [[ "${_L_REF_RES[$j]}" == "$res" ]] && continue
+        b1[$n]="${_L_REF_RES[$j]}"; b2[$n]="${_L_REF_MOD[$j]}"
+        b3[$n]="${_L_REF_KIND[$j]}"; b4[$n]="${_L_REF_STATE[$j]}"
+        n=$((n + 1))
+    done
+    _L_REF_RES=("${b1[@]}"); _L_REF_MOD=("${b2[@]}"); _L_REF_KIND=("${b3[@]}"); _L_REF_STATE=("${b4[@]}")
+    _L_N_REF=$n
+
+    if ! _ledger_write; then _ledger_discard; return 5; fi
+    return 0
+}
+
+ledger_ref_add()    { _ledger_ref_mut add    "$1" "$2"; }
+ledger_ref_remove() { _ledger_ref_mut remove "$1" "$2"; }
+
+_ledger_ref_mut() { # <add|remove> <res_id> <module>
+    _ledger_require_lock || return 5
+    local how="$1" res="$2" mod="$3" i k n out m
+    ledger_load || return 5
+    i="$(_ledger_find_res "$res")" || { _ledger_audit "ref-missing-res"; return 1; }
+    _ledger_ok_owner "$mod" || { _ledger_audit "ref-module"; return 5; }
+
+    if [[ "$how" == "add" ]]; then
+        case ",${_L_REFS[$i]}," in
+            *",$mod,"*) return 0 ;;
+        esac
+        _L_REFS[$i]="${_L_REFS[$i]},$mod"
+        _ledger_add_ref "$res" "$mod" consumer
+    else
+        [[ "$mod" == "${_L_OWNER[$i]}" ]] && { _ledger_audit "ref-owner"; return 1; }
+        out=""
+        local -a rparts
+        IFS=',' read -r -a rparts <<< "${_L_REFS[$i]}"    # 不用未加引号的 ${...//,/ }：会做路径名展开（S-28 / A-1 同源）
+        for m in "${rparts[@]}"; do
+            [[ "$m" == "$mod" ]] && continue
+            out="${out:+$out,}$m"
+        done
+        [[ -n "$out" ]] || { _ledger_audit "ref-last"; return 1; }
+        _L_REFS[$i]="$out"
+        local -a c1=() c2=() c3=() c4=()
+        n=0
+        for ((k = 0; k < _L_N_REF; k++)); do
+            [[ "${_L_REF_RES[$k]}" == "$res" && "${_L_REF_MOD[$k]}" == "$mod" ]] && continue
+            c1[$n]="${_L_REF_RES[$k]}"; c2[$n]="${_L_REF_MOD[$k]}"
+            c3[$n]="${_L_REF_KIND[$k]}"; c4[$n]="${_L_REF_STATE[$k]}"
+            n=$((n + 1))
+        done
+        _L_REF_RES=("${c1[@]}"); _L_REF_MOD=("${c2[@]}"); _L_REF_KIND=("${c3[@]}"); _L_REF_STATE=("${c4[@]}")
+        _L_N_REF=$n
+    fi
+    if ! _ledger_write; then _ledger_discard; return 5; fi
+    return 0
+}
+
+ledger_foreign_refs() { # <res_id> <owner> → 0 有他方引用（逐行打印）/ 1 无
+    local res="$1" owner="$2" i m out=""
+    local -a rparts
+    ledger_load || return 1
+    i="$(_ledger_find_res "$res")" || return 1
+    IFS=',' read -r -a rparts <<< "${_L_REFS[$i]}"        # 同 A-1：不用未加引号的逗号拆分
+    for m in "${rparts[@]}"; do
+        [[ "$m" == "$owner" ]] || out+="${m}"$'\n'
+    done
+    [[ -n "$out" ]] || return 1
+    printf '%s' "$out"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 恢复（§4.3）：处理 open 事务与无主现场；资源探测交给钩子，缺钩子即 rc=5
+#   钩子 ledger_probe_resource <type> <name> <identity> <session>
+#         → 0 EXISTS_MATCH / 1 EXISTS_FOREIGN / 2 UNREACHABLE
+#   A 批（本文件）不产生 rc=3：没有任何删除动作，回滚不完整只能由 C 批的 rx_* 报告
+# ---------------------------------------------------------------------------
+ledger_recover() { # <owner> → 0 / 1 有 ERROR 行 / 5 不可用
+    _ledger_require_lock || return 5
+    local owner="$1" i id f base rc=0 errs=0 tid pend
+    ledger_load || return 5
+    _ledger_paths
+
+    # ① 无主现场：必须"文件内 TXN_FILE 的 id == 文件名"才删，不凭像不像（§4.3）
+    if [[ -d "$LEDGER_TXN_DIR" ]]; then
+        for f in "$LEDGER_TXN_DIR"/*.txn; do
+            [[ -e "$f" ]] || continue
+            if ! ledger_txn_file_ok "$f"; then _ledger_audit "txn-file-unsafe"; continue; fi
+            base="$(basename -- "$f")"; id="${base%.txn}"
+            _ledger_find_txn "$id" >/dev/null 2>&1 && continue
+            local head_id="" line1=""
+            IFS= read -r line1 < "$f" 2>/dev/null || true
+            head_id="${line1#TXN_FILE|}"; head_id="${head_id%%|*}"
+            if [[ -n "$head_id" && "$head_id" == "$id" ]]; then
+                rm -f -- "$f" && _ledger_audit "txn-orphan"
+            else
+                _ledger_audit "txn-orphan-mismatch"
+            fi
+        done
+    fi
+
+    # ② 逐个 open 事务：名下无待决资源 → 直接收尾；有 → 必须探测，缺钩子不得猜
+    local -a open_ids=()
+    for ((i = 0; i < _L_N_TXN; i++)); do
+        [[ "${_L_TXN_STATE[$i]}" == "open" ]] && open_ids+=("${_L_TXN_ID[$i]}")
+    done
+    for tid in ${open_ids[@]+"${open_ids[@]}"}; do
+        pend=0
+        for ((i = 0; i < _L_N_RES; i++)); do
+            [[ "${_L_TXN[$i]}" == "$tid" ]] || continue
+            case "${_L_STATE[$i]}" in PREPARING|CREATED|DELETING) pend=1 ;; esac
+        done
+        if [[ $pend -eq 0 ]]; then
+            ledger_txn_end "$tid" done >/dev/null || rc=5
+            continue
+        fi
+        if ! declare -F ledger_probe_resource >/dev/null 2>&1; then
+            _ledger_audit "probe-unavailable"
+            return 5
+        fi
+        for ((i = 0; i < _L_N_RES; i++)); do
+            [[ "${_L_TXN[$i]}" == "$tid" ]] || continue
+            case "${_L_STATE[$i]}" in
+                PREPARING|CREATED|DELETING) : ;;
+                *) continue ;;
+            esac
+            ledger_probe_resource "${_L_TYPE[$i]}" "${_L_NAME[$i]}" "${_L_IDENT[$i]}" "${_L_SESSION[$i]}"
+            case $? in
+                0) _L_STATE[$i]="ACTIVE" ;;
+                1) _L_STATE[$i]="ERROR"; _ledger_audit "foreign-resource" ;;
+                *) _L_STATE[$i]="ERROR"; _ledger_audit "unreachable" ;;
+            esac
+        done
+        if ! _ledger_write; then _ledger_discard; return 5; fi
+        ledger_txn_end "$tid" done >/dev/null || rc=5
+    done
+
+    # ③ ERROR 行汇总（不自动推进，交人工）
+    errs=0
+    for ((i = 0; i < _L_N_RES; i++)); do
+        [[ "${_L_STATE[$i]}" == "ERROR" ]] || continue
+        [[ "${_L_OWNER[$i]}" == "$owner" ]] || continue
+        printf 'ERROR\t%s\t%s\t%s\n' "${_L_RES_ID[$i]}" "${_L_TYPE[$i]}" "${_L_NAME[$i]}"
+        errs=$((errs + 1))
+    done
+    [[ $rc -eq 5 ]] && return 5
+    [[ $errs -gt 0 ]] && return 1
+    return 0
+}

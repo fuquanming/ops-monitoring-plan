@@ -34,7 +34,7 @@ run_group() {
     fi
 }
 
-# 既有页脚的提取：七组汇总 + 启动清理告警数 + 证据位置提示
+# 既有页脚的提取：八组汇总（M3-3-A 起新增 ledger 组）+ 启动清理告警数 + 证据位置提示
 print_footer() {
     printf '\n==============================================================\n'
     printf '失败现场保留在 phase2/tests/.evidence/\n'
@@ -84,6 +84,7 @@ run_group "tar-safety（纯 Bash + GNU tar）" bash "$SCRIPT_DIR/test-tar-safety
 run_group "signals（INT/TERM/HUP 回滚）" bash "$SCRIPT_DIR/test-signals.sh"
 run_group "exporter-framework（N-T1…N-T59 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
+run_group "ledger（M3-3-A 账本层：R-103/109/110/115/118/119）" bash "$SCRIPT_DIR/test-ledger.sh"
 
 if [[ $failed -eq 0 ]]; then
     exit 0

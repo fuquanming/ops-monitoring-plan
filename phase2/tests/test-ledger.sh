@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# M3-3-A 账本层单测（deploy/lib/ledger.sh）
+# 覆盖（本地可判部分）：R-103 调用序 / R-109 txn 现场属性 / R-110 目录属性 /
+#   R-115 写失败不损旧账本 / R-118 三方身份判据 / R-119 flock 失败关 fd，
+#   以及 T-11（审计不可写）、T-12（现场文件被篡改）的本地分支。
+# 不在本文件判的：真实 flock 互斥语义以外的 Linux 行为、掉电持久性、Docker 侧任何东西。
+set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+source "$SCRIPT_DIR/lib/test-helpers.sh"
+
+new_workspace >/dev/null
+WORK="$TEST_WORKSPACE"
+DEPLOY="$WORKROOT_PHASE2_DIR/deploy"
+
+ROOT="$WORK/root"
+mkdir -p "$ROOT/state" "$ROOT/logs"
+P1_ROOT="$ROOT"
+export P1_ROOT
+# shellcheck source=/dev/null
+source "$DEPLOY/lib/paths.sh"
+# shellcheck source=/dev/null
+source "$DEPLOY/lib/lib.sh"
+# shellcheck source=/dev/null
+source "$DEPLOY/lib/ledger.sh"
+
+LED="$P1_STATE/ownership/ledger.v1"
+LOCKP="$P1_STATE/ownership/ledger.lock"
+TXND="$P1_STATE/ownership/txn"
+AUDIT="$P1_AUDIT_LOG"
+
+HAS_FLOCK=1
+command -v flock >/dev/null 2>&1 || HAS_FLOCK=0
+HAS_PROC=0
+[[ -d /proc/self/fd ]] && HAS_PROC=1
+
+# deploy/lib/lib.sh 自带一个只打印不计数的 skip，source 之后会把 test-helpers 的
+# 计数版顶掉（E43：SKIP 静默归零，[RESULT] 看上去"全覆盖"）。这里按 helper 语义恢复。
+skip() {
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    printf '  [SKIP] %s\n' "$*"
+}
+
+# 模式位可判性：MSYS/Windows 上 chmod 600 与 chmod 644 可能给出同一 stat 值
+# （chmod 不改变可观测模式位），此时 R-110 的模式判据在本地不可判，只能归 Linux 实机。
+HAS_MODE=0
+_mp="$WORK/.mode-probe"
+if : > "$_mp" 2>/dev/null; then
+    chmod 600 "$_mp" 2>/dev/null
+    if [[ "$(stat -c '%a' "$_mp" 2>/dev/null)" == "600" ]]; then
+        chmod 644 "$_mp" 2>/dev/null
+        [[ "$(stat -c '%a' "$_mp" 2>/dev/null)" == "644" ]] && HAS_MODE=1
+    fi
+fi
+rm -f -- "$_mp"
+
+re_ledger() { # 每个用例从"空账本"开始（连同锁一起丢掉）
+    ledger_unlock
+    rm -rf -- "$P1_STATE/ownership"
+    rm -f -- "$AUDIT"
+}
+
+need_lock() {
+    if ! ledger_lock; then
+        fail "前置失败：ledger_lock 未能取锁（本机 flock/权限不可用）"
+        return 1
+    fi
+    return 0
+}
+
+bad_ledger() { # <heredoc 内容>：写成 600 的合法属主文件，只让解析层判错
+    re_ledger
+    mkdir -m 700 -p "$TXND"
+    printf '%s\n' "$1" > "$LED"
+    chmod 600 "$LED"
+}
+
+echo "== L-01 锁与目录属性（R-110）=="
+re_ledger
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-01 本机无 flock，账本锁 fail-closed 分支无法在本地判"
+else
+    ledger_lock; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-01 ledger_lock 首次成功（rc=0）"; else fail "L-01 ledger_lock 失败（rc=$rc）"; fi
+    assert_eq 700 "$(stat -c '%a' "$P1_STATE/ownership")" "L-01 ownership 目录 700"
+    assert_eq 700 "$(stat -c '%a' "$TXND")" "L-01 txn 目录 700"
+    assert_eq 600 "$(stat -c '%a' "$LOCKP")" "L-01 ledger.lock 600"
+    ledger_unlock
+    assert_eq 0 "$LEDGER_HELD" "L-01 ledger_unlock 后 LEDGER_HELD=0"
+fi
+
+echo "== L-02 三方身份判据（R-118 的判定核心）=="
+A="$WORK/id-a"
+B="$WORK/id-b"
+printf 'a\n' > "$A"
+pre="$(stat -Lc '%d:%i' "$A")"
+printf 'b\n' > "$B"
+mv -f -- "$B" "$A"          # 路径 A 现在指向"另一个普通文件"，正是外部指出的反例
+exec 8>>"$A"
+if ledger_fd_is_path 8 "$A"; then
+    pass "L-02 两参形式（fd==path）在对象被替换后仍然放过 —— 这就是必须加 pre_id 的原因"
+else
+    fail "L-02 两参形式意外拒绝（预期放过，用于证明判据不足）"
+fi
+if ledger_fd_is_path 8 "$A" "$pre"; then
+    fail "L-02 三参形式放过了被替换的对象（严重：三方比较未生效）"
+else
+    pass "L-02 三参形式拒绝：pre_id≠fd≠path 时不许继续"
+fi
+exec 8>&- || true
+rm -f -- "$A"
+
+echo "== L-03 竞争失败：rc=1 + failed-lock + 释放 fd（R-119）=="
+re_ledger
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-03 本机无 flock，无法构造竞争"
+else
+    mkdir -m 700 -p "$TXND"
+    ( exec 8>>"$LOCKP"; flock 8; sleep 3 ) & HOLDER=$!
+    sleep 1
+    ledger_lock; rc=$?
+    if [[ $rc -eq 1 ]]; then pass "L-03 竞争失败返回 1（不是 5，也不是崩溃）"; else fail "L-03 竞争返回码错误（rc=$rc，期望 1）"; fi
+    if grep -q 'failed-lock' "$AUDIT" 2>/dev/null; then pass "L-03 审计含 failed-lock"; else fail "L-03 审计缺 failed-lock：$(tail -2 "$AUDIT" 2>/dev/null | tr '\n' ' ')"; fi
+    kill "$HOLDER" 2>/dev/null || true
+    wait "$HOLDER" 2>/dev/null || true
+    ledger_lock; rc=$?
+    if [[ $rc -eq 0 ]]; then
+        pass "L-03 持锁者退出后可再次取锁 —— 失败路径确实关掉了 fd 8（否则自锁死）"
+        ledger_unlock
+    else
+        fail "L-03 再次取锁失败（rc=$rc）：失败路径可能泄漏了 fd"
+    fi
+fi
+
+echo "== L-04 txn_begin / txn_end（R-109）=="
+re_ledger
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-04 无 flock，无法在持锁前提下建事务"
+else
+    need_lock || true
+    tid="$(ledger_txn_begin install a_b)"; rc=$?
+    if [[ $rc -eq 0 && "$tid" =~ ^txn-[a-z0-9-]{8,40}$ ]]; then
+        pass "L-04 txn_begin 成功且 id 合规（$tid）"
+    else
+        fail "L-04 txn_begin 失败（rc=$rc id=$tid）"
+    fi
+    assert_eq 600 "$(stat -c '%a' "$TXND/$tid.txn" 2>/dev/null)" "L-04 现场文件 600"
+    if grep -q "^TXN|$tid|install|a_b|open|" "$LED" 2>/dev/null; then
+        pass "L-04 账本出现 TXN 行且状态 open"
+    else
+        fail "L-04 账本缺 TXN 行：$(grep '^TXN' "$LED" 2>/dev/null | tr '\n' ' ')"
+    fi
+    ledger_txn_end "$tid" done; rc=$?
+    if [[ $rc -eq 0 ]] && grep -q "^TXN|$tid|install|a_b|done|" "$LED" 2>/dev/null; then
+        pass "L-04 txn_end done 推进成功"
+    else
+        fail "L-04 txn_end 失败（rc=$rc）"
+    fi
+    assert_file_missing "$TXND/$tid.txn" "L-04 成功收尾后现场文件被删除"
+    ledger_unlock
+fi
+
+echo "== L-05 put 的前置条件：必须有 open 事务（R-103）=="
+re_ledger
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-05 无 flock，无法验证持锁前提"
+else
+    need_lock || true
+    tid="$(ledger_txn_begin install a_b)"
+    ledger_txn_end "$tid" done >/dev/null
+    ledger_put a_b dir /tmp/x stack stack ACTIVE exact '-' 'stack-20260101T000000Z-1' "$tid"; rc=$?
+    if [[ $rc -eq 5 ]]; then
+        pass "L-05 用已收尾的事务 put → 5（fail-closed，不允许无事务写入）"
+    else
+        fail "L-05 用已收尾的事务 put 未被拒绝（rc=$rc）"
+    fi
+    ledger_put a_b dir /tmp/x stack stack ACTIVE exact '-' 'stack-20260101T000000Z-1' txn-20260101t000000z-0000; rc=$?
+    if [[ $rc -eq 5 ]]; then
+        pass "L-05 用不存在的事务 put → 5"
+    else
+        fail "L-05 用不存在的事务 put 未被拒绝（rc=$rc）"
+    fi
+    ledger_unlock
+fi
+
+echo "== L-06 put / get 正常路径与 owner REF 自动生成（R-103）=="
+TID=""
+if [[ $HAS_FLOCK -eq 1 ]]; then
+    re_ledger
+    need_lock || true
+    TID="$(ledger_txn_begin install a_b)"
+    ledger_put a_b dir /tmp/x stack stack ACTIVE exact '12:34:0:0:700' 'stack-20260101T000000Z-1' "$TID"; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-06 带 open 事务的 put 成功"; else fail "L-06 put 失败（rc=$rc）"; fi
+    ledger_get a_b; rc=$?
+    if [[ $rc -eq 0 && ${#LEDGER_F[@]} -eq 10 ]]; then
+        pass "L-06 ledger_get 返回 10 字段"
+    else
+        fail "L-06 ledger_get 异常（rc=$rc 字段数=${#LEDGER_F[@]}）"
+    fi
+    assert_eq "ACTIVE" "${LEDGER_F[5]:-}" "L-06 状态字段正确"
+    if grep -q '^REF|a_b|stack|owner|active$' "$LED" 2>/dev/null; then
+        pass "L-06 owner 型 REF 自动补写（REFS 与 REF 行一致）"
+    else
+        fail "L-06 缺 owner 型 REF：$(grep '^REF' "$LED" 2>/dev/null | tr '\n' ' ')"
+    fi
+    ledger_load; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-06 写出的账本可被自己重新载入（原子写后自校验）"; else fail "L-06 重新载入失败（rc=$rc）"; fi
+
+    echo "== L-07 DELETE 与 TYPE 的组合规则 =="
+    ledger_put img_x docker-image 'nginx@sha256:aaa' stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$TID"; rc=$?
+    if [[ $rc -eq 5 ]]; then pass "L-07 docker-image 配 exact → 5"; else fail "L-07 docker-image 配 exact 未被拒绝（rc=$rc）"; fi
+    ledger_put proj_x compose-project phase2-monitor-stack stack stack PREPARING keep '-' 'stack-20260101T000000Z-1' "$TID"; rc=$?
+    if [[ $rc -eq 5 ]]; then pass "L-07 compose-project 配 keep → 5"; else fail "L-07 compose-project 配 keep 未被拒绝（rc=$rc）"; fi
+
+    echo "== L-08 状态跃迁表 =="
+    ledger_set_state a_b PREPARING; rc=$?
+    if [[ $rc -eq 1 ]]; then pass "L-08 ACTIVE→PREPARING 非法跃迁 → 1"; else fail "L-08 非法跃迁未被拒绝（rc=$rc）"; fi
+    ledger_set_state a_b DELETING; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-08 ACTIVE→DELETING 合法 → 0"; else fail "L-08 合法跃迁被拒（rc=$rc）"; fi
+    ledger_set_state a_b ERROR '12:34:0:0:700'; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-08 DELETING→ERROR 合法（删除失败落 ERROR）"; else fail "L-08 DELETING→ERROR 被拒（rc=$rc）"; fi
+
+    echo "== L-09 drop 只允许 PREPARING / ERROR =="
+    ledger_drop a_b; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-09 ERROR 行允许 drop"; else fail "L-09 ERROR 行 drop 被拒（rc=$rc）"; fi
+    ledger_put c_d file /tmp/y stack stack ACTIVE exact '1:2:0:0:600:ff' 'stack-20260101T000000Z-1' "$TID"
+    ledger_drop c_d; rc=$?
+    if [[ $rc -eq 1 ]]; then pass "L-09 ACTIVE 行拒绝 drop"; else fail "L-09 ACTIVE 行 drop 未被拒绝（rc=$rc）"; fi
+    ledger_unlock
+else
+    skip "L-06/L-07/L-08/L-09 无 flock，账本级写路径整体跳过"
+fi
+
+echo "== L-10 损坏账本的 7 类拒收（fail-closed）=="
+check_bad() { # <label> <content>
+    bad_ledger "$2"
+    ledger_load; local r=$?
+    if [[ $r -eq 5 ]]; then pass "L-10 $1 → load 5"; else fail "L-10 $1 未被拒收（rc=$r）"; fi
+}
+check_bad "缺版本头" 'RESOURCE|a_b|dir|/tmp/x|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000'
+check_bad "未知版本" "$(printf 'LEDGER_VERSION|2\n')"
+check_bad "字段数不符" "$(printf 'LEDGER_VERSION|1\nRESOURCE|a_b|dir|/tmp/x|stack|stack|ACTIVE\n')"
+check_bad "REFS 不含 OWNER" "$(printf 'LEDGER_VERSION|1\nTXN|txn-20260101t000000z-0000|install|a_b|open|20260101T000000Z|20260101T000000Z\nRESOURCE|a_b|dir|/tmp/x|stack|other|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\nREF|a_b|other|owner|active\n')"
+check_bad "REF 悬空" "$(printf 'LEDGER_VERSION|1\nTXN|txn-20260101t000000z-0000|install|a_b|open|20260101T000000Z|20260101T000000Z\nRESOURCE|a_b|dir|/tmp/x|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\nREF|a_b|stack|owner|active\nREF|zzz|stack|consumer|active\n')"
+check_bad "缺 owner 型 REF" "$(printf 'LEDGER_VERSION|1\nTXN|txn-20260101t000000z-0000|install|a_b|open|20260101T000000Z|20260101T000000Z\nRESOURCE|a_b|dir|/tmp/x|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\n')"
+check_bad "TXN_ID 无法对应" "$(printf 'LEDGER_VERSION|1\nRESOURCE|a_b|dir|/tmp/x|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\nREF|a_b|stack|owner|active\n')"
+check_bad "RES_ID 重复" "$(printf 'LEDGER_VERSION|1\nTXN|txn-20260101t000000z-0000|install|a_b|open|20260101T000000Z|20260101T000000Z\nRESOURCE|a_b|dir|/tmp/x|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\nREF|a_b|stack|owner|active\nRESOURCE|a_b|dir|/tmp/y|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\n')"
+check_bad "控制字符" "$(printf 'LEDGER_VERSION|1\nTXN|txn-20260101t000000z-0000|install|a_b|open|20260101T000000Z|20260101T000000Z\nRESOURCE|a_b|dir|/tmp/x\001y|stack|stack|ACTIVE|exact|-|stack-20260101T000000Z-1|txn-20260101t000000z-0000\nREF|a_b|stack|owner|active\n')"
+
+echo "== L-11 写失败不损坏旧账本（R-115 的可判半边）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-11 无 flock，无法构造持锁写入"
+else
+    re_ledger
+    need_lock || true
+    tid="$(ledger_txn_begin install a_b)"
+    ledger_put a_b dir /tmp/x stack stack ACTIVE exact '-' 'stack-20260101T000000Z-1' "$tid"
+    before="$(sha256sum "$LED" | cut -d' ' -f1)"
+    # 用"目录不可写"模拟 ENOSPC：临时文件建不出来，写入必须失败且旧文件原样
+    chmod 500 "$P1_STATE/ownership" 2>/dev/null || true
+    probe="$P1_STATE/ownership/.probe.$$"
+    if : > "$probe" 2>/dev/null; then
+        rm -f -- "$probe"
+        chmod 700 "$P1_STATE/ownership"
+        skip "L-11 本机权限模型不阻止 500 目录写入（MSYS/管理员），无法本地模拟写失败"
+    else
+        ledger_set_state a_b DELETING; rc=$?
+        chmod 700 "$P1_STATE/ownership"
+        if [[ $rc -eq 5 ]]; then pass "L-11 写入失败 → 5（fail-closed）"; else fail "L-11 写入失败未按 5 返回（rc=$rc）"; fi
+        assert_eq "$before" "$(sha256sum "$LED" | cut -d' ' -f1)" "L-11 旧账本字节未变"
+        leftovers="$(find "$P1_STATE/ownership" -maxdepth 1 -name '.ledger.*' -print 2>/dev/null)"
+        if [[ -z "$leftovers" ]]; then pass "L-11 写失败不留 .ledger.* 临时文件"; else fail "L-11 残留临时文件：$leftovers"; fi
+        ledger_load; rc=$?
+        if [[ $rc -eq 0 ]]; then pass "L-11 失败后旧账本仍可载入"; else fail "L-11 失败后账本不可用（rc=$rc）"; fi
+    fi
+    ledger_unlock
+fi
+
+echo "== L-12 只读探针不创建任何东西（R-71 的账本侧）=="
+re_ledger
+ledger_probe_readonly; rc=$?
+if [[ $rc -eq 1 ]]; then pass "L-12 无账本时 probe 返回 1"; else fail "L-12 无账本时 probe 返回 $rc（期望 1）"; fi
+if [[ ! -e "$P1_STATE/ownership" ]]; then
+    pass "L-12 probe 未创建 ownership 目录（零写入）"
+else
+    fail "L-12 probe 创建了 ownership 目录"
+fi
+
+echo "== L-13 recover：孤儿现场与 id 不符现场（T-12 本地分支）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-13 无 flock，recover 需要持锁"
+else
+    re_ledger
+    need_lock || true
+    mkdir -m 700 -p "$TXND"
+    orph="$TXND/txn-20260101t000000z-901.txn"
+    printf 'TXN_FILE|txn-20260101t000000z-901|install|a_b|open|20260101T000000Z\n' > "$orph"
+    chmod 600 "$orph"
+    mis="$TXND/txn-20260101t000000z-902.txn"
+    printf 'TXN_FILE|txn-20260101t000000z-903|install|a_b|open|20260101T000000Z\n' > "$mis"
+    chmod 600 "$mis"
+    ledger_recover stack >/dev/null; rc=$?
+    if [[ $rc -eq 0 ]]; then pass "L-13 recover 正常返回 0"; else fail "L-13 recover 返回 $rc"; fi
+    assert_file_missing "$orph" "L-13 文件名与内容一致的孤儿现场被删除"
+    assert_file_exists "$mis" "L-13 文件名与内容不符的现场保留（不凭像不像就删）"
+    ledger_unlock
+fi
+
+echo "== L-14 recover：缺探测钩子必须 fail-closed =="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-14 无 flock，recover 需要持锁"
+else
+    re_ledger
+    need_lock || true
+    tid="$(ledger_txn_begin install a_b)"
+    ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid"
+    unset -f ledger_probe_resource 2>/dev/null || true
+    ledger_recover stack >/dev/null; rc=$?
+    if [[ $rc -eq 5 ]]; then pass "L-14 无 probe 钩子 → 5（不猜、不动状态）"; else fail "L-14 无 probe 钩子返回 $rc（期望 5）"; fi
+    ledger_get a_b
+    assert_eq "PREPARING" "${LEDGER_F[5]:-}" "L-14 状态未被擅自推进"
+    ledger_unlock
+fi
+
+echo "== L-15 ledger_run_ext 关 fd 8/9（R-102 本地可判部分）=="
+if [[ $HAS_PROC -eq 0 ]]; then
+    skip "L-15 本机无 /proc/self/fd，fd 继承只能在 Linux 实机判"
+elif [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-15 无 flock，取不到 fd 8"
+else
+    re_ledger
+    need_lock || true
+    out="$(ledger_run_ext bash -c 'for f in 8 9; do [[ -e /proc/self/fd/$f ]] && printf "leak:%s " "$f"; done' 2>/dev/null)"
+    ledger_unlock
+    if [[ -z "$out" ]]; then
+        pass "L-15 外部命令子进程内看不到 fd 8/9"
+    else
+        fail "L-15 子进程继承了锁 fd：$out"
+    fi
+fi
+
+echo "== L-16 属性校验器 =="
+P="$WORK/attr-probe"
+: > "$P"; chmod 600 "$P"
+if [[ $HAS_MODE -eq 1 ]]; then
+    if ledger_attr_ok "$P" 600; then pass "L-16 600 文件通过 ledger_attr_ok"; else fail "L-16 600 文件未通过（属主/模式判据异常）"; fi
+    chmod 644 "$P"
+    if ledger_attr_ok "$P" 600; then fail "L-16 644 文件被误判为合规"; else pass "L-16 644 文件被拒"; fi
+else
+    # 不得计成 PASS：本机 chmod 600/644 后 stat 给同一值，模式这条腿属"未判定"
+    skip "L-16 本机 chmod 不改变可观测模式位（600 与 644 同值），R-110 的模式判据只能在 Linux 实机判"
+fi
+rm -f -- "$P"
+if ledger_attr_ok "$P" 600; then fail "L-16 不存在的路径被判合规"; else pass "L-16 不存在的路径被拒（零写入前提）"; fi
+
+# ---------------------------------------------------------------------------
+# L-17 / L-18：S-28 自审反例固化（纯内存，无锁无文件，MSYS 也可判）
+# ---------------------------------------------------------------------------
+echo "== L-17 REFS 校验不得依赖 CWD（S-28 / A-1）=="
+G="$WORK/glob-cwd"
+mkdir -p "$G"
+: > "$G/deploy"; : > "$G/modules"        # 造一个"只含合法模块名"的 CWD：修复前 '*' 会被展开成这些名字
+(
+    cd "$G" || exit 1
+    if _ledger_refs_ok '*' 'deploy'; then
+        fail "L-17 REFS='*' 被放行：校验器做了路径名展开（判定结果取决于调用时 CWD）"
+    else
+        pass "L-17 REFS='*' 被拒，即使 CWD 里有名为 deploy 的合法文件"
+    fi
+)
+(
+    cd "$G" || exit 1
+    if _ledger_refs_ok 'deploy,modules' 'deploy'; then
+        pass "L-17 合法多模块 REFS 仍放行（没有为了堵展开而误杀正常值）"
+    else
+        fail "L-17 合法 REFS='deploy,modules' 被拒"
+    fi
+)
+rm -rf -- "$G"
+
+echo "== L-18 _ledger_drop_refs 压缩数组且不误伤别的资源（S-28 / A-2）=="
+_ledger_reset_arrays
+_L_N_REF=0
+_ledger_add_ref r1 mod owner
+_ledger_add_ref r1 b consumer
+_ledger_add_ref r2 mod owner
+_ledger_drop_refs r1
+if [[ $_L_N_REF -eq 1 && "${_L_REF_RES[0]}" == "r2" && "${_L_REF_MOD[0]}" == "mod" ]]; then
+    pass "L-18 drop_refs 删净 r1 的两条 REF、保留 r2、计数归 1"
+else
+    fail "L-18 drop_refs 结果错误（n=$_L_N_REF，首条=${_L_REF_RES[0]:-} )"
+fi
+_ledger_drop_refs no_such_res
+if [[ $_L_N_REF -eq 1 ]]; then
+    pass "L-18 drop_refs 对不存在的资源是空操作（不误删）"
+else
+    fail "L-18 drop_refs 误删了别的资源（n=$_L_N_REF）"
+fi
+_ledger_reset_arrays
+
+finish_case "ledger"
