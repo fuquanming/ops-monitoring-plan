@@ -2,7 +2,9 @@
 # M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
 #       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
-# 说明：28 项行为 + 2 项安全审计负向（配置权限非 600/属主非 0:0）；覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单。只在临时 fixture 写入。
+# 说明：M3-2 F 段覆盖 N-T1…N-T51（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
+#       加上既有平台用例；实测 130 PASS + 10 SKIP（本机 MSYS，随用例增删以实跑结果为准）。
+#       覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单/账户身份/目录三态。只在临时 fixture 写入。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -969,7 +971,7 @@ printf '# foreign unit from phase1\n' > "$R45/etc/systemd/node_exporter.service"
 n_run "$R45" "$S45" '' install node_exporter --root "$R45" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
 if [[ $N_RC -ne 0 ]] && n_has "非本模块管理" && [[ "$N_OUT" != *"[备份] 准备备份现有产物"* ]] \
     && ! ls -d "$R45/backups"/exporter-node_exporter-* >/dev/null 2>&1; then
-    pass "N-T45 锁内守卫拒绝 → 未进入备份初始化（无 [备份] 日志、无备份目录）：拒绝即零变更"
+    pass "N-T45 锁内守卫拒绝 → 未进入备份初始化（无 [备份] 日志、无备份目录）：拒绝即零受管资源变更（锁/日志/证据文件可能已创建）"
 else
     fail "N-T45 守卫拒绝后仍走了备份流程（rc=$N_RC）：$(n_tail)"
 fi
@@ -1315,6 +1317,25 @@ n_id_case "N-T37" t37 'printf "999 998 27\n" > "$s/groups_node_exporter"' "附�
 # A-10：shell 白名单 —— 只有「路径以 /nologin 结尾」不再算合规
 n_id_case "N-T44" t44 'printf "/tmp/fake-nologin\n" > "$s/shell_node_exporter"' "登录 shell 非 nologin/false" "shell=/tmp/fake-nologin（仅名字像 nologin）→ 守卫 die"
 
+# ---------- N-T46 / N-T47：既有 secrets 目录只读复核（A-11）----------
+# $CONFIG_FILE 就在 $P1_SECRETS 内（node_exporter/module.conf:11），目录对非 root 可写
+# 即等于「配置文件可被删除后重建」，600 只保护内容不保护目录项。
+n_sec_case() {  # <编号> <标签> <覆盖表> <值> <期望片段> <说明>
+    local id="$1" tag="$2" tbl="$3" val="$4" want="$5" desc="$6"
+    local r s
+    r="$(n_root "$tag")"; s="$(n_state "$tag")"; n_over "$s" "$r"
+    mkdir -p "$r/secrets"
+    printf '%s=%s\n' "$r/secrets" "$val" >> "$s/$tbl"
+    n_run "$r" "$s" '' install node_exporter --root "$r" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    if [[ $N_RC -ne 0 ]] && n_has "$want" && [[ ! -f "$r/runtime/node_exporter" ]]; then
+        pass "$id $desc"
+    else
+        fail "$id 不符（rc=$N_RC，期望片段「$want」）：$(n_tail)"
+    fi
+}
+n_sec_case "N-T46" t46 owner_overrides "1000:1000" "secrets 目录属主不是 root" "secrets 目录属主 1000:1000 → 锁内守卫 die，零受管写入"
+n_sec_case "N-T47" t47 mode_overrides "777" "secrets 目录权限过宽" "secrets 目录 777（组/其他可写）→ 锁内守卫 die"
+
 # ---------- N-T38 / N-T39 / N-T40：安装回滚面（F-4）----------
 n_rb_case() {   # <编号> <标签> <注入> <说明>
     local id="$1" tag="$2" inject="$3" desc="$4"
@@ -1331,6 +1352,21 @@ n_rb_case() {   # <编号> <标签> <注入> <说明>
 n_rb_case "N-T38" t38 'printf "%s\n" "$r/textfile" > "$s/fail_chmod_paths"' "textfile chmod 失败"
 n_rb_case "N-T39" t39 'printf "%s\n" "$r/textfile" > "$s/fail_chown_paths"' "textfile chown 失败"
 n_rb_case "N-T40" t40 'n_ov_set "$s" mode_overrides "$r/textfile" 700' "创建后复核失败（mode=700）"
+
+# ---------- N-T51：textfile 目录在回滚前被换成同路径新目录（A-13 身份复核）----------
+# 注入点：secrets 目录 chmod 时把 $P1_TEXTFILE 换成同名新目录（新 inode），
+# 再让 verify 失败触发回滚。旧实现只按路径 rmdir 会删掉替代目录；新实现必须保留 + exit 3。
+R51="$(n_root t51)"; S51="$(n_state t51)"; n_over "$S51" "$R51"
+printf '%s\n' "$R51/secrets" > "$S51/swap_dir_paths"
+printf '%s\n' "$R51/textfile" > "$S51/swap_dir_target"
+N_STUB_METRICS="$N_METRICS_OLD"
+n_run "$R51" "$S51" '' install node_exporter --root "$R51" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+N_STUB_METRICS="$N_METRICS"
+if [[ $N_RC -eq 3 ]] && n_has "目录身份已变" && [[ -d "$R51/textfile" ]]; then
+    pass "N-T51 textfile 目录被替换为同路径新目录 → 回滚比对 device:inode 后保留替代目录并 exit 3"
+else
+    fail "N-T51 不符（rc=$N_RC，textfile 存在=$([[ -d "$R51/textfile" ]] && echo 是 || echo 否)）：$(n_tail)"
+fi
 
 # ---------- N-T42：LISTEN_ADDR 非回环 → load_module 拒绝（D-16 不变量）----------
 cp -- "$NODE_DIR/module.conf" "$WORK/n42-module.conf.bak"

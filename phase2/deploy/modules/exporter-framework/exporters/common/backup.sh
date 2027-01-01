@@ -174,12 +174,28 @@ exporter_rollback() {
         fi
     fi
     # F-4：模块新建目录的安装回滚（仅 rmdir 空目录；非空即保留并记入 errs）
+    # A-13：登记项格式 「路径|device:inode」。回滚前复核同一性——路径可以被外部特权
+    # 进程换成另一个空目录，只比路径无法证明「这是本次创建的目录」。
     if declare -p MODULE_CREATED_DIRS >/dev/null 2>&1 && [[ "${#MODULE_CREATED_DIRS[@]}" -gt 0 ]]; then
         say "  [回滚] 删除本次安装新建的模块目录（仅空目录，逆序）：${#MODULE_CREATED_DIRS[@]} 个"
-        local i=0 mdir=""
+        local i=0 mdir="" mentry="" mid="" mcur=""
         for (( i=${#MODULE_CREATED_DIRS[@]}-1; i>=0; i-- )); do
-            mdir="${MODULE_CREATED_DIRS[i]}"
-            [[ -n "$mdir" ]] || continue
+            mentry="${MODULE_CREATED_DIRS[i]}"
+            [[ -n "$mentry" ]] || continue
+            mdir="${mentry%%|*}"
+            mid="${mentry#*|}"
+            [[ "$mid" == "$mentry" ]] && mid=""      # 无 '|' ⇒ 旧格式/未记录身份
+            if [[ -z "$mid" ]]; then
+                say "  [回滚] 目录未登记身份，无法证明是本次创建，保留：$mdir"
+                errs="$errs rmdir-module-dir-no-id"
+                continue
+            fi
+            mcur="$(stat -c '%d:%i' -- "$mdir" 2>/dev/null)" || mcur=""
+            if [[ "$mcur" != "$mid" ]]; then
+                say "  [回滚] 目录身份已变（期望 $mid，实际 ${mcur:-不可读}），保留不删：$mdir"
+                errs="$errs rmdir-module-dir-replaced"
+                continue
+            fi
             if rmdir -- "$mdir" 2>/dev/null; then
                 say "  [回滚] 已删除本次新建的空目录：$mdir"
             else

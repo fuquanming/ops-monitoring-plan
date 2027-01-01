@@ -533,6 +533,8 @@ fi
 exec /usr/bin/stat "$@"'
 
     # M3-2（N-T38/N-T39）：chmod/chown 故障注入；未命中注入表时透传真实命令
+    # M3-2（N-T51）：swap_dir_paths 命中时把 swap_dir_target 指向的目录换成「同名新目录」
+    #   （新 inode），用于验证 A-13 的回滚身份复核。
     stub "$stub_dir/chmod" '#!/usr/bin/env bash
 state="${STUB_STATE:-/tmp/phase2-stub-state}"
 for p in "$@"; do
@@ -540,6 +542,10 @@ for p in "$@"; do
   if [[ -f "$state/fail_chmod_paths" ]] && grep -Fxq -- "$p" "$state/fail_chmod_paths" 2>/dev/null; then
     echo "chmod: simulated failure: $p" >&2
     exit 1
+  fi
+  if [[ -f "$state/swap_dir_paths" ]] && grep -Fxq -- "$p" "$state/swap_dir_paths" 2>/dev/null; then
+    tgt="$(cat -- "$state/swap_dir_target" 2>/dev/null)"
+    if [[ -n "$tgt" ]]; then rmdir -- "$tgt" 2>/dev/null && mkdir -- "$tgt" 2>/dev/null; fi
   fi
 done
 for c in /usr/bin/chmod /bin/chmod; do [[ -x "$c" ]] && exec "$c" "$@"; done

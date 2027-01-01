@@ -28,6 +28,16 @@ _node_group_gid() { # 0 + stdout gid；解析失败 1
     printf '%s\n' "$g"
 }
 
+# A-13：目录身份（device:inode）。不放进 fs 适配层：该层是 M2-3 冻结的 5 函数集
+# （filesystem.sh:20-63，mode/owner/chmod/chown/install_file），扩集属改冻结契约。
+_node_dev_ino() { # <path> → stdout dev:ino；失败输出空串（调用方按「无身份」处理）
+    local out=""
+    out="$(stat -c '%d:%i' -- "$1" 2>/dev/null)" || return 0
+    out="${out%%$'\n'*}"
+    [[ "$out" =~ ^[0-9]+:[0-9]+$ ]] || return 0
+    printf '%s\n' "$out"
+}
+
 _node_unit_is_ours() {   # 类型 + 非链接 + 0:0 + 标记
     local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
     [[ -f "$f" && ! -L "$f" ]] || return 1
@@ -119,10 +129,20 @@ _node_identity_shell_ok() {
     # A-10：只认系统发布路径上的 nologin/false。后缀匹配（*/nologin|*/false）会把
     # /tmp/fake-nologin 之类自定义路径放行——用「文件名像」代替「确实是禁止登录的 shell」。
     case "$sh" in
-        /usr/sbin/nologin|/sbin/nologin|/usr/bin/nologin|/bin/nologin|/usr/bin/false|/bin/false) return 0 ;;
+        /usr/sbin/nologin|/sbin/nologin|/usr/bin/nologin|/bin/nologin|/usr/bin/false|/bin/false) ;;
+        *)
+            _NODE_ID_WHY="登录 shell 非 nologin/false（$sh；仅接受 /usr/sbin/nologin、/sbin/nologin、/usr/bin/nologin、/bin/nologin、/bin/false、/usr/bin/false）"
+            return 1
+            ;;
     esac
-    _NODE_ID_WHY="登录 shell 非 nologin/false（$sh；仅接受 /usr/sbin/nologin、/sbin/nologin、/usr/bin/nologin、/bin/nologin、/bin/false、/usr/bin/false）"
-    return 1
+    # A-12：白名单只保证「路径是系统 nologin/false」，未证明文件本身可用。
+    # 文件缺失时登录同样不可能（fail-closed），故不据此拒绝；但「存在却不可执行」
+    # 是真异常（被替换或被 strip 掉执行位），必须提示。不引入 -x 强拒绝：在
+    # 白名单路径内篡改需要 root，做符号/内容指纹属 M3-4 供应链范围。
+    if [[ -e "$sh" && ! -x "$sh" ]]; then
+        warn "服务账户 $SERVICE_USER 的登录 shell 存在但不可执行：$sh（不改判定；建议 usermod -s /usr/sbin/nologin 修正）"
+    fi
+    return 0
 }
 
 # D-17：附加组必须为空 —— id -G 恰一个 GID 且等于 passwd 主组。
@@ -197,11 +217,34 @@ _node_ensure_textfile_dir() {
     mkdir -- "$d" || die "创建 textfile 目录失败：$d" "ls -ld $P1_ROOT"   # 不用 -p：父目录必须已存在
     # F-4：mkdir 之后立刻登记到回滚清单。此后任一步失败，exporter_rollback 会 rmdir 这个空目录；
     # 不能依赖 manifest 记录——manifest_add 恒返回 0（manifest.sh:21-29），且回滚是用备份覆盖 manifest。
-    MODULE_CREATED_DIRS+=("$d")
+    # A-13：登记项带 device:inode，回滚前复核同一性，避免「路径被换成另一个空目录」时误删。
+    MODULE_CREATED_DIRS+=("$d|$(_node_dev_ino "$d")")
     linux_fs_chmod 755 "$d" || die "设置 textfile 目录权限失败：$d（已登记回滚，将删除空目录）"
     linux_fs_chown "0:$gid" "$d" || die "设置 textfile 目录属主失败：$d（已登记回滚，将删除空目录）"
     _node_check_textfile_dir_state          # 创建后复核 owner/group/mode + 非链接
     manifest_add dir "$d"
+}
+
+# A-11：既有 secrets 目录的只读复核（不创建、不修正）。$CONFIG_FILE 就在该目录内
+# （node_exporter/module.conf:11 → $P1_SECRETS/node_exporter.env），目录若可被非 root
+# 写入，则配置文件可被「删除后重建」，600 只保护内容不保护目录项。
+# 判据刻意不用「不宽于 700」：既有部署存在 750 root:worker（redis/install.sh:78-79），
+# 组可读/可进入但不可写 → 不构成替换能力，只需拒绝组/其他可写位。
+_node_check_secrets_dir_state() {
+    local d="$P1_SECRETS" m="" own="" bits
+    [[ -e "$d" || -L "$d" ]] || return 0          # 不存在 ⇒ 由 module_write_config 新建 700
+    linux_path_is_symlink "$d" && die "secrets 路径是符号链接，拒绝处理：$d" "ls -ld $d" "移出符号链接后重试"
+    [[ -d "$d" ]] || die "secrets 路径存在但不是目录：$d" "ls -ld $d" "移出该占位物后重试"
+    own="$(linux_fs_owner "$d" 2>/dev/null)" || die "无法读取 secrets 目录属主（fail-closed）：$d" "stat -c '%u:%g' $d"
+    [[ "$own" == 0:* ]] || die "secrets 目录属主不是 root（实际 $own）：$d" \
+        "stat -c '%u:%g %a' $d" "把该目录交还 root 管理后重试（本模块不改写既有目录）"
+    m="$(linux_fs_mode "$d" 2>/dev/null)" || die "无法读取 secrets 目录权限（fail-closed）：$d" "stat -c '%u:%g %a' $d"
+    bits=$(( 8#$m & 8#022 ))
+    if [[ "$bits" -ne 0 ]]; then
+        die "secrets 目录权限过宽：$d（实际 $m，组/其他可写）；该目录存放 unit 环境文件，可写即可替换" \
+            "stat -c '%u:%g %a' $d" "chmod g-w,o-w $d 后重试（本模块不改写既有目录）"
+    fi
+    say "  [校验] secrets 目录合规：$d（$own $m，无组/其他写位）"
 }
 
 # ---------- （4）契约函数 ----------
@@ -293,6 +336,8 @@ module_pre_install_guard() {
     if [[ -e "$P1_TEXTFILE" || -L "$P1_TEXTFILE" ]]; then
         _node_check_textfile_dir_state
     fi
+    # A-11：既有 secrets 目录（$CONFIG_FILE 的父目录）只读复核
+    _node_check_secrets_dir_state
 }
 
 # F-3：锁内最终守卫（卸载侧；只判归属，不判硬化位，D-14）
