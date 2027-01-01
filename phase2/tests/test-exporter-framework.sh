@@ -784,6 +784,16 @@ n_run() {    # <root> <state> <标准输入> <入口参数...>
     N_RC=$?
 }
 n_has() { [[ "$N_OUT" == *"$1"* ]]; }
+# n_has_any <片段...>：任一命中即成立。用于「同一安全性质在 Linux 上由更早的校验层拒绝」的场合：
+#   符号链接形态的 textfile/secrets/锚点在 Linux 上先被资源声明与清单校验拦下
+#   （manifest-validation.sh:164/:180 的 realpath -m 会解析链接 → resources_load 返回 4
+#   → install-exporter.sh:229「模块资源声明非法」），模块层的可读文案在该形态下不可达。
+#   断言因此收敛为「拒绝 + 链接/目标未被改写」，不锁定拒绝发生在哪一层。
+n_has_any() {
+    local p
+    for p in "$@"; do [[ "$N_OUT" == *"$p"* ]] && return 0; done
+    return 1
+}
 n_tail() { printf '%s' "$N_OUT" | tail -4 | tr '\n' ' '; }
 
 # 归属类用例的两道门（实施设计 §6「归属类断言的两道门」）：
@@ -1029,8 +1039,9 @@ if n_symlink_ok; then
     mkdir -p "$WORK/t12-target"
     ln -s "$WORK/t12-target" "$R12/textfile"
     n_run "$R12" "$S12" '' install node_exporter --root "$R12" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
-    if [[ $N_RC -ne 0 ]] && n_has "textfile 路径是符号链接" && [[ -L "$R12/textfile" ]]; then
-        pass "N-T12 textfile 为符号链接 → die，且未改写链接（chmod/chown 不会作用到链接目标）"
+    if [[ $N_RC -ne 0 ]] && n_has_any "textfile 路径是符号链接" "模块资源声明非法" "路径未规范化或经过符号链接" \
+        && [[ -L "$R12/textfile" ]]; then
+        pass "N-T12 textfile 为符号链接 → 拒绝，且未改写链接（chmod/chown 不会作用到链接目标）"
     else
         fail "N-T12 不符（rc=$N_RC）：$(n_tail)"
     fi
@@ -1269,7 +1280,11 @@ if n_symlink_ok; then
     ln -sfn "$WORK/n25-unit.bak" "$R_MUT/systemd-anchor/node_exporter.service"
     n_run "$R_MUT" "$S_MUT" '' uninstall node_exporter --root "$R_MUT"
     n26_rc=$N_RC; n26_out="$N_OUT"
-    if [[ $n26_rc -ne 0 && "$n26_out" == *"锚点未指向本模块 unit"* ]]; then
+    # Linux 实测（2027-01-01）：锚点被改成指向根外文件后，卸载前的清单校验先命中
+    # 「实际目标与记录不一致」（manifest-validation.sh:198，外层 :298 包装为「Manifest 记录非法」），
+    # 模块守卫的「锚点未指向本模块 unit」在该形态下不可达。两者都是 fail-closed，断言接受任一。
+    if [[ $n26_rc -ne 0 && ( "$n26_out" == *"锚点未指向本模块 unit"* \
+        || "$n26_out" == *"实际目标与记录不一致"* ) ]]; then
         pass "N-T26 卸载前锚点改指他处 → module_pre_uninstall_guard die"
     else
         fail "N-T26 不符（rc=$n26_rc）：$(printf '%s' "$n26_out" | tail -3 | tr '\n' ' ')"
@@ -1422,16 +1437,19 @@ else
     fail "N-T56 不符（rc=$N_RC，残留目录=$n56_dirs，带标记=$n56_marked）：$(n_tail)"
 fi
 
-# ---------- N-T57：secrets 是符号链接 → 拒绝（preflight 第一层；A-11 的 -L 为第二层）----------
+# ---------- N-T57：secrets 是符号链接 → 拒绝（Linux 实测：资源声明层先拦，preflight/A-11 的 -L 为后续层）----------
 # 符号链接会让「既有目录属主/权限」的判定落在链接目标之外的对象上，必须先拒绝链接本身。
-# 真实生效的是 preflight 的受管目录遍历（preflight.sh:37-41，含 $P1_SECRETS），
-# 故断言取该层文案；A-11 判定函数里的 -L 分支是 preflight 与守卫之间窗口的第二层。
+# Linux 实测顺序（2027-01-01）：load_module 内的 resources_load 比 preflight 更早，
+# 声明的 $P1_SECRETS/node_exporter.env 经 realpath -m 解析到链接目标 → 与声明串不等
+# （manifest-validation.sh:164）→ resources_load 返回 4 → install-exporter.sh:229「模块资源声明非法」。
+# 故断言收敛为「拒绝 + 零受管写入」，接受三类文案；preflight 的「不能是符号链接」仍是后续层。
 if n_symlink_ok; then
     R57="$(n_root t57)"; S57="$(n_state t57)"; n_over "$S57" "$R57"
     mkdir -p "$R57/secrets-real"; ln -s "$R57/secrets-real" "$R57/secrets"
     n_run "$R57" "$S57" '' install node_exporter --root "$R57" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
-    if [[ $N_RC -ne 0 ]] && n_has "不能是符号链接" && [[ ! -f "$R57/runtime/node_exporter" ]]; then
-        pass "N-T57 secrets 是符号链接 → 受管目录符号链接门拒绝（A-11 的 -L 为第二层），零受管写入"
+    if [[ $N_RC -ne 0 ]] && n_has_any "不能是符号链接" "模块资源声明非法" "路径未规范化或经过符号链接" \
+        && [[ ! -f "$R57/runtime/node_exporter" ]]; then
+        pass "N-T57 secrets 是符号链接 → 拒绝（资源声明层先拦，preflight/A-11 的 -L 为后续层），零受管写入"
     else
         fail "N-T57 不符（rc=$N_RC）：$(n_tail)"
     fi

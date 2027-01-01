@@ -567,8 +567,8 @@ fi
 exec /usr/bin/stat "$@"'
 
     # M3-2（N-T38/N-T39）：chmod/chown 故障注入；未命中注入表时透传真实命令
-    # M3-2（N-T51）：swap_dir_paths 命中时把 swap_dir_target 指向的目录换成「同名新目录」
-    #   （新 inode），用于验证 A-13 的回滚身份复核。
+    # M3-2（N-T51）：swap_dir_paths 命中时把 swap_dir_target 指向的目录换成「同路径新目录」
+    #   （新 inode，旧的挪到 <tgt>.p1-swapped 仍存在），用于验证 A-13 的回滚身份复核。
     stub "$stub_dir/chmod" '#!/usr/bin/env bash
 state="${STUB_STATE:-/tmp/phase2-stub-state}"
 for p in "$@"; do
@@ -579,7 +579,10 @@ for p in "$@"; do
   fi
   if [[ -f "$state/swap_dir_paths" ]] && grep -Fxq -- "$p" "$state/swap_dir_paths" 2>/dev/null; then
     tgt="$(cat -- "$state/swap_dir_target" 2>/dev/null)"
-    if [[ -n "$tgt" ]]; then rmdir -- "$tgt" 2>/dev/null && mkdir -- "$tgt" 2>/dev/null; fi
+    # 必须「挪走旧目录再建新目录」，不能用 rmdir+mkdir：ext4 会把刚释放的 inode 立刻复用
+    # （2027-01-01 在 Ubuntu 22.04 / ext4 上实测 5/5 同号），那样 A-13 的 device:inode
+    # 复核在 Linux 上必然失明，用例也会假绿。
+    if [[ -n "$tgt" ]]; then mv -- "$tgt" "$tgt.p1-swapped" 2>/dev/null && mkdir -- "$tgt" 2>/dev/null; fi
   fi
 done
 for c in /usr/bin/chmod /bin/chmod; do [[ -x "$c" ]] && exec "$c" "$@"; done
