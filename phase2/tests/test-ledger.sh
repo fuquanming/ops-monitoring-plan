@@ -5,6 +5,13 @@
 #   以及 T-11（审计不可写）、T-12（现场文件被篡改）的本地分支。
 # 不在本文件判的：真实 flock 互斥语义以外的 Linux 行为、掉电持久性、Docker 侧任何东西。
 set -uo pipefail
+# 固定 umask 022（S-33 / 修订05 §8.3）：普通用户常见 umask 002，会让 new_workspace 与
+# `mkdir -p "$ROOT/state"` 建出 775 目录，被 §4.7 的父目录链判为"组可写"直接拒绝，
+# 于是一整轮用例连锁假 FAIL。那是测试环境不确定，不是产品缺陷——必须在建目录之前压住。
+umask 022
+# 注意：`deploy/lib/ledger.sh` 载入即 `umask 077`（§4.7 明文），source 之后当前 umask 就是 077。
+# 所以"022"必须在这里取一次快照，且只覆盖"source 之前建目录"这段窗口（L-41 判这两点）。
+UMASK_AT_START="$(umask)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
 
@@ -786,5 +793,65 @@ if [[ -e "$f" ]]; then pass "L-37 身份不符时不动现场"; else fail "L-37 
 [[ -s "$AUDIT" ]] && grep -q 'ledger dir-swapped' "$AUDIT" && pass "L-37 审计 dir-swapped 已落盘" || fail "L-37 缺 dir-swapped 审计"
 rm -f -- "$f" 2>/dev/null
 release_manual
+
+echo "== L-38 悬空符号链接不得被当成\"不存在\"（S-34 / 修订05 P2-02）=="
+manual_hold
+dangle="$TXND/txn-20260101t000000z-911.txn"
+if ln -s "$WORK/no-such-target" "$dangle" 2>/dev/null; then
+    _ledger_txn_cleanup "$dangle" "txn-20260101t000000z-911" "txn-dangle-rm" "txn-dangle-keep"; rc=$?
+    if [[ $rc -eq 1 ]]; then pass "L-38 悬空链接 → rc=1（不当成\"本来就没有\"）"; else fail "L-38 rc=$rc（期望 1）"; fi
+    if [[ -L "$dangle" ]]; then pass "L-38 链接本身未被删/未被改写"; else fail "L-38 链接被删或被替换"; fi
+    if grep -q 'ledger txn-dangle-keep' "$AUDIT" 2>/dev/null; then pass "L-38 审计 txn-dangle-keep 已落盘"; else fail "L-38 缺 txn-dangle-keep 审计（异常现场被静默略过）"; fi
+    rm -f -- "$dangle"
+else
+    skip "L-38 本机无法创建符号链接（MSYS/Linux 之外的环境）"
+fi
+release_manual
+
+echo "== L-39 recover 必须审计并保留悬空符号链接（S-34 / 修订05 P2-02）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-39 无 flock，recover 需要持锁"
+else
+    manual_hold
+    dangle="$TXND/txn-20260101t000000z-912.txn"
+    if ln -s "$WORK/no-such-target" "$dangle" 2>/dev/null; then
+        ledger_recover stack >/dev/null 2>&1; rc=$?
+        if [[ $rc -eq 0 ]]; then pass "L-39 recover 返回 0（悬空链接不算待处理事务）"; else fail "L-39 recover=$rc（期望 0）"; fi
+        if [[ -L "$dangle" ]]; then pass "L-39 悬空链接被保留"; else fail "L-39 悬空链接被删"; fi
+        if grep -q 'ledger txn-file-unsafe' "$AUDIT" 2>/dev/null; then pass "L-39 审计 txn-file-unsafe 已落盘"; else fail "L-39 缺 txn-file-unsafe 审计（被 continue 静默跳过）"; fi
+        rm -f -- "$dangle"
+    else
+        skip "L-39 本机无法创建符号链接"
+    fi
+    release_manual
+fi
+
+echo "== L-40 recover 的孤儿删除必须走统一清理入口（S-34 / 修订05 P2-01）=="
+manual_hold
+orph="$TXND/txn-20260101t000000z-913.txn"
+printf 'TXN_FILE|txn-20260101t000000z-913|install|a_b|open|20260101T000000Z\n' > "$orph"
+chmod 600 "$orph" 2>/dev/null
+calls="$WORK/txn-cleanup-calls.txt"
+: > "$calls"
+save_fn _ledger_txn_cleanup
+_ledger_txn_cleanup() { printf '%s\t%s\n' "$1" "$2" >> "$calls"; return 0; }
+ledger_recover stack >/dev/null 2>&1
+restore_fn _ledger_txn_cleanup
+if grep -qF "$orph" "$calls" 2>/dev/null; then
+    pass "L-40 孤儿现场经 _ledger_txn_cleanup 处理（不再直连 rm）"
+else
+    fail "L-40 孤儿现场绕过了统一清理入口"
+fi
+rm -f -- "$orph"
+release_manual
+
+echo "== L-41 测试固定 umask 022（S-34 / 修订05 §8.3）=="
+if [[ "$UMASK_AT_START" == "0022" ]]; then pass "L-41 建目录前 umask=0022（不依赖调用方环境）"; else fail "L-41 建目录前 umask=$UMASK_AT_START（期望 0022）"; fi
+if [[ $HAS_MODE -eq 1 ]]; then
+    # 真正要保的是"父目录链看到的模式"：§4.7 拒 775，必须 755
+    assert_eq 755 "$(stat -c '%a' "$ROOT/state" 2>/dev/null)" "L-41 测试 state 目录为 755（umask 002 下会是 775 而被父目录链拒绝）"
+else
+    skip "L-41 本机模式位不可判（MSYS），state 目录模式只能 Linux 实机判"
+fi
 
 finish_case "ledger"
