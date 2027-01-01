@@ -23,6 +23,9 @@ umask 077
 LEDGER_HELD="${LEDGER_HELD:-0}"
 LEDGER_DIR_ID="${LEDGER_DIR_ID:-}"
 LEDGER_ST_ID="${LEDGER_ST_ID:-}"
+# 写盘结果歧义标记（S-30 / S-04）：`mv` 已执行、但写后目录身份复核失败时置 1。
+# 调用方看到 rc=5 且本标记为 1，必须 `ledger_load` 重读，不得假定"没写"。
+LEDGER_WRITE_AMBIGUOUS="${LEDGER_WRITE_AMBIGUOUS:-0}"
 LEDGER_ROWS=()
 
 # ---------------------------------------------------------------------------
@@ -55,11 +58,38 @@ _ledger_require_lock() {
 # 目录身份（§4.7：持锁后记录 dev:ino，写盘"前后"各复核一次）
 # 必须同时钉住 $P1_STATE 与 ownership/ 两者：只钉 ownership 时，把整个 $P1_STATE 换掉
 # 仍可让写入落到另一个目录（S-29 / A-03：LEDGER_ST_ID 曾只赋值、从不参与判定）。
+# **身份变量为空 = 没有可用的判据 = 必须失败**：曾经写成 `[[ -n "$ID" ]] || return 0`，
+# 于是"锁期间 stat 采集失败"会让后面每次复核都自动通过——fail-open（S-30 / S-01、S-06）。
 _ledger_dir_ok() {
-    [[ -n "${LEDGER_DIR_ID:-}" ]] || return 0
+    [[ -n "${LEDGER_DIR_ID:-}" ]] || return 1
+    [[ -n "${LEDGER_ST_ID:-}" ]]  || return 1
     [[ "$(stat -c '%d:%i' "$LEDGER_DIR" 2>/dev/null)" == "$LEDGER_DIR_ID" ]] || return 1
-    [[ -n "${LEDGER_ST_ID:-}" ]] || return 0
     [[ "$(stat -c '%d:%i' "${LEDGER_ST:-}" 2>/dev/null)" == "$LEDGER_ST_ID" ]]
+}
+
+# 父目录链（§4.7 父目录安全）：从 <dir> 的**父目录**逐级上溯到 /，
+# 任一级"组/他人可写（022）且无 sticky（1000）"即判不安全——这种目录允许他方
+# rename/替换下一级，于是"$P1_STATE 自身 700"并不能证明整条路径安全（S-30 / S-02）。
+# 口径必须写死，避免"看着像安全就放行"：`775`、`777` 都算不安全（组写同样是"非属主可写"），
+# 只有 `1777` 这类**带 sticky 的**共享目录放行——sticky 把删除/改名权限收回到条目属主。
+# 这会给部署带来一条硬约束（父目录链不得组写），已在 §4.7 写明；放宽只能由设计改，不能在这里放过。
+# 上溯 64 级即失败（防环）；判不安全的目录记在 _LEDGER_BAD_ANCESTOR，供测试/排障读取。
+_ledger_ancestors_ok() { # <dir> → 0 安全 / 1 不安全或无法判定
+    local p mode n=0
+    p="$(dirname -- "$1" 2>/dev/null)" || return 1
+    [[ -n "$p" ]] || return 1
+    while :; do
+        mode="$(stat -c '%a' "$p" 2>/dev/null)" || return 1
+        [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+        if (( (8#$mode & 8#022) != 0 )) && (( (8#$mode & 8#1000) == 0 )); then
+            _LEDGER_BAD_ANCESTOR="$p"
+            return 1
+        fi
+        [[ "$p" == "/" ]] && return 0
+        p="$(dirname -- "$p" 2>/dev/null)" || return 1
+        n=$((n + 1))
+        (( n <= 64 )) || return 1
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -318,6 +348,7 @@ _ledger_serialize() {
 
 _ledger_write() { # 0 / 5：同目录临时文件 → 重新解析校验 → mv（禁止原地改）
     local tmp
+    LEDGER_WRITE_AMBIGUOUS=0
     _ledger_dir_ok || { _ledger_audit "dir-swapped"; return 5; }
     tmp="$(mktemp "$LEDGER_DIR/.ledger.XXXXXX" 2>/dev/null)" || { _ledger_audit "tmp-create"; return 5; }
     if ! { _ledger_serialize > "$tmp"; } 2>/dev/null; then
@@ -341,6 +372,10 @@ _ledger_write() { # 0 / 5：同目录临时文件 → 重新解析校验 → mv�
     fi
     # §4.7「写盘前后核对目录 inode」：替换后必须再核一次，否则"检查在 mv 之前"等于只护住前半个窗口（S-29 / A-08）
     if ! _ledger_dir_ok; then
+        # 结果歧义（S-30 / S-04）：`mv` 已经执行过，账本**可能**已经落到新路径，
+        # 也可能落进了被换掉的旧目录。这里既不能说"成功"也不能断言"没写"，只能：
+        # ① 返回 5；② 置 LEDGER_WRITE_AMBIGUOUS=1；③ 由调用方 ledger_load 重读判定真实落点。
+        LEDGER_WRITE_AMBIGUOUS=1
         _ledger_audit "dir-swapped-after"
         return 5
     fi
@@ -460,6 +495,12 @@ ledger_lock() {
     # ① 已存在的路径先验证，绝不先创建（顺序即安全性）
     [[ -e "$st" ]] || { _ledger_audit "state-missing"; return 5; }
     [[ -d "$st" && ! -L "$st" ]] || { _ledger_audit "state-unsafe"; return 5; }
+    # 父目录链必须在**建任何子目录之前**过：先建再拒等于承认"我已经在一个可被他方替换的路径上写过东西"
+    if ! _ledger_ancestors_ok "$st"; then
+        _LEDGER_BAD_ANCESTOR="${_LEDGER_BAD_ANCESTOR:-unknown}"
+        _ledger_audit "ancestor-unsafe"
+        return 5
+    fi
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then want_u=0 want_g=0; else want_u="$(id -u)" want_g="$(id -g)"; fi
     [[ "$(stat -c '%u:%g' "$st" 2>/dev/null)" == "$want_u:$want_g" ]] || { _ledger_audit "state-owner"; return 5; }
     # chmod 成功 ≠ 模式已合规：必须重新 stat 复核（S-29 / A-06）。禁止"改完就当过了"。
@@ -502,8 +543,15 @@ ledger_lock() {
         return 1
     fi
     LEDGER_HELD=1
-    LEDGER_DIR_ID="$(stat -c '%d:%i' "$own" 2>/dev/null)"
-    LEDGER_ST_ID="$(stat -c '%d:%i' "$st" 2>/dev/null)"
+    # 身份采集必须"取到且格式合法"：取不到就没有判据，此时绝不能进入"后面复核一律通过"的旧行为。
+    # 任一条失败都要立刻交还锁，不许留下 LEDGER_HELD=1 的半持锁状态（S-30 / S-01、S-06）。
+    local own_id st_id
+    own_id="$(stat -c '%d:%i' "$own" 2>/dev/null)" || { ledger_unlock; _ledger_audit "dir-id"; return 5; }
+    st_id="$(stat -c '%d:%i' "$st" 2>/dev/null)"   || { ledger_unlock; _ledger_audit "state-id"; return 5; }
+    [[ "$own_id" =~ ^[0-9]+:[0-9]+$ ]] || { ledger_unlock; _ledger_audit "dir-id-format"; return 5; }
+    [[ "$st_id"  =~ ^[0-9]+:[0-9]+$ ]] || { ledger_unlock; _ledger_audit "state-id-format"; return 5; }
+    LEDGER_DIR_ID="$own_id"
+    LEDGER_ST_ID="$st_id"
 
     if [[ -e "$LEDGER_FILE" || -L "$LEDGER_FILE" ]]; then
         if [[ ! -f "$LEDGER_FILE" || -L "$LEDGER_FILE" ]]; then
@@ -521,6 +569,10 @@ ledger_unlock() {
         exec 8>&- || true
         LEDGER_HELD=0
     fi
+    # 身份快照只属于"这一次持锁"：释放后必须清空，否则下一次持锁前若有代码误走
+    # `_ledger_dir_ok`，会拿上一次的 dev:ino 去比一个可能已经换掉的目录（S-30 / S-05）。
+    LEDGER_DIR_ID=""
+    LEDGER_ST_ID=""
     return 0
 }
 
@@ -792,7 +844,14 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 �
             IFS= read -r line1 < "$f" 2>/dev/null || true
             head_id="${line1#TXN_FILE|}"; head_id="${head_id%%|*}"
             if [[ -n "$head_id" && "$head_id" == "$id" ]]; then
-                rm -f -- "$f" && _ledger_audit "txn-orphan"
+                # 删除失败不能静默：残留现场会让下一次 recover 看到同一份文件，
+                # 必须审计并计入"待处理"，不许当成清理干净（S-30 / S-13、T-17）
+                if rm -f -- "$f"; then
+                    _ledger_audit "txn-orphan"
+                else
+                    _ledger_audit "txn-orphan-rm"
+                    dels=$((dels + 1))
+                fi
             else
                 _ledger_audit "txn-orphan-mismatch"
             fi
@@ -852,7 +911,8 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 �
     done
 
     # ③ ERROR 行汇总（不自动推进，交人工）+ 待 C 批重试的 DELETING 行（同样不推进）
-    errs=0; dels=0
+    #    注意：`dels` 不在这一行清零——第 ① 段删除孤儿现场失败也要计入"待处理"
+    errs=0
     for ((i = 0; i < _L_N_RES; i++)); do
         [[ "${_L_OWNER[$i]}" == "$owner" ]] || continue
         case "${_L_STATE[$i]}" in

@@ -453,4 +453,143 @@ else
     done
 fi
 
+# ---------------------------------------------------------------------------
+# L-21…L-27：S-30 独立审计整改（目录身份 fail-closed / 父目录链 / 恢复组合）
+#   纯判据（L-21/L-22/L-24）本地可判；涉及锁的（L-23/L-25/L-26/L-27）只能 Linux 判
+# ---------------------------------------------------------------------------
+echo "== L-21 目录身份缺失必须失败（S-30 / S-01、S-03）=="
+_ledger_paths
+LEDGER_DIR_ID=""; LEDGER_ST_ID=""
+if _ledger_dir_ok; then fail "L-21 两个身份都为空仍被判通过（fail-open）"; else pass "L-21 两个身份都为空 → 拒绝"; fi
+LEDGER_DIR_ID="1:2"; LEDGER_ST_ID=""
+if _ledger_dir_ok; then fail "L-21 只有 DIR 身份仍被判通过"; else pass "L-21 只有 DIR 身份 → 拒绝"; fi
+LEDGER_DIR_ID=""; LEDGER_ST_ID="1:2"
+if _ledger_dir_ok; then fail "L-21 只有 STATE 身份仍被判通过"; else pass "L-21 只有 STATE 身份 → 拒绝"; fi
+LEDGER_DIR_ID="1:2"; LEDGER_ST_ID="1:2"
+if _ledger_dir_ok; then fail "L-21 身份与磁盘真实 inode 不符却被判通过"; else pass "L-21 身份与磁盘不符 → 拒绝"; fi
+
+echo "== L-22 父目录链：他人可写且无 sticky 即不安全（S-30 / S-02）=="
+if _ledger_ancestors_ok "$P1_STATE"; then
+    pass "L-22 测试工作区父目录链（755 级）被判安全"
+else
+    fail "L-22 正常 755 父目录链被误拒（会把所有本地用例堵死）"
+fi
+AN="$WORK/anc-probe"
+mkdir -p "$AN/child" 2>/dev/null
+chmod 777 "$AN" 2>/dev/null
+if [[ "$(stat -c '%a' "$AN" 2>/dev/null)" == "777" ]]; then
+    if _ledger_ancestors_ok "$AN/child"; then fail "L-22 777 无 sticky 的父目录被判安全"; else pass "L-22 777 无 sticky → 拒绝"; fi
+    chmod 1777 "$AN" 2>/dev/null
+    if [[ "$(stat -c '%a' "$AN" 2>/dev/null)" == "1777" ]]; then
+        if _ledger_ancestors_ok "$AN/child"; then pass "L-22 1777（sticky）→ 放行"; else fail "L-22 sticky 目录被误拒"; fi
+    else
+        skip "L-22 本机 chmod 不给 sticky 位，1777 分支只能在 Linux 实机判"
+    fi
+else
+    skip "L-22 本机 chmod 改不了目录模式位，父目录判据只能在 Linux 实机判"
+fi
+chmod 755 "$AN" 2>/dev/null
+rm -rf -- "$AN"
+
+echo "== L-23 释放锁后身份快照必须清空（S-30 / S-05、T-15）=="
+LEDGER_HELD=1; LEDGER_DIR_ID="9:9"; LEDGER_ST_ID="9:9"
+ledger_unlock
+assert_eq 0 "$LEDGER_HELD" "L-23 解锁后 LEDGER_HELD=0"
+assert_eq "" "${LEDGER_DIR_ID}" "L-23 解锁后 LEDGER_DIR_ID 清空"
+assert_eq "" "${LEDGER_ST_ID}" "L-23 解锁后 LEDGER_ST_ID 清空"
+
+echo "== L-24 锁期间替换目录 → 写入拒绝（S-30 / S-05、T-05、T-06）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-24 无 flock，需要真锁才能构造'锁期间被替换'"
+else
+    re_ledger
+    need_lock || true
+    tid="$(ledger_txn_begin install a_b)"
+    ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+    mv -- "$P1_STATE/ownership" "$P1_STATE/ownership.old" 2>/dev/null
+    # 换成**同内容、不同 inode** 的目录：账本能正常解析、事务也在，唯一变化是 dev:ino，
+    # 这样才不会以"事务不存在"（rc=1）提前失败，才能真判到 `_ledger_dir_ok` 这道闸
+    cp -a "$P1_STATE/ownership.old" "$P1_STATE/ownership" 2>/dev/null
+    ledger_put a_d dir /tmp/z stack stack PREPARING exact '-' 'stack-20260101T000000Z-2' "$tid" >/dev/null 2>&1; rc=$?
+    if [[ $rc -eq 5 ]]; then
+        pass "L-24 ownership 被替换 → 写入按 rc=5 拒绝"
+    else
+        fail "L-24 期望 rc=5，实际 rc=$rc"
+    fi
+    if [[ -s "$AUDIT" ]] && grep -q 'ledger dir-swapped' "$AUDIT"; then
+        pass "L-24 审计 dir-swapped 已落盘"
+    else
+        fail "L-24 缺 dir-swapped 审计"
+    fi
+    rm -rf -- "$P1_STATE/ownership" 2>/dev/null
+    mv -- "$P1_STATE/ownership.old" "$P1_STATE/ownership" 2>/dev/null
+    ledger_unlock
+fi
+
+echo "== L-25 stat 采集身份失败 → 锁必须返回 5（S-30 / S-06、T-01、T-02）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-25 无 flock，身份采集发生在取锁成功之后"
+else
+    re_ledger
+    stat() {                                   # 只让 ownership 目录的 %d:%i 失败，其余透传
+        if [[ "${1:-}" == "-c" && "${2:-}" == "%d:%i" && "${3:-}" == */ownership ]]; then
+            return 1
+        fi
+        command stat "$@"
+    }
+    ledger_lock; rc=$?
+    unset -f stat 2>/dev/null || true
+    if [[ $rc -eq 5 ]]; then pass "L-25 取不到 ownership 身份 → rc=5"; else fail "L-25 rc=$rc（期望 5）"; fi
+    assert_eq 0 "$LEDGER_HELD" "L-25 身份采集失败后不得留下半持锁状态"
+    assert_eq "" "${LEDGER_DIR_ID}" "L-25 采集失败不得写入 DIR 身份"
+    [[ -s "$AUDIT" ]] && grep -q 'ledger dir-id' "$AUDIT" && pass "L-25 审计 dir-id 已落盘" || fail "L-25 缺 dir-id 审计"
+    ledger_unlock
+fi
+
+echo "== L-26 CREATED 三态恢复（S-30 / S-12、T-09、T-10）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-26 无 flock，recover 需要持锁"
+else
+    for want in 0 1 2; do
+        re_ledger
+        need_lock || true
+        tid="$(ledger_txn_begin install a_b)"
+        ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+        ledger_set_state a_b CREATED >/dev/null
+        ledger_probe_resource() { return "$want"; }
+        ledger_recover stack >/dev/null; rc=$?
+        ledger_get a_b
+        got="${LEDGER_F[5]:-}"
+        case "$want" in
+            0) if [[ "$got" == "ACTIVE" && $rc -eq 0 ]]; then pass "L-26 CREATED + MATCH → ACTIVE"; else fail "L-26 CREATED/0 得到 $got / rc=$rc"; fi ;;
+            *) if [[ "$got" == "ERROR" && $rc -eq 1 ]]; then pass "L-26 CREATED + $want → ERROR"; else fail "L-26 CREATED/$want 得到 $got / rc=$rc"; fi ;;
+        esac
+        unset -f ledger_probe_resource 2>/dev/null || true
+        ledger_unlock
+    done
+fi
+
+echo "== L-27 混合 DELETING + PREPARING 的同事务（S-30 / S-12、T-11）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-27 无 flock，recover 需要持锁"
+else
+    re_ledger
+    need_lock || true
+    tid="$(ledger_txn_begin uninstall a_b)"
+    ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+    ledger_put a_c dir /tmp/y stack stack PREPARING exact '-' 'stack-20260101T000000Z-2' "$tid" >/dev/null
+    ledger_set_state a_c CREATED >/dev/null
+    ledger_set_state a_c DELETING >/dev/null
+    ledger_probe_resource() { return 1; }      # a_b → FOREIGN
+    out="$(ledger_recover stack)"; rc=$?
+    ledger_get a_b; got_b="${LEDGER_F[5]:-}"
+    ledger_get a_c; got_c="${LEDGER_F[5]:-}"
+    assert_eq "ERROR" "$got_b" "L-27 同事务里 PREPARING + FOREIGN → ERROR"
+    assert_eq "DELETING" "$got_c" "L-27 同事务里 DELETING 不被改写"
+    if ledger_txn_scan | grep -qF -- "$tid"; then pass "L-27 混合事务保持 open（等 C 批删除重试）"; else fail "L-27 混合事务被提前收尾"; fi
+    if [[ $rc -eq 1 ]]; then pass "L-27 rc=1（有 ERROR 与待重试项）"; else fail "L-27 rc=$rc（期望 1）"; fi
+    unset -f ledger_probe_resource 2>/dev/null || true
+    ledger_unlock
+fi
+
 finish_case "ledger"
