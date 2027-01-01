@@ -26,7 +26,7 @@ exporter_backup_dir_guard() {
         || die "无法读取备份目录权限（fail-closed）：$d" "stat -c '%u:%g %a' $d"
     bits=$(( 8#$m & 8#022 ))
     [[ "$bits" -eq 0 ]] \
-        || die "备份目录权限不安全（实际 $m，组/其他可写）：$d" "stat -c '%u:%g %a' $d" "去掉组/其他写位（go-w）后重试"
+        || die "备份目录权限不安全（实际 $m，组/其他可写）：$d" "stat -c '%u:%g %a' $d" "去掉组/其他写位（g-w,o-w）后重试"
     say "  [备份] 备份目录合规：$d（$own $m）"
 }
 
