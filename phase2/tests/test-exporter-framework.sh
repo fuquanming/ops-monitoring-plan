@@ -2,7 +2,7 @@
 # M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
 #       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
-# 说明：M3-2 F 段覆盖 N-T1…N-T59（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
+# 说明：M3-2 F 段覆盖 N-T1…N-T61（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
 #       加上既有平台用例；实测 136 PASS + 12 SKIP（修订 13：N-T52/N-T57 因本机 ln -s 退化为复制而 SKIP，归 Linux 实机）。
 #       覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单/账户身份/目录三态。只在临时 fixture 写入。
 set -uo pipefail
@@ -707,14 +707,14 @@ else
 fi
 
 # ===========================================================================
-# F 段：M3-2 node_exporter 模块（N-T1…N-T59，对应实施设计 §6）
+# F 段：M3-2 node_exporter 模块（N-T1…N-T61，对应实施设计 §6）
 #   夹具规则（与 D/E 段一致）：
 #   - 每个用例独立「安装根 + 桩状态」，互不共享 active_/user_ 标记；
 #   - node 用例只写覆盖表（stat 桩对 %u:%g 恒 0:0，%a 走真实 stat，MSYS 上 chmod 不可靠）；
 #   - 所有断言都带编号，失败信息里给出实际输出尾部，避免只报「不符」。
 # ===========================================================================
 echo
-echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T59） =="
+echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T61） =="
 
 NODE_DIR="$PHASE2_ROOT/modules/exporter-framework/exporters/node_exporter"
 N_BIN="$WORK/fake-node-exporter"
@@ -1484,6 +1484,37 @@ if [[ $n59_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "secrets 目录权限过宽" &&
     pass "N-T59 安装成功后 secrets 被改为 777 → verify 复用同一判据报「权限过宽」并以安全审计失败退出"
 else
     fail "N-T59 不符（install rc=$n59_rc_i，verify rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T60 / N-T61：装后账户漂移 → verify 必须失败（A-18）----------
+# 背景：`SupplementaryGroups=` 空值在 systemd 249 上**不清空**附加组（实施设计 §9-12，
+#   systemd-run 隔离复现同结果），故 D-20 的 unit 三行钉死挡不住「装后被 gpasswd -a 加组」。
+#   防线只剩「按账户库复检」：verify 的 module_security_extra 调 _node_identity_* 三判定
+#   （标定在 aee4d61，此前无断言锁定），本组把该行为钉死。
+R60="$(n_root t60)"; S60="$(n_state t60)"; n_over "$S60" "$R60"
+n_run "$R60" "$S60" '' install node_exporter --root "$R60" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n60_rc_i=$N_RC
+n_run "$R60" "$S60" '' verify node_exporter --root "$R60"
+n60_rc_base=$N_RC
+# 注入：账户被加入附加组（id -G 变成「主组 附加组」两段）
+printf '%s\n' "100" > "$S60/groups_node_exporter"
+n_run "$R60" "$S60" '' verify node_exporter --root "$R60"
+if [[ $n60_rc_i -eq 0 && $n60_rc_base -eq 0 && $N_RC -ne 0 ]] \
+   && n_has "存在附加组" && n_has "安全审计未通过"; then
+    pass "N-T60 装后账户被加附加组 → verify 报「存在附加组」并以安全审计失败退出（A-18）"
+else
+    fail "N-T60 不符（install=$n60_rc_i 基线 verify=$n60_rc_base 漂移后=$N_RC）：$(n_tail)"
+fi
+
+# N-T61：主组漂移。这一项必须由 account_ok（比对 getent group 的 GID）抓到 ——
+#   groups_ok 只判「id -G 恰一个且等于 passwd 主组」，主组被改成 100 时它**会通过**。
+rm -f -- "$S60/groups_node_exporter"
+printf '%s\n' "100" > "$S60/gid_node_exporter"
+n_run "$R60" "$S60" '' verify node_exporter --root "$R60"
+if [[ $N_RC -ne 0 ]] && n_has "主组不符" && n_has "安全审计未通过"; then
+    pass "N-T61 装后账户主组被改 → verify 报「主组不符」（groups_ok 单独挡不住，account_ok 兜住）"
+else
+    fail "N-T61 不符（rc=$N_RC）：$(n_tail)"
 fi
 
 # ---------- N-T42：LISTEN_ADDR 非回环 → load_module 拒绝（D-16 不变量）----------
