@@ -14,10 +14,11 @@
 # 承诺边界：只承诺"进程崩溃一致性"（rename 语义），不承诺"掉电持久性"（§4.6）。
 # 依赖：P1_STATE（paths.sh）；audit_log（lib.sh，缺失时静默降级）。
 # 本文件不调用 docker / docker compose / curl（R-58 静态半边），外部命令一律经 ledger_run_ext。
-# 注意：这里刻意不设模块级 umask。source 即改调用者 umask 会外泄成全局副作用
-# （同进程内其它模块随后创建的文件会被静默改成 600，下游服务可能读不到，S-28 / A-6）。
-# 需要 600 的地方都显式保证：mktemp 默认 600、写入后 chmod 600 + 属性复核、建锁走子 shell umask。
+# 载入即 umask 077：这是 §4.7「临时文件 | 库载入即 umask 077」与 §4.6「临时文件 umask 077 + mktemp」
+# 的明文要求（S-28 A-6 一度删除，S-29 依契约恢复）。副作用是"本进程后续新建文件更严"，
+# 属契约已选择的保守方向；调用方若要生成 644 资源文件，须自己显式 chmod，不得依赖本库放宽。
 # =============================================================================
+umask 077
 
 LEDGER_HELD="${LEDGER_HELD:-0}"
 LEDGER_DIR_ID="${LEDGER_DIR_ID:-}"
@@ -51,10 +52,14 @@ _ledger_require_lock() {
     return 5
 }
 
-# 目录身份（§4.7：持锁后记 inode，落盘前后各复核一次）
+# 目录身份（§4.7：持锁后记录 dev:ino，写盘"前后"各复核一次）
+# 必须同时钉住 $P1_STATE 与 ownership/ 两者：只钉 ownership 时，把整个 $P1_STATE 换掉
+# 仍可让写入落到另一个目录（S-29 / A-03：LEDGER_ST_ID 曾只赋值、从不参与判定）。
 _ledger_dir_ok() {
     [[ -n "${LEDGER_DIR_ID:-}" ]] || return 0
-    [[ "$(stat -c '%d:%i' "$LEDGER_DIR" 2>/dev/null)" == "$LEDGER_DIR_ID" ]]
+    [[ "$(stat -c '%d:%i' "$LEDGER_DIR" 2>/dev/null)" == "$LEDGER_DIR_ID" ]] || return 1
+    [[ -n "${LEDGER_ST_ID:-}" ]] || return 0
+    [[ "$(stat -c '%d:%i' "${LEDGER_ST:-}" 2>/dev/null)" == "$LEDGER_ST_ID" ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -321,6 +326,10 @@ _ledger_write() { # 0 / 5：同目录临时文件 → 重新解析校验 → mv�
     if ! chmod 600 "$tmp" 2>/dev/null; then
         rm -f -- "$tmp"; _ledger_audit "tmp-mode"; return 5
     fi
+    # 临时账本也必须"属主 + 模式"实测通过：mktemp 通常已是 600，但契约要求显式复核（S-29 / A-07）
+    if ! ledger_attr_ok "$tmp" 600; then
+        rm -f -- "$tmp"; _ledger_audit "tmp-attr"; return 5
+    fi
     if ! _ledger_parse "$tmp"; then
         rm -f -- "$tmp"; _ledger_audit "tmp-invalid"; return 5
     fi
@@ -329,6 +338,11 @@ _ledger_write() { # 0 / 5：同目录临时文件 → 重新解析校验 → mv�
     fi
     if ! mv -f -- "$tmp" "$LEDGER_FILE" 2>/dev/null; then
         rm -f -- "$tmp"; _ledger_audit "ledger-replace"; return 5
+    fi
+    # §4.7「写盘前后核对目录 inode」：替换后必须再核一次，否则"检查在 mv 之前"等于只护住前半个窗口（S-29 / A-08）
+    if ! _ledger_dir_ok; then
+        _ledger_audit "dir-swapped-after"
+        return 5
     fi
     return 0
 }
@@ -448,15 +462,20 @@ ledger_lock() {
     [[ -d "$st" && ! -L "$st" ]] || { _ledger_audit "state-unsafe"; return 5; }
     if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then want_u=0 want_g=0; else want_u="$(id -u)" want_g="$(id -g)"; fi
     [[ "$(stat -c '%u:%g' "$st" 2>/dev/null)" == "$want_u:$want_g" ]] || { _ledger_audit "state-owner"; return 5; }
-    [[ "$(stat -c '%a' "$st" 2>/dev/null)" == 700 ]] || chmod 700 "$st" 2>/dev/null \
-        || { _ledger_audit "state-mode"; return 5; }
+    # chmod 成功 ≠ 模式已合规：必须重新 stat 复核（S-29 / A-06）。禁止"改完就当过了"。
+    if [[ "$(stat -c '%a' "$st" 2>/dev/null)" != 700 ]]; then
+        chmod 700 "$st" 2>/dev/null || { _ledger_audit "state-mode"; return 5; }
+        [[ "$(stat -c '%a' "$st" 2>/dev/null)" == 700 ]] || { _ledger_audit "state-mode-unverified"; return 5; }
+    fi
 
     # ② 父目录全部通过后才允许建子目录，每建一级复验一级
     if [[ ! -e "$own" ]]; then mkdir -m 700 -- "$own" 2>/dev/null || { _ledger_audit "own-create"; return 5; }; fi
     [[ -d "$own" && ! -L "$own" ]] || { _ledger_audit "own-unsafe"; return 5; }
     [[ "$(stat -c '%u:%g' "$own" 2>/dev/null)" == "$want_u:$want_g" ]] || { _ledger_audit "own-owner"; return 5; }
-    [[ "$(stat -c '%a' "$own" 2>/dev/null)" == 700 ]] || chmod 700 "$own" 2>/dev/null \
-        || { _ledger_audit "own-mode"; return 5; }
+    if [[ "$(stat -c '%a' "$own" 2>/dev/null)" != 700 ]]; then
+        chmod 700 "$own" 2>/dev/null || { _ledger_audit "own-mode"; return 5; }
+        [[ "$(stat -c '%a' "$own" 2>/dev/null)" == 700 ]] || { _ledger_audit "own-mode-unverified"; return 5; }
+    fi
     if [[ ! -e "$LEDGER_TXN_DIR" ]]; then
         mkdir -m 700 -- "$LEDGER_TXN_DIR" 2>/dev/null || { _ledger_audit "txn-create"; return 5; }
     fi
@@ -756,9 +775,9 @@ ledger_foreign_refs() { # <res_id> <owner> → 0 有他方引用（逐行打印�
 #         → 0 EXISTS_MATCH / 1 EXISTS_FOREIGN / 2 UNREACHABLE
 #   A 批（本文件）不产生 rc=3：没有任何删除动作，回滚不完整只能由 C 批的 rx_* 报告
 # ---------------------------------------------------------------------------
-ledger_recover() { # <owner> → 0 / 1 有 ERROR 行 / 5 不可用
+ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 不可用
     _ledger_require_lock || return 5
-    local owner="$1" i id f base rc=0 errs=0 tid pend
+    local owner="$1" i id f base rc=0 errs=0 dels=0 tid pend
     ledger_load || return 5
     _ledger_paths
 
@@ -780,51 +799,70 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 行 / 5 不可用
         done
     fi
 
-    # ② 逐个 open 事务：名下无待决资源 → 直接收尾；有 → 必须探测，缺钩子不得猜
+    # ② 逐个 open 事务：名下无待决资源 → 直接收尾；有 PREPARING/CREATED → 必须探测，缺钩子不得猜；
+    #    有 DELETING → 只报告、不收尾（删除重试属 C 批，见 §4.3 表下注）
     local -a open_ids=()
     for ((i = 0; i < _L_N_TXN; i++)); do
         [[ "${_L_TXN_STATE[$i]}" == "open" ]] && open_ids+=("${_L_TXN_ID[$i]}")
     done
+    local need_probe want_del
     for tid in ${open_ids[@]+"${open_ids[@]}"}; do
-        pend=0
+        pend=0; need_probe=0; want_del=0
         for ((i = 0; i < _L_N_RES; i++)); do
             [[ "${_L_TXN[$i]}" == "$tid" ]] || continue
-            case "${_L_STATE[$i]}" in PREPARING|CREATED|DELETING) pend=1 ;; esac
+            case "${_L_STATE[$i]}" in
+                # DELETING 只许"保持原状 + 报告"：推进 ACTIVE 等于宣称待删对象仍归本事务所有（S-29 / A-04）
+                DELETING)                pend=1; want_del=1 ;;
+                PREPARING|CREATED)       pend=1; need_probe=1 ;;
+            esac
         done
         if [[ $pend -eq 0 ]]; then
             ledger_txn_end "$tid" done >/dev/null || rc=5
             continue
         fi
-        if ! declare -F ledger_probe_resource >/dev/null 2>&1; then
-            _ledger_audit "probe-unavailable"
-            return 5
+        # 探测只为 PREPARING/CREATED 服务；只含 DELETING 的事务不需要钩子，也不许因缺钩子挡住报告
+        if [[ $need_probe -eq 1 ]]; then
+            if ! declare -F ledger_probe_resource >/dev/null 2>&1; then
+                _ledger_audit "probe-unavailable"
+                return 5
+            fi
+            for ((i = 0; i < _L_N_RES; i++)); do
+                [[ "${_L_TXN[$i]}" == "$tid" ]] || continue
+                case "${_L_STATE[$i]}" in
+                    PREPARING|CREATED) : ;;
+                    *) continue ;;
+                esac
+                # 钩子三态签名（§5.1）：0 EXISTS_MATCH / 1 EXISTS_FOREIGN / 2 UNREACHABLE
+                ledger_probe_resource "${_L_TYPE[$i]}" "${_L_NAME[$i]}" "${_L_IDENT[$i]}" "${_L_SESSION[$i]}"
+                case $? in
+                    0) _L_STATE[$i]="ACTIVE" ;;
+                    1) _L_STATE[$i]="ERROR"; _ledger_audit "foreign-resource" ;;
+                    2) _L_STATE[$i]="ERROR"; _ledger_audit "unreachable" ;;
+                    *) _L_STATE[$i]="ERROR"; _ledger_audit "probe-rc-invalid" ;;   # 契约外返回值按不可达处理，不猜
+                esac
+            done
+            if ! _ledger_write; then _ledger_discard; return 5; fi
         fi
-        for ((i = 0; i < _L_N_RES; i++)); do
-            [[ "${_L_TXN[$i]}" == "$tid" ]] || continue
-            case "${_L_STATE[$i]}" in
-                PREPARING|CREATED|DELETING) : ;;
-                *) continue ;;
-            esac
-            ledger_probe_resource "${_L_TYPE[$i]}" "${_L_NAME[$i]}" "${_L_IDENT[$i]}" "${_L_SESSION[$i]}"
-            case $? in
-                0) _L_STATE[$i]="ACTIVE" ;;
-                1) _L_STATE[$i]="ERROR"; _ledger_audit "foreign-resource" ;;
-                *) _L_STATE[$i]="ERROR"; _ledger_audit "unreachable" ;;
-            esac
-        done
-        if ! _ledger_write; then _ledger_discard; return 5; fi
+        # 有 DELETING 就**不收尾**：事务保持 open，等 C 批 rx_* 重试删除，达 3 次仍失败才转 ERROR（§4.3）
+        if [[ $want_del -eq 1 ]]; then
+            _ledger_audit "deleting-pending"
+            continue
+        fi
         ledger_txn_end "$tid" done >/dev/null || rc=5
     done
 
-    # ③ ERROR 行汇总（不自动推进，交人工）
-    errs=0
+    # ③ ERROR 行汇总（不自动推进，交人工）+ 待 C 批重试的 DELETING 行（同样不推进）
+    errs=0; dels=0
     for ((i = 0; i < _L_N_RES; i++)); do
-        [[ "${_L_STATE[$i]}" == "ERROR" ]] || continue
         [[ "${_L_OWNER[$i]}" == "$owner" ]] || continue
-        printf 'ERROR\t%s\t%s\t%s\n' "${_L_RES_ID[$i]}" "${_L_TYPE[$i]}" "${_L_NAME[$i]}"
-        errs=$((errs + 1))
+        case "${_L_STATE[$i]}" in
+            ERROR)    printf 'ERROR\t%s\t%s\t%s\n' "${_L_RES_ID[$i]}" "${_L_TYPE[$i]}" "${_L_NAME[$i]}"
+                      errs=$((errs + 1)) ;;
+            DELETING) printf 'DELETING\t%s\t%s\t%s\n' "${_L_RES_ID[$i]}" "${_L_TYPE[$i]}" "${_L_NAME[$i]}"
+                      dels=$((dels + 1)) ;;
+        esac
     done
     [[ $rc -eq 5 ]] && return 5
-    [[ $errs -gt 0 ]] && return 1
+    [[ $errs -gt 0 || $dels -gt 0 ]] && return 1
     return 0
 }

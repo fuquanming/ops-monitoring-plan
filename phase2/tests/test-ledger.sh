@@ -397,4 +397,60 @@ else
 fi
 _ledger_reset_arrays
 
+# ---------------------------------------------------------------------------
+# L-19 / L-20：recover 的 DELETING 与钩子三态（S-29 / A-04、A-09）
+#   二者的判定都要持锁，MSYS 无 flock 时只能 SKIP，不得计 PASS
+# ---------------------------------------------------------------------------
+echo "== L-19 recover：DELETING 不得推进 ACTIVE（S-29 / A-04）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-19 无 flock，recover 需要持锁"
+else
+    re_ledger
+    need_lock || true
+    tid="$(ledger_txn_begin uninstall a_b)"     # op 白名单是 install|uninstall|adopt，写 remove 会 rc=5
+    ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+    ledger_set_state a_b CREATED >/dev/null
+    ledger_set_state a_b DELETING >/dev/null
+    # 只含 DELETING 的事务必须**不需要** probe 钩子就能报告：删除重试是 C 批的事
+    unset -f ledger_probe_resource 2>/dev/null || true
+    out="$(ledger_recover stack)"; rc=$?
+    if [[ $rc -eq 1 ]]; then pass "L-19 有待重试 DELETING → rc=1"; else fail "L-19 rc=$rc（期望 1，不得报 0）"; fi
+    ledger_get a_b
+    assert_eq "DELETING" "${LEDGER_F[5]:-}" "L-19 DELETING 未被改写成 ACTIVE"
+    case "$out" in
+        *DELETING*) pass "L-19 stdout 报告了待重试对象" ;;
+        *)          fail "L-19 stdout 未报告 DELETING 行：$out" ;;
+    esac
+    if ledger_txn_scan | grep -qF -- "$tid"; then
+        pass "L-19 事务保持 open（删除未重试成功前不得收尾）"
+    else
+        fail "L-19 事务被提前收尾，C 批失去重试入口"
+    fi
+    ledger_unlock
+fi
+
+echo "== L-20 recover：钩子三态 0/1/2（S-29 / A-09）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-20 无 flock，recover 需要持锁"
+else
+    for want in 0 1 2; do
+        re_ledger
+        need_lock || true
+        tid="$(ledger_txn_begin install a_b)"
+        ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+        # shellcheck disable=SC2317
+        ledger_probe_resource() { return "$want"; }
+        ledger_recover stack >/dev/null; rc=$?
+        ledger_get a_b
+        got="${LEDGER_F[5]:-}"
+        case "$want" in
+            0) if [[ "$got" == "ACTIVE" && $rc -eq 0 ]]; then pass "L-20 钩子 0（EXISTS_MATCH）→ ACTIVE"; else fail "L-20 钩子 0 得到 $got / rc=$rc"; fi ;;
+            1) if [[ "$got" == "ERROR" && $rc -eq 1 ]]; then pass "L-20 钩子 1（EXISTS_FOREIGN）→ ERROR"; else fail "L-20 钩子 1 得到 $got / rc=$rc"; fi ;;
+            2) if [[ "$got" == "ERROR" && $rc -eq 1 ]]; then pass "L-20 钩子 2（UNREACHABLE）→ ERROR"; else fail "L-20 钩子 2 得到 $got / rc=$rc"; fi ;;
+        esac
+        unset -f ledger_probe_resource 2>/dev/null || true
+        ledger_unlock
+    done
+fi
+
 finish_case "ledger"
