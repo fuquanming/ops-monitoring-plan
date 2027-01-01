@@ -127,7 +127,11 @@ _device_probe_base() {
 # 祖先链判定：<已规范化的绝对路径>，从它的父目录一路判到 `/`。
 #   不强求逐级 stat 的原子性：bash 没有"基于目录 fd 相对操作"的能力，
 #   这条检查只能缩小窗口、不能消灭窗口（残留风险见设计文档 §10.7）。
-#   但凡是判定不出来的（stat 缺失/无输出、`-O` 与 stat 打架）一律判否。
+#   但凡是判定不出来的（stat 缺失/无输出、`-O` 与 stat 打架）一律判否：
+#   两个方向都查——`-O` 说是我的而 stat 说不是我 → 否；stat 说属主是我而
+#   `-O` 说不是我的 → 也否（后者补的是审计 A-16：stat 桩把任意目录谎报成
+#   "当前用户所有"时，`_device_probe_ancestor_ok` 会按"自己拥有"的宽口径放行，
+#   有了反向交叉校验就先被矛盾挡掉。两个方向都依赖 stat 之外的内核事实）。
 _device_probe_chain_ok() {
     local real="${1:-}" parent owner mode
     [[ -n "$real" && "$real" == /* ]] || return 1
@@ -140,11 +144,43 @@ _device_probe_chain_ok() {
         if [[ -O "$parent" ]] && [[ "$owner" != "${EUID:-}" ]]; then
             return 1
         fi
+        if [[ ! -O "$parent" ]] && [[ "$owner" == "${EUID:-}" ]]; then
+            return 1
+        fi
         _device_probe_ancestor_ok "$owner" "$mode" || return 1
         [[ "$parent" == "/" ]] && return 0
         parent="${parent%/*}"
         [[ -z "$parent" ]] && parent="/"
     done
+}
+
+# 信号退出清理（INT/TERM/HUP 路径，审计 A-14）：<探针目录> <节点路径>
+#   为什么要独立成函数而不是留在 trap 里的内联闭包：内联写法 `rm … ; rmdir … ; dir=''`
+#   有三个洞——① rm 失败不报，② rmdir 失败不报，③ 即使 rmdir 失败也把 dir 清空，
+#   于是"信号路径看起来干净"而现场其实留着目录。改成函数后可以：
+#     1) 先看对象是否真的存在（`-e`/`-L` 判定，不靠删除命令的返回值）；
+#     2) 删完**复核**：节点仍在 / 目录仍在 → 打印绝对路径并返回 1；
+#     3) 幂等：对象已不存在时直接返回 0，重复收到信号再清一次也不会报假错
+#        （审计表 T-06「清理中再次收到信号」）；
+#     4) 只删调用方显式传入的那两个对象，不做任何递归删除。
+#   本函数运行在探针子 shell 内、由 trap 调用，因此不读调用方局部变量，一律走参数。
+_probe_signal_cleanup() {
+    local dir="${1:-}" node="${2:-}" rc=0
+    if [[ -n "$node" && ( -e "$node" || -L "$node" ) ]]; then
+        rm -f -- "$node" 2>/dev/null
+        if [[ -e "$node" || -L "$node" ]]; then
+            printf '[告警] 信号退出：设备节点清理失败，残留路径待人工清理：%s\n' "$node" >&2
+            rc=1
+        fi
+    fi
+    if [[ -n "$dir" && ( -e "$dir" || -L "$dir" ) ]]; then
+        rmdir -- "$dir" 2>/dev/null
+        if [[ -e "$dir" || -L "$dir" ]]; then
+            printf '[告警] 信号退出：探针目录清理失败，残留路径待人工清理：%s\n' "$dir" >&2
+            rc=1
+        fi
+    fi
+    return "$rc"
 }
 
 # 设备节点能力探针：<能创建>、<能删除>、<清理干净> 三者必须同时成立。
@@ -164,7 +200,9 @@ _device_probe_chain_ok() {
 #        绝不因为"想让测试全绿"而吞掉清理失败；复核不过的目录无法证明归属，
 #        **不删**，只打印绝对路径交给人工（审计 A-06）；
 #     6) umask 与 INT/TERM/HUP 清理 trap 都在子 shell 内，异常退出不留目录、
-#        也不污染调用方的 umask（审计 A-05）。SIGKILL 无法拦，只能靠残留路径识别。
+#        也不污染调用方的 umask（审计 A-05）。信号路径的清理同样要复核结果：
+#        节点/目录仍在就打绝对路径并判失败（审计 A-14，见 `_probe_signal_cleanup`）。
+#        SIGKILL 无法拦，只能靠残留路径识别。
 #   已知限制：① 探针与真正夹具不在同一文件系统。本组的退出清理本身就要求 `rm` 在
 #   工作根可用，探针只用来判定"这台机器的 mknod 语义是否可清理"；两者结论一致时
 #   用例才执行，见设计文档 §8.1。② 检查与使用之间仍有 TOCTOU 窗口，bash 无目录 fd
@@ -191,27 +229,29 @@ device_node_usable() {
         dir=''
         node=''
         rc=1
-        cleanup_probe() {
-            [[ -n "${node:-}" ]] && rm -f -- "$node" 2>/dev/null
-            [[ -n "${dir:-}" ]] && rmdir -- "$dir" 2>/dev/null
-            dir=''
-        }
-        trap 'cleanup_probe; exit 1' INT TERM HUP
+        trap '_probe_signal_cleanup "$dir" "$node"; exit 1' INT TERM HUP
         umask 077
         dir="$(mktemp -d "$base/.phase2-tar-devprobe.XXXXXX" 2>/dev/null)" || exit 1
         # 建后复核：真目录、非链接、属主是自己、权限必须是 0700（A-03）。
         # 复核不过一律判否；无法证明归属时不删（删错别人的东西更糟），只打绝对路径。
+        # 三条失败分支都先把 `dir` 清空再退出：信号 trap 只认 `dir`/`node` 这两个
+        # 变量，清空等于告诉 trap「这个对象我证明不了归属，别动它」——否则信号恰好
+        # 落在复核失败与 exit 之间的窗口里，trap 就会去 rmdir 一个我们刚说过不删的目录
+        # （审计 A-06「保留」口径与 A-14「信号路径也清理」的交叉点）。
         if [[ ! -d "$dir" || -L "$dir" ]]; then
             printf '[提示] 设备探针目录不可信（可能是链接或被替换），未删除，待人工确认：%s\n' "$dir" >&2
+            dir=''
             exit 1
         fi
         if [[ ! -O "$dir" ]]; then
             printf '[提示] 设备探针目录属主不是当前用户，未删除，待人工清理：%s\n' "$dir" >&2
+            dir=''
             exit 1
         fi
         dmode="$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%Lp' "$dir" 2>/dev/null)"
         if [[ "$dmode" != "700" ]]; then
             printf '[提示] 设备探针目录权限不是 0700（实际「%s」），未删除，待人工清理：%s\n' "${dmode:-空}" "$dir" >&2
+            dir=''
             exit 1
         fi
         node="$dir/chardev"
@@ -244,17 +284,55 @@ TMP="$(mktemp -d "$WR/.tar-test.XXXXXX")" || {
     workroot_unlock
     exit 12
 }
-# 探针夹具根（TMPDIR 下本进程独占的 0700 目录）的退出清理：
-#   只删「名字符合预期 + 仍是我建的目录 + 不是链接」的那一个，其余只告警不删。
+# 探针夹具根（TMPDIR 下本进程独占的 0700 目录）的退出清理。
+#   审计 A-15 指出的旧实现有三个问题，这里逐条改掉：
+#     ① `rm -rf … || true` 把失败吞成成功 → 现在删完复核 `-e`/`-L`，仍在就判失败；
+#     ② 不清 `PROBE_ROOT` 时返回 0、不影响退出码 → 现在残留会把 EXIT trap 里的
+#        `trap_rc` 抬到 21（`workroot_exit_code_map` 把非 0 清理码归到 20），
+#        即"探针根留下现场"不可能再以 rc=0 结束；
+#     ③ 只凭名字/属主/非链接就递归删除，缺对象身份 → 现在要求根目录里存在创建时
+#        写下的身份标记 `.phase2-probe-root`，内容必须等于创建时的绝对路径。
+#   四道条件全过才 `rm -rf`；任一条不满足一律「只告警不删」，并打印绝对路径。
+#   幂等：PROBE_ROOT 为空或已不存在 → 直接返回 0（重复调用、未创建都不报错）。
 _probe_root_cleanup() {
-    [[ -n "${PROBE_ROOT:-}" && -d "${PROBE_ROOT:-}" ]] || return 0
-    [[ -L "${PROBE_ROOT:-}" ]] && { printf '[告警] 探针根目录已被替换为链接，不自动清理：%s\n' "$PROBE_ROOT" >&2; return 0; }
-    [[ -O "${PROBE_ROOT:-}" ]] || { printf '[告警] 探针根目录属主已变，不自动清理：%s\n' "$PROBE_ROOT" >&2; return 0; }
-    case "${PROBE_ROOT##*/}" in
-        .phase2-probe.*) rm -rf -- "$PROBE_ROOT" 2>/dev/null || true ;;
-        *) printf '[告警] 探针根目录名不符预期，不自动清理：%s\n' "$PROBE_ROOT" >&2 ;;
-    esac
-    return 0
+    local root="${PROBE_ROOT:-}" token="${PROBE_ROOT_TOKEN:-}" marker='' rc=0
+    [[ -n "$root" ]] || return 0
+    [[ -e "$root" || -L "$root" ]] || return 0
+    if [[ -L "$root" ]]; then
+        printf '[告警] 探针根目录已被替换为链接，不自动清理（残留路径待人工处理）：%s\n' "$root" >&2
+        rc=1
+    elif [[ ! -d "$root" ]]; then
+        printf '[告警] 探针根路径已不是目录，不自动清理（残留路径待人工处理）：%s\n' "$root" >&2
+        rc=1
+    elif [[ ! -O "$root" ]]; then
+        printf '[告警] 探针根目录属主已变，不自动清理（残留路径待人工处理）：%s\n' "$root" >&2
+        rc=1
+    elif [[ "${root##*/}" != .phase2-probe.* ]]; then
+        printf '[告警] 探针根目录名不符预期，不自动清理（残留路径待人工处理）：%s\n' "$root" >&2
+        rc=1
+    elif [[ -z "$token" ]] || [[ ! -f "$root/.phase2-probe-root" ]] || [[ -L "$root/.phase2-probe-root" ]]; then
+        printf '[告警] 探针根目录缺身份标记，无法证明是本进程所建，不自动清理（残留路径待人工处理）：%s\n' "$root" >&2
+        rc=1
+    else
+        IFS= read -r marker < "$root/.phase2-probe-root" 2>/dev/null || marker=''
+        if [[ "$marker" != "$token" ]]; then
+            printf '[告警] 探针根目录身份标记不符，不自动清理（残留路径待人工处理）：%s\n' "$root" >&2
+            rc=1
+        else
+            rm -rf -- "$root" 2>/dev/null
+            if [[ -e "$root" || -L "$root" ]]; then
+                printf '[告警] 探针根目录删除失败（残留路径待人工清理）：%s\n' "$root" >&2
+                rc=1
+            fi
+        fi
+    fi
+    # 残留必须影响最终退出码。`trap_rc` 只在 EXIT trap 上下文里存在（trap 体先
+    # `trap_rc=$?` 再调本函数，`workroot_script_exit` 在下一句才读它）；被测试
+    # 直接调用时不存在该变量，就只返回状态、不去污染调用方。
+    if [[ $rc -ne 0 ]] && [[ -n "${trap_rc+x}" ]]; then
+        trap_rc=21
+    fi
+    return "$rc"
 }
 trap 'trap_rc=$?
       unset -f rm rmdir 2>/dev/null
@@ -385,7 +463,20 @@ fi
 # ---------------------------------------------------------------------------
 _probe_stat_mode() { stat -c '%a' -- "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
 PROBE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/.phase2-probe.XXXXXX" 2>/dev/null)" || PROBE_ROOT=''
-[[ -n "$PROBE_ROOT" ]] && { chmod 700 "$PROBE_ROOT" 2>/dev/null || true; }
+# 身份标记（审计 A-15）：退出时的递归删除不能只凭「名字像 + 属主是我 + 不是链接」，
+#   再加一条「目录里有我建根时写下的标记，内容等于该根的绝对路径」。标记写不进去
+#   说明这个根不可信，直接放弃使用（此刻目录还是空的，rmdir 就能干净收场）。
+PROBE_ROOT_TOKEN=''
+if [[ -n "$PROBE_ROOT" ]]; then
+    chmod 700 "$PROBE_ROOT" 2>/dev/null || true
+    PROBE_ROOT_TOKEN="$PROBE_ROOT"
+    if ! printf '%s\n' "$PROBE_ROOT_TOKEN" > "$PROBE_ROOT/.phase2-probe-root" 2>/dev/null; then
+        printf '[告警] 探针夹具根身份标记写入失败，放弃使用该根：%s\n' "$PROBE_ROOT" >&2
+        rmdir -- "$PROBE_ROOT" 2>/dev/null || printf '[告警] 探针夹具根残留待人工清理：%s\n' "$PROBE_ROOT" >&2
+        PROBE_ROOT=''
+        PROBE_ROOT_TOKEN=''
+    fi
+fi
 
 # 9a) 父目录信任边界（S-04 + A-01）：私有目录放行；组/其他人可写且无 sticky 的判否；
 #     最终目录 0700 但祖先可写 → 必须判否（"最终目录可信"不等于"路径可信"）
@@ -457,6 +548,12 @@ perm_case allow "$ME" 0700 "A-04 四位 0700 按实际属主放行"
 perm_case deny  "$ME" 8700 "A-04 四位首位非八进制 8700 判否"
 perm_case deny  "$ME" x700 "A-04 四位首位非数字 x700 判否"
 perm_case deny  "$ME" 00700 "五位串判否"
+# T-04：stat 可能给出畸形权限串（外部命令正常退出但输出是垃圾）。纯函数层必须
+#   一律判否，不能让「非数字串」走进位运算被当成某几位。
+perm_case deny  "$ME" "rwxr-xr-x" "非数字权限串判否（T-04）"
+perm_case deny  "$ME" ""     "空权限串判否（T-04）"
+perm_case deny  "$ME" "70x"  "含非八进制字符判否（T-04）"
+perm_case deny  "$ME" " 700" "带前导空格的权限串判否（T-04）"
 # 祖先链判定（A-01）：祖先只需「除我和 root 外没人能改这一级条目」
 anc_case() {    # <allow|deny> <属主 uid> <权限串> <说明>
     local want="$1" owner="$2" mode="$3" what="$4" got
@@ -620,6 +717,28 @@ else
         skip "以 root 运行时 stat 谎报属主 0 与真实属主不可区分（-O 恒真），该负例需非 root 执行"
     fi
 
+    # T-04：stat 正常退出但输出是垃圾（空输出 / 非数字属主）。两个方向都要判否，
+    #   否则桩只要不 exit 1 就能把「读不出属主」伪装成「读到了」。
+    STUB_EMPTY="$TMP/stub-empty"
+    mkdir -p "$STUB_EMPTY"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB_EMPTY/stat"
+    chmod +x "$STUB_EMPTY/stat" 2>/dev/null || true
+    if ( PATH="$STUB_EMPTY:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
+        fail "stat 输出为空时设备探针仍放行父目录（应 fail-closed，T-04）"
+    else
+        pass "stat 输出为空时判否（fail-closed，T-04）"
+    fi
+
+    STUB_GARBAGE="$TMP/stub-garbage"
+    mkdir -p "$STUB_GARBAGE"
+    printf '#!/usr/bin/env bash\ncase "$*" in *%%u*) printf "abc\\n" ;; *%%a*) printf "rwxr-xr-x\\n" ;; *) printf "garbage\\n" ;; esac\n' > "$STUB_GARBAGE/stat"
+    chmod +x "$STUB_GARBAGE/stat" 2>/dev/null || true
+    if ( PATH="$STUB_GARBAGE:$PATH"; _device_probe_base "$PROBE_TRUSTED" >/dev/null 2>&1 ); then
+        fail "stat 返回非数字属主/权限串时设备探针仍放行（应 fail-closed，T-04）"
+    else
+        pass "stat 返回非数字属主/权限串时判否（fail-closed，T-04）"
+    fi
+
     STUB_UNAME="$TMP/stub-uname"
     mkdir -p "$STUB_UNAME"
     printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_UNAME/uname"
@@ -668,6 +787,121 @@ else
         skip "环境不具备设备探针能力（两实例均 rc=$probe_a，未创建节点），并发隔离未本地验证；目标 Linux 必须执行"
     else
         fail "设备探针并发结论不一致：a=$probe_a b=$probe_b"
+    fi
+fi
+
+# 9g) 清理闭环（A-14/A-15 + T-01/T-02/T-06/T-07）：把两个清理函数当被测对象，
+#     直接造「删不掉」的现场，验证它们**报告**失败而不是返回成功。
+#     这些断言不依赖 mknod/chmod 是否可用，所以在 Windows 上也是实打实执行的
+#     （不像 S-11/S-12 实机负例那样只能 SKIP）。每条负例结束都把现场删干净，
+#     避免用例自己制造残留。
+if [[ -z "$PROBE_ROOT" ]]; then
+    skip "探针夹具根不可用：清理闭环断言未本地验证"
+else
+    _probe_list_in() {  # <目录> → 该目录下的探针临时目录名（无则空）
+        local d="$1" n
+        for n in "$d"/.phase2-tar-devprobe.*; do
+            [[ -e "$n" || -L "$n" ]] || continue
+            printf '%s ' "${n##*/}"
+        done
+    }
+
+    # 9g-1 T-01：目录非空 → rmdir 必失败 → 必须返回非 0、打印残留绝对路径、保留现场
+    SIG_DIR="$PROBE_ROOT/signal-cleanup"
+    mkdir -p "$SIG_DIR"
+    printf 'x\n' > "$SIG_DIR/stub"
+    sig_err="$TMP/signal-cleanup.err"
+    _probe_signal_cleanup "$SIG_DIR" "" 2> "$sig_err"; sig_rc=$?
+    if [[ $sig_rc -ne 0 && -d "$SIG_DIR" ]] && grep -qF -- "$SIG_DIR" "$sig_err" 2>/dev/null; then
+        pass "信号清理失败时返回非 0 并打印残留绝对路径（A-14/T-01）"
+    else
+        fail "信号清理失败被吞（rc=$sig_rc，目录仍在=$( [[ -d "$SIG_DIR" ]] && printf 是 || printf 否 )，输出：$(tr '\n' ' ' < "$sig_err" 2>/dev/null)）"
+    fi
+    # 9g-2 T-06：清干净后重复调用必须成功（信号在清理过程中再次到达时的语义）
+    rm -f -- "$SIG_DIR/stub"
+    _probe_signal_cleanup "$SIG_DIR" "" 2>/dev/null; sig_rc=$?
+    _probe_signal_cleanup "$SIG_DIR" "" 2>/dev/null; sig_rc2=$?
+    if [[ $sig_rc -eq 0 && $sig_rc2 -eq 0 && ! -e "$SIG_DIR" ]]; then
+        pass "信号清理幂等：清干净后重复调用仍返回 0 且目录已消失（T-06）"
+    else
+        fail "信号清理不幂等（第一次 rc=$sig_rc，第二次 rc=$sig_rc2，目录残留在=$( [[ -e "$SIG_DIR" ]] && printf 是 || printf 否 )）"
+    fi
+    # 9g-3 A-14：节点与目录都存时一次清掉，且返回 0
+    SIG_NODE_DIR="$PROBE_ROOT/signal-node"
+    mkdir -p "$SIG_NODE_DIR"
+    printf 'nodepayload\n' > "$SIG_NODE_DIR/chardev"
+    _probe_signal_cleanup "$SIG_NODE_DIR" "$SIG_NODE_DIR/chardev" 2>/dev/null; sig_rc=$?
+    if [[ $sig_rc -eq 0 && ! -e "$SIG_NODE_DIR" ]]; then
+        pass "信号清理同时删除节点与探针目录并返回 0（A-14）"
+    else
+        fail "信号清理未同时清掉节点与目录（rc=$sig_rc，目录残留=$( [[ -e "$SIG_NODE_DIR" ]] && printf 是 || printf 否 )）"
+    fi
+
+    # 以下探针根用例都在子 shell 里改 PROBE_ROOT/PROBE_ROOT_TOKEN，避免污染本进程的
+    # 退出清理（否则真正的夹具根就没人删了）。
+    # 9g-4 A-15 正例：名字 + 身份标记都对 → 递归删除并返回 0
+    PR_OK="$PROBE_ROOT/.phase2-probe.good"
+    mkdir -p "$PR_OK/inner"
+    printf '%s\n' "$PR_OK" > "$PR_OK/.phase2-probe-root"
+    ( PROBE_ROOT="$PR_OK"; PROBE_ROOT_TOKEN="$PR_OK"; _probe_root_cleanup ) 2>/dev/null; pr_rc=$?
+    if [[ $pr_rc -eq 0 && ! -e "$PR_OK" ]]; then
+        pass "探针根清理：身份标记匹配时递归删除并返回 0（A-15）"
+    else
+        fail "探针根清理正例失败（rc=$pr_rc，残留=$( [[ -e "$PR_OK" ]] && printf 是 || printf 否 )）"
+    fi
+    # 9g-5 A-15：名字不符预期 → 不删、告警带绝对路径、返回非 0
+    PR_NAME="$TMP/not-a-probe-root"
+    mkdir -p "$PR_NAME"
+    printf '%s\n' "$PR_NAME" > "$PR_NAME/.phase2-probe-root"
+    pr_err="$TMP/probe-root-name.err"
+    ( PROBE_ROOT="$PR_NAME"; PROBE_ROOT_TOKEN="$PR_NAME"; _probe_root_cleanup ) 2> "$pr_err"; pr_rc=$?
+    if [[ $pr_rc -ne 0 && -d "$PR_NAME" ]] && grep -qF -- "$PR_NAME" "$pr_err" 2>/dev/null; then
+        pass "探针根名不符预期时不删除、告警带绝对路径、返回非 0（A-15）"
+    else
+        fail "探针根名不符预期时仍删/未报（rc=$pr_rc，目录仍在=$( [[ -d "$PR_NAME" ]] && printf 是 || printf 否 )，输出：$(tr '\n' ' ' < "$pr_err" 2>/dev/null)）"
+    fi
+    rm -rf -- "$PR_NAME"
+    # 9g-6 A-15：缺身份标记（或标记不符）→ 同样不删、返回非 0（防御路径替换后的递归删除）
+    PR_NOMARK="$PROBE_ROOT/.phase2-probe.nomark"
+    mkdir -p "$PR_NOMARK"
+    pr_err="$TMP/probe-root-nomark.err"
+    ( PROBE_ROOT="$PR_NOMARK"; PROBE_ROOT_TOKEN="$PR_NOMARK"; _probe_root_cleanup ) 2> "$pr_err"; pr_rc=$?
+    if [[ $pr_rc -ne 0 && -d "$PR_NOMARK" ]] && grep -qF -- "$PR_NOMARK" "$pr_err" 2>/dev/null; then
+        pass "探针根缺身份标记时不删除、打印绝对路径、返回非 0（A-15）"
+    else
+        fail "探针根缺身份标记时仍删/未报（rc=$pr_rc，目录仍在=$( [[ -d "$PR_NOMARK" ]] && printf 是 || printf 否 )）"
+    fi
+    printf 'x\n' > "$PR_NOMARK/extra"
+    printf '%s\n' "/somewhere/else" > "$PR_NOMARK/.phase2-probe-root"
+    ( PROBE_ROOT="$PR_NOMARK"; PROBE_ROOT_TOKEN="$PR_NOMARK"; _probe_root_cleanup ) 2>/dev/null; pr_rc=$?
+    if [[ $pr_rc -ne 0 && -d "$PR_NOMARK" ]]; then
+        pass "探针根身份标记内容不符时不删除并返回非 0（A-15 对象身份保护）"
+    else
+        fail "探针根身份标记不符时仍删/返回 0（rc=$pr_rc，目录仍在=$( [[ -d "$PR_NOMARK" ]] && printf 是 || printf 否 )）"
+    fi
+    rm -rf -- "$PR_NOMARK"
+    # 9g-7 T-02：清理失败必须影响最终退出码——EXIT trap 里 `trap_rc` 是全局量，
+    #     `_probe_root_cleanup` 残留时把它抬到 21（映射表再把非 0 归到 20），
+    #     也就是"探针根留下现场"不可能再以 rc=0 结束。
+    PR_RC="$TMP/not-a-probe-root-rc"
+    mkdir -p "$PR_RC"
+    fold_out="$( ( trap_rc=0; PROBE_ROOT="$PR_RC"; PROBE_ROOT_TOKEN="$PR_RC"; _probe_root_cleanup >/dev/null 2>&1; printf 'rc=%s trap_rc=%s\n' "$?" "$trap_rc" ) )"
+    if [[ "$fold_out" == "rc=1 trap_rc=21" ]]; then
+        pass "探针根残留把 EXIT trap 的 trap_rc 抬到 21（A-15/T-02，不影响 rc=0 正常路径）"
+    else
+        fail "探针根残留未折叠进退出码（期望 rc=1 trap_rc=21，实际 ${fold_out}）"
+    fi
+    rm -rf -- "$PR_RC"
+
+    # 9g-8 T-07：两套清理机制分离——探针临时目录只落在 TMPDIR（PROBE_ROOT），
+    #     不会落进测试工作区 $TMP，因此工作区 EXIT trap 与探针清理互不依赖。
+    tmp_before="$(_probe_list_in "$TMP")"
+    ( TMPDIR="$PROBE_ROOT"; device_node_usable ) >/dev/null 2>&1 || true
+    tmp_after="$(_probe_list_in "$TMP")"
+    if [[ "$tmp_before" == "$tmp_after" ]]; then
+        pass "设备探针临时目录不落在测试工作区（TMPDIR 与 \$TMP 两套清理互不干扰，T-07）"
+    else
+        fail "设备探针临时目录落进了测试工作区：前=[${tmp_before}] 后=[${tmp_after}]"
     fi
 fi
 
