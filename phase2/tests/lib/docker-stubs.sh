@@ -16,10 +16,12 @@
 #   race_net/<name>               存在时：下一次 `network inspect` **回答旧 ID 后**把网络换成新 ID
 #   compose_version               版本行（默认 `Docker Compose version v2.24.0`）
 #   compose_v1                    存在时 `docker compose version` 输出 v1 形态（测硬门槛）
-#   compose_ps                    `compose ps --all --format json` 的原始输出
+#   compose_ps                    `compose ps --all --format json` 的原始输出（只有真实字段）
 #   ps_fail / config_fail / fail_up / fail_down / docker_info_fail / fail_pull
 #                                 对应命令失败（模拟 daemon 不可达 / 配置错 / 拉取失败）
-#   containers                    每行 `<id> <name> <state> <service> <project>`，供 `docker ps` 过滤
+#   containers                    每行 `<cid>\t<name>\t<state>\t<svc>\t<project>\t<owner>\t<gen>\t<root>\t<health>`，
+#                                 供 `docker ps --filter label=com.docker.compose.project=...` 按
+#                                 `--format` 模板渲染（`.Label "k"` 由这里取值，缺标签渲染成空）
 #   pull_id / pull_digest         `pull` 成功后写入镜像的 Id / RepoDigest
 #   new_net_id / next_net_seq     `network create` 分配的 ID（不指定则按序号派生）
 #
@@ -143,6 +145,8 @@ case "$cmd1" in
             fi
             ;;
           *'index .Labels'*)
+            # 模拟"stderr 合并后诊断行排在值前面"：审计 B-R4 的回归开关
+            [[ -f "$state/label_noise" ]] && echo "WARNING: Error loading config file: /root/.docker/config.json: permission denied"
             key="${fmt#*\"}"; key="${key%%\"*}"
             val="$(grep -F -- "$key=" "$state/net_labels/$name" 2>/dev/null | head -n 1)"
             if [[ -n "$val" ]]; then printf '%s\n' "${val#*=}"; else printf '<no value>\n'; fi
@@ -238,17 +242,54 @@ case "$cmd1" in
           *) dig="${ref%:*}@sha256:$(hexid "dig:$ref")" ;;
         esac
     fi
+    [[ "$dig" == *"@"* ]] || dig="${ref%@*}@$dig"
     printf '%s\n' "$dig" > "$state/repodigests/$k"
     printf '%s\n' "$ref"
     exit 0 ;;
   ps)
     want=""
+    fmt=""
     for a in "$@"; do case "$a" in label=com.docker.compose.project=*) want="${a#label=com.docker.compose.project=}" ;; esac; done
+    fmt="$(fmt_arg "$@" || true)"
+    if [[ -f "$state/ps_fail" ]]; then
+        echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+        exit 1
+    fi
     [[ -f "$state/containers" ]] || exit 0
-    while read -r cid cname cstate csvc cproj; do
+    # 往 stdout 打一行诊断文本（模拟 docker 把 WARNING 混进标准输出）：探测必须判"无法判定"
+    [[ -f "$state/ps_noise" ]] && echo "WARNING: Error loading config file: /root/.docker/config.json"
+    # 每行：cid\tname\tstate\tsvc\tproject\towner\tgen\troot\thealth
+    while IFS=$'\t' read -r cid cname cstate csvc cproj cowner cgen croot chealth; do
         [[ -n "$cid" ]] || continue
         [[ -n "$want" && "$cproj" != "$want" ]] && continue
-        printf '%s %s %s %s\n' "$cid" "$cname" "$cstate" "$csvc"
+        if [[ -z "$fmt" ]]; then
+            printf '%s %s %s %s\n' "$cid" "$cname" "$cstate" "$csvc"
+            continue
+        fi
+        # 按 `--format` 模板替换占位符（等价于真实 `docker ps --format`）：
+        # `.Label "k"` 允许任意组合，输出结构由被测代码的模板决定，桩不预设列序。
+        status="$cstate"
+        case "$cstate:$chealth" in
+            running:healthy)   status="Up 2 minutes (healthy)" ;;
+            running:starting)  status="Up 3 seconds (health: starting)" ;;
+            running:unhealthy) status="Up 2 minutes (unhealthy)" ;;
+            running:*)         status="Up 2 minutes" ;;
+            exited:*)          status="Exited (0) 2 minutes ago" ;;
+            *)                 status="$cstate" ;;
+        esac
+        out="$fmt"
+        out="${out//'{{.ID}}'/$cid}"
+        out="${out//'{{.Names}}'/$cname}"
+        out="${out//'{{.State}}'/$cstate}"
+        out="${out//'{{.Status}}'/$status}"
+        for pair in "com.docker.compose.project=$cproj" "com.docker.compose.service=$csvc" \
+                    "io.monitoring.owner=$cowner" "io.monitoring.generation=$cgen" \
+                    "io.monitoring.root=$croot"; do
+            k="${pair%%=*}"
+            v="${pair#*=}"
+            out="${out//"{{.Label \"$k\"}}"/$v}"
+        done
+        printf '%b\n' "$out"
     done < "$state/containers"
     exit 0 ;;
   compose)
@@ -315,7 +356,7 @@ docker_stub_reset() {
         "$STUB_STATE/fail_down" "$STUB_STATE/docker_info_fail" "$STUB_STATE/fail_pull" \
         "$STUB_STATE/containers" "$STUB_STATE/pull_id" "$STUB_STATE/pull_digest" \
         "$STUB_STATE/new_net_id" "$STUB_STATE/next_net_seq" "$STUB_STATE/daemon_fail" \
-        "$STUB_STATE/repodigest_fail"
+        "$STUB_STATE/repodigest_fail" "$STUB_STATE/label_noise" "$STUB_STATE/ps_noise"
     return 0
 }
 
@@ -331,6 +372,8 @@ docker_stub_add_network() {
 }
 
 # 造一个本地镜像：<ref> <sha256:id> [repoDigest...]
+# repoDigest 允许只写 `sha256:...`：真实 `RepoDigests` 一定是 `repo@sha256:...` 形态，
+# 桩按 ref 的仓库部分补齐前缀，免得夹具写出真实 Docker 不存在的裸 digest 行。
 docker_stub_add_image() {
     local ref="${1:-}" id="${2:-}" k=""
     shift 2 || return 1
@@ -338,16 +381,35 @@ docker_stub_add_image() {
     printf '%s\n' "$id" > "$STUB_STATE/images/$k" || return 1
     : > "$STUB_STATE/repodigests/$k"
     local d
-    for d in "$@"; do printf '%s\n' "$d" >> "$STUB_STATE/repodigests/$k"; done
+    for d in "$@"; do
+        [[ "$d" == *"@"* ]] || d="${ref%@*}@$d"
+        printf '%s\n' "$d" >> "$STUB_STATE/repodigests/$k"
+    done
     return 0
 }
 
-# 造 `compose ps --format json` 的输出：<service> <name> <state> <health> <generation> [id]
+# 造 `docker compose ps --all --format json` 的一行：<service> <name> <state> <health> [id]
+# **只写真实字段**（审计 2027-01-02 `B-R1`）：官方输出是
+# `ID/Name/Command/Project/Service/State/Health/ExitCode/Publishers`，
+# 没有以 `io.monitoring.*` 为键的字段；桩若补一个，测试就只是在验自己的想象。
 docker_stub_ps_add() {
-    local svc="${1:-}" name="${2:-}" state="${3:-}" health="${4:-}" gen="${5:-phase2}" cid="${6:-}"
+    local svc="${1:-}" name="${2:-}" state="${3:-}" health="${4:-healthy}" cid="${5:-}"
     [[ -n "$cid" ]] || cid="$(docker_stub_hex "cid:$name")"
-    printf '{"Command":"x","Health":"%s","ID":"%s","Name":"%s","Service":"%s","State":"%s","io.monitoring.generation":"%s"}\n' \
-        "$health" "$cid" "$name" "$svc" "$state" "$gen" >> "$STUB_STATE/compose_ps"
+    printf '{"Command":"x","Health":"%s","ID":"%s","Name":"%s","Project":"%s","Service":"%s","State":"%s"}\n' \
+        "$health" "$cid" "$name" "phase2-monitor-stack" "$svc" "$state" >> "$STUB_STATE/compose_ps"
+    return 0
+}
+
+# 造一个 `docker ps -a` 可见的容器（供项目归属探测）：
+#   <service> <name> <state> <health> <owner> <generation> <root> [id] [project]
+# 空串 = 该标签不存在（桩按真实行为输出空值，探测应当据此判 FOREIGN）
+docker_stub_ct_add() {
+    local svc="${1:-}" name="${2:-}" state="${3:-running}" health="${4:-healthy}"
+    local owner="${5:-}" gen="${6:-phase2}" root="${7:-}" cid="${8:-}"
+    local proj="${9:-${COMPOSE_PROJECT:-phase2-monitor-stack}}"
+    [[ -n "$cid" ]] || cid="$(docker_stub_hex "ct:$name")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$cid" "$name" "$state" "$svc" "$proj" "$owner" "$gen" "$root" "$health" >> "$STUB_STATE/containers"
     return 0
 }
 

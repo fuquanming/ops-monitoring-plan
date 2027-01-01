@@ -14,6 +14,14 @@
 #      v1 的 `docker-compose` 与任何非 v2 输出一律 rc=1（`compose-v1-rejected`），不做兼容层。
 #      理由：v1 的 `ps --format` 与 `down --remove-orphans` 语义不同，兼容层会把"确认删除范围"
 #      变成"猜删除范围"（§5.3 / 外部 `-修订04` P2-12）。
+#   4b. **两个视图，不许混用**：生命周期视图（`compose_ps` / `compose_wait_healthy`）用
+#      `docker compose ps --format json`，只读真实存在的字段（`Service/Name/State/Health`）；
+#      **归属判定**用 `docker ps -a --filter label=com.docker.compose.project=<P>
+#      --format '{{.Label "io.monitoring.*"}}'`（§4.3 表已给定这条探测命令）。
+#      原因（2027-01-02 审计 `B-R1`）：`docker compose ps --format json` 的字段集是
+#      `ID/Name/Command/Project/Service/State/Health/ExitCode/Publishers`（部分版本多一个
+#      `Labels` 逗号串），**从来没有**以自定义标签名为键的字段；从那里读
+#      `io.monitoring.generation` 永远读不到，真实环境会把正常项目判成 `FOREIGN`。
 #   5. 查询类只有三种结果：0 有值 / 1 明确为空 / 2 无法判定。**"探不到"不得折叠成"空"**：
 #      把 daemon 不可达说成"没有容器"，等于允许上层删账本行、跳过回滚（§4.3 三态纪律）。
 #   6. 本文件**不删镜像、不删卷**：`compose_down` 只用 `--remove-orphans`，不加 `-v`/`--rmi`。
@@ -123,10 +131,21 @@ compose_down() {
 }
 
 # ---------------------------------------------------------------------------
-# ps 解析（§5.3：`ps --format json` 逐行解析 Name/Service/State/Health）
-# 内部产物是 6 列 TSV：service、name、state、health、generation 标签、容器 ID。
+# 生命周期视图（§5.3：`ps --format json` 逐行解析 Name/Service/State/Health）
+# 内部产物是 5 列 TSV：service、name、state、health、容器 ID。
 # 兼容两种输出形态：v2 新版本每行一个 JSON 对象；较早版本是一个 JSON 数组。
+#
+# 这一层**不读任何自定义标签**（`io.monitoring.*` 不是 compose ps 的字段，见头部 4b）。
+# 反注入：本文件只解析扁平字符串字段，一旦某行出现转义引号（`\"`）就整行不可信 ——
+# 正则会把字符串内部的伪字段（如 `\"Service\":\"x\"`）先命中，故一律判"无法判定"。
+# 同时只接受**形状合规**的值（服务名/容器名白名单字符、State/Health 枚举），
+# 让"注入一个值"也必须注成一个合法值，且这种行已被上一条拒掉。
 # ---------------------------------------------------------------------------
+
+COMPOSE_STATE_RE='^(running|exited|created|restarting|paused|dead|removing)$'
+COMPOSE_HEALTH_RE='^(healthy|unhealthy|starting|health: starting|)$'
+COMPOSE_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+COMPOSE_ID_RE='^[0-9a-f]{12,64}$'
 
 # 从一行 JSON 里取字符串字段值（compose ps 的 JSON 是扁平的，值为字符串）
 _compose_json_str() {
@@ -138,9 +157,9 @@ _compose_json_str() {
     return 1
 }
 
-# 0 + 6 列 TSV / 1 明确无容器 / 2 无法判定（含项目名被覆盖）
+# 0 + 5 列 TSV / 1 明确无容器 / 2 无法判定（含项目名被覆盖、输出含转义引号、字段不合形状）
 _compose_ps_tsv() {
-    local rc=0 raw="" line="" svc="" name="" state="" health="" gen="" cid="" emit=0
+    local rc=0 raw="" line="" svc="" name="" state="" health="" cid="" emit=0
     _compose_run ps --all --format json || rc=$?
     (( rc == 0 )) || return 2
     raw="$COMPOSE_LAST_OUT"
@@ -152,15 +171,22 @@ _compose_ps_tsv() {
     raw="${raw//\},\{/$'}\n{'}"
     while IFS= read -r line; do
         [[ -n "${line//[[:space:]]/}" ]] || continue
+        # 转义引号 = 这一行里有需要转义的字符串内容，扁平正则无法安全定位字段边界
+        [[ "$line" == *'\"'* ]] && return 2
         emit=$((emit + 1))
         svc="$(_compose_json_str "$line" Service || true)"
         name="$(_compose_json_str "$line" Name || true)"
         [[ -n "$name" ]] || name="$(_compose_json_str "$line" Names || true)"
         state="$(_compose_json_str "$line" State || true)"
         health="$(_compose_json_str "$line" Health || true)"
-        gen="$(_compose_json_str "$line" io.monitoring.generation || true)"
         cid="$(_compose_json_str "$line" ID || true)"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$svc" "$name" "$state" "$health" "$gen" "$cid"
+        [[ -n "$svc$name" ]] || return 2                 # 行里有对象但取不到服务/容器名 → 不猜
+        [[ -z "$svc" || "$svc" =~ $COMPOSE_NAME_RE ]] || return 2
+        [[ -z "$name" || "$name" =~ $COMPOSE_NAME_RE ]] || return 2
+        [[ "$state" =~ $COMPOSE_STATE_RE ]] || return 2   # 未知状态（含空）= 无法判定
+        [[ "$health" =~ $COMPOSE_HEALTH_RE ]] || return 2
+        [[ -z "$cid" || "$cid" =~ $COMPOSE_ID_RE ]] || return 2
+        printf '%s\t%s\t%s\t%s\t%s\n' "$svc" "$name" "$state" "$health" "$cid"
     done <<< "$raw"
     (( emit > 0 )) || return 1
     return 0
@@ -168,35 +194,122 @@ _compose_ps_tsv() {
 
 # 0 + 每行 `<Service>\t<Name>\t<State>\t<Health>` / 1 无容器 / 2 无法判定
 compose_ps() {
-    local rc=0 lines="" svc name state health gen cid
+    local rc=0 lines="" svc name state health cid
     lines="$(_compose_ps_tsv)" || rc=$?
     (( rc == 0 )) || return "$rc"
-    while IFS=$'\t' read -r svc name state health gen cid; do
+    while IFS=$'\t' read -r svc name state health cid; do
         [[ -n "$svc" || -n "$name" ]] || continue
         printf '%s\t%s\t%s\t%s\n' "$svc" "$name" "$state" "$health"
     done <<< "$lines"
     return 0
 }
 
-# 0 + 本项目全部容器原始行 / 1 明确为空 / 2 无法判定（§4.3 探测口径）
-compose_containers_by_project() {
-    local p="" rc=0 out=""
+# ---------------------------------------------------------------------------
+# 归属视图（§4.3 表：compose-project 的探测命令）
+# `docker ps -a --filter label=com.docker.compose.project=<P> --format ...`
+# 输出 7 列 TSV：cid、name、state、service、owner、generation、root
+# 0 有行 / 1 明确无容器 / 2 无法判定
+# ---------------------------------------------------------------------------
+_compose_project_labels_tsv() {
+    local p="" rc=0 out="" line="" cid=""
     compose_project_ok || return 2
     p="$(_compose_p)"
     [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || return 2
     _compose_avail || return 2
     out="$(_compose_ext docker ps -a --filter "label=com.docker.compose.project=$p" \
-        --format '{{.ID}} {{.Names}} {{.State}} {{.Label "com.docker.compose.service"}}' 2>&1)" || rc=$?
+        --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "io.monitoring.owner"}}\t{{.Label "io.monitoring.generation"}}\t{{.Label "io.monitoring.root"}}' 2>&1)" || rc=$?
     COMPOSE_LAST_OUT="$out"
     (( rc == 0 )) || return 2
     [[ -n "${out//[[:space:]]/}" ]] || return 1
-    printf '%s\n' "$out"
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        # 自审（S-37 ②）：每行第一列必须是容器 ID。没有这一条时，daemon 打到 stdout 的
+        # 诊断行会被当成"一个服务名为空的容器"，把"判不了"（2）错判成"外来"（1）——
+        # 两者都转人工，但把噪音说成"他方资源"会误导处置方向。
+        cid="${line%%$'\t'*}"
+        [[ "$cid" == "$line" ]] && return 2      # 没有制表符 = 不是本模板的输出
+        [[ "$cid" =~ $COMPOSE_ID_RE ]] || return 2
+        printf '%s\n' "$line"
+    done <<< "$out"
     return 0
 }
 
+# 0 + 本项目全部容器 `<id> <name> <state> <service>`（空格分隔）/ 1 明确为空 / 2 无法判定
+compose_containers_by_project() {
+    local rc=0 lines="" cid name state svc owner gen root
+    lines="$(_compose_project_labels_tsv)" || rc=$?
+    (( rc == 0 )) || return "$rc"
+    while IFS=$'\t' read -r cid name state svc owner gen root; do
+        [[ -n "$cid" ]] || continue
+        printf '%s %s %s %s\n' "$cid" "$name" "$state" "$svc"
+    done <<< "$lines"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 稳定身份摘要（§4.3 表 `IDENTITY` 列，**唯一生成入口**）
+#   compose-project 的 `IDENTITY` = `project=<P>;owner=<O>;generation=<G>;root=<R>;services=a,b,c`
+# 上层（C/E 批）登记 `stack_project` 时必须调本函数生成，不得自己拼串——
+# 摘要的字段名、顺序、分隔符一旦两边各写一套，探测就会把自家项目判成 FOREIGN。
+# 容器 ID 不在摘要里（T-08：重建即变的实例快照不落权威账本）。
+# ---------------------------------------------------------------------------
+compose_stable_identity() { # <project> <owner> <generation> <root> [services...]
+    local p="${1:-}" o="${2:-}" g="${3:-}" r="${4:-}" svcs="" s=""
+    shift 4 2>/dev/null || true
+    for s in "$@"; do svcs="${svcs:+$svcs,}$s"; done
+    [[ -n "$p" && -n "$o" && -n "$g" && -n "$r" && -n "$svcs" ]] || return 1
+    [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || return 1
+    [[ "$o" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 1
+    [[ "$g" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] || return 1
+    [[ "$r" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 1
+    [[ "$svcs" =~ ^[A-Za-z0-9][A-Za-z0-9._,.-]*$ ]] || return 1
+    printf 'project=%s;owner=%s;generation=%s;root=%s;services=%s\n' "$p" "$o" "$g" "$r" "$svcs"
+}
+
+# 解析摘要：0 + 5 行（project/owner/generation/root/services）；2 摘要不可信（缺字段、
+# 未知字段、重复键、空值）。**格式坏 ≠ 外来资源**：格式坏只能判"无法判定"。
+_compose_ident_fields() {
+    local ident="${1:-}" part="" k="" v="" p="" o="" g="" r="" s="" n=0
+    local -A seen=()
+    [[ -n "$ident" && "$ident" != "-" ]] || return 2
+    local IFS=';'
+    for part in $ident; do
+        [[ "$part" == *=* ]] || return 2
+        k="${part%%=*}"
+        v="${part#*=}"
+        [[ -n "$k" && -n "$v" ]] || return 2
+        case "$k" in
+            project)    p="$v" ;;
+            owner)      o="$v" ;;
+            generation) g="$v" ;;
+            root)       r="$v" ;;
+            services)   s="$v" ;;
+            *) return 2 ;;
+        esac
+        [[ -n "${seen[$k]:-}" ]] && return 2      # 重复键 = 摘要不可信
+        seen["$k"]=1
+        n=$(( n + 1 ))
+    done
+    (( n == 5 )) || return 2
+    printf '%s\n%s\n%s\n%s\n%s\n' "$p" "$o" "$g" "$r" "$s"
+    return 0
+}
+
+# 服务集合是否相等（顺序无关）：<空格分隔> <逗号分隔>
+_compose_services_ok() {
+    local a="${1:-}" b="${2//,/ }" w="" n=0 m=0
+    [[ -n "${a// /}" && -n "${b// /}" ]] || return 1
+    for w in $a; do n=$(( n + 1 )); [[ " $b " == *" $w "* ]] || return 1; done
+    for w in $b; do m=$(( m + 1 )); [[ " $a " == *" $w "* ]] || return 1; done
+    (( n == m ))
+}
+
 # 0 全部服务 healthy / 1 超时或参数不合法（并在 stderr 输出各服务最后一态）
+# 数量契约（审计 B-R7）：容器数必须**恰好**等于 <n> 且逐一 healthy。
+# 只比 `healthy >= n` 会让"多跑了一个容器"被当成正常（多余容器恰恰是半套/残留的信号）。
 compose_wait_healthy() { # <n> <timeout_seconds>
-    local n="${1:-}" tmo="${2:-}" last_rc=0 lines="" healthy=0 svc name state health gen cid
+    local n="${1:-}" tmo="${2:-}" last_rc=0 lines="" healthy=0 cnt=0 svc name state health cid
     local deadline=0
     if [[ ! "$n" =~ ^[0-9]+$ ]] || (( n < 1 )); then
         printf 'compose_wait_healthy：服务数必须是正整数：%s\n' "$n" >&2
@@ -209,21 +322,24 @@ compose_wait_healthy() { # <n> <timeout_seconds>
     deadline=$(( SECONDS + tmo ))
     while :; do
         healthy=0
+        cnt=0
         if lines="$(_compose_ps_tsv)"; then
             last_rc=0
-            while IFS=$'\t' read -r svc name state health gen cid; do
+            while IFS=$'\t' read -r svc name state health cid; do
+                cnt=$(( cnt + 1 ))
                 [[ "$state" == "running" && "$health" == "healthy" ]] && healthy=$(( healthy + 1 ))
             done <<< "$lines"
-            (( healthy >= n )) && return 0
+            (( cnt == n && healthy == n )) && return 0
         else
             last_rc=$?
         fi
         (( SECONDS >= deadline )) && break
         sleep 2
     done
-    printf 'compose_wait_healthy：%ss 内未达成 %s 个 healthy（最后观测 healthy=%s）\n' "$tmo" "$n" "$healthy" >&2
+    printf 'compose_wait_healthy：%ss 内未达成 %s 个 healthy（最后观测 容器=%s healthy=%s）\n' \
+        "$tmo" "$n" "$cnt" "$healthy" >&2
     if [[ -n "$lines" ]]; then
-        while IFS=$'\t' read -r svc name state health gen cid; do
+        while IFS=$'\t' read -r svc name state health cid; do
             printf '  服务=%s 容器=%s 状态=%s 健康=%s\n' "${svc:-?}" "${name:-?}" "${state:-?}" "${health:-?}" >&2
         done <<< "$lines"
     else
@@ -234,25 +350,39 @@ compose_wait_healthy() { # <n> <timeout_seconds>
 
 # ---------------------------------------------------------------------------
 # compose-project 三态探测钩子（§4.3 部分启动规则；由 docker.sh 的 ledger_probe_resource 转调）
-#   0 EXISTS_MATCH：服务集合与 STACK_SERVICES 逐名相等、全部 running、generation 标签吻合
-#   1 EXISTS_FOREIGN：缺服务 / 多余服务 / 非 running / 标签不是 phase2（半套或混入，不可接管）
-#   2 UNREACHABLE：daemon 不可达、ps 输出不可解析、**容器全无**（A-12：不存在也归此档）
+#   0 EXISTS_MATCH：账本稳定身份摘要的五个字段与容器标签逐项相等，且服务集合/数量/running 全对
+#   1 EXISTS_FOREIGN：project/owner/generation/root 任一不符、外来服务、缺服务、重复容器、
+#                     非 running（半套或混入 → 不可接管）
+#   2 UNREACHABLE：daemon 不可达、`docker ps` 输出不可用、**容器全无**（A-12：不存在也归此档）、
+#                  **账本没记稳定身份摘要**（证明不了"是我方那份部署"，不猜）
 #
 # 为什么"容器全无"不返 0：返回 0 会让 PREPARING 直接跳 ACTIVE，等于凭空认领一个没有的对象；
 # 契约三态里没有"不存在"这一档（A-12 / §5.1），本实现按 fail-closed 一律 2，交 `ledger_recover`
 # 落 ERROR 转人工。
 #
-# 为什么不比 `IDENTITY`（<identity> 参数）与 <session>：compose-project 的稳定身份是
-# project/owner/generation/root 哈希/服务名集合（§4.3），摘要的重算属渲染层（E 批）；
-# 本函数用容器标签**逐项复核同一组稳定字段**，不做摘要比对，因此不读这两个参数。
+# 身份判定（审计 2027-01-02 `B-R2`，此前的实现只比 generation，owner/root 完全没查）：
+#   §4.3 表把 compose-project 的稳定身份定义为
+#   `com.docker.compose.project` + `io.monitoring.owner` + `io.monitoring.generation`
+#   + `io.monitoring.root` + `STACK_SERVICES` 服务名集合，账本 `IDENTITY` 存的就是这五项拼成的
+#   摘要（格式见 `compose_stable_identity`）。本函数把摘要**逐字段**与实测标签比对：
+#   少一项、键重复、未知键、格式坏 → 2（摘要不可信，不是"外来"）；字段值不符 → 1。
+#   **`IDENTITY` 为 `-`/空 → 2**：与 `docker-network` 同一条纪律（"没记住身份就证明不了归属"），
+#   绝不因为"标签看起来齐全"就返 0（标签可被复制到同宿主机的另一套部署上）。
+#
+# `<session>` 为什么不参与：§4.3 表给的 compose-project 稳定身份里**没有** session 标签
+#   （session 是网络创建时的事务归属标记，见 `io.monitoring.session` 那条）。这里不是"忽略参数"，
+#   而是契约上不存在该判据；若将来给容器也打 session，必须同时改 §4.3 表与账本摘要格式。
+#
 # **容器 ID 一律不参与判定**（T-08）：daemon 重启或外部重建后 ID 必变，用 ID 判归属会让
-# 第一次 verify 就误报漂移；ID 只随 `compose_ps` 输出供诊断。
+#   第一次 verify 就误报漂移；ID 只随 `compose_ps`/`compose_containers_by_project` 输出供诊断。
 # ---------------------------------------------------------------------------
 compose_probe_project() { # <project_name> <identity> <session>
     local name="${1:-}" ident="${2:--}" sess="${3:--}" rc=0
-    local svc_list="${STACK_SERVICES:-}" lines="" svc="" _name="" state="" gen="" seen=" " want=""
+    local svc_list="${STACK_SERVICES:-}" rows="" seen=" " want=""
+    local cid="" c_name="" c_state="" c_svc="" c_owner="" c_gen="" c_root=""
+    local want_p="" want_o="" want_g="" want_r="" want_svcs="" fields=""
     local cnt=0 expect_cnt=0
-    : "$ident" "$sess"          # 见上方说明：这两个参数不参与判据
+    : "$sess"                    # 见上方说明：契约上 compose-project 无 session 判据
     compose_project_ok || return 2
     _compose_avail || return 2
     [[ -n "$name" ]] || return 2
@@ -260,17 +390,32 @@ compose_probe_project() { # <project_name> <identity> <session>
     [[ "$name" == "$(_compose_p)" ]] || return 1
     # 没有服务清单就无法"逐服务比对"（§4.3 禁止按"有没有容器"判），不猜
     [[ -n "${svc_list// /}" ]] || return 2
-    lines="$(_compose_ps_tsv)" || rc=$?
+    # 账本没记稳定身份摘要 → 证明不了"是我方那份部署" → 不认领（fail-closed）
+    fields="$(_compose_ident_fields "$ident")" || return 2
+    { read -r want_p; read -r want_o; read -r want_g; read -r want_r; read -r want_svcs; } <<< "$fields"
+    [[ "$want_p" == "$(_compose_p)" ]] || return 1
+    # 自审（S-37 ③）：代际**必须**是本平台的 `phase2`。若只做"摘要与标签两边相等"，
+    # 一份 `generation=stage1` 的账本加一批 `stage1` 容器也会被判 MATCH——那正是 D-8
+    # 要防的"另一个代际共用同一项目名"。
+    [[ "$want_g" == "phase2" ]] || return 1
+    _compose_services_ok "$svc_list" "$want_svcs" || return 1
+    rows="$(_compose_project_labels_tsv)" || rc=$?
     (( rc == 0 )) || return 2      # 无容器 / 探测失败：都归 UNREACHABLE（A-12）
-    while IFS=$'\t' read -r svc _name state _health gen _cid; do
-        [[ -n "$svc" ]] || continue
+    while IFS=$'\t' read -r cid c_name c_state c_svc c_owner c_gen c_root; do
+        [[ -n "$cid" ]] || continue
         cnt=$(( cnt + 1 ))
-        [[ " $svc_list " == *" $svc "* ]] || return 1     # 外来服务混进本项目名
-        [[ "$gen" == "phase2" ]] || return 1              # 缺标签或不带代际 → 证明不了归属
-        [[ "$state" == "running" ]] || return 1           # exited/restarting = 半套，不可接管
-        [[ "$seen" != *" $svc "* ]] || return 1           # 同服务出现两个容器 = 被扩过/有残留 → 不可接管
-        seen="$seen$svc "
-    done <<< "$lines"
+        [[ -n "$c_svc" && "$c_svc" != "<no value>" ]] || return 1     # 取不到服务标签 = 证明不了归属
+        [[ " $svc_list " == *" $c_svc "* ]] || return 1                # 外来服务混进本项目名
+        [[ "$seen" != *" $c_svc "* ]] || return 1                      # 同服务两个容器 = 被扩过/有残留
+        seen="$seen$c_svc "
+        [[ "$c_state" == "running" ]] || return 1                      # exited/restarting = 半套
+        [[ -n "$c_owner" && "$c_owner" != "<no value>" ]] || return 1  # 缺 owner 标签 = 不是我方
+        [[ "$c_owner" == "$want_o" ]] || return 1                       # owner 不符 = 他方部署
+        [[ -n "$c_gen" && "$c_gen" != "<no value>" ]] || return 1
+        [[ "$c_gen" == "$want_g" ]] || return 1                         # 代际不符
+        [[ -n "$c_root" && "$c_root" != "<no value>" ]] || return 1
+        [[ "$c_root" == "$want_r" ]] || return 1                        # 部署根哈希不符（另一套部署）
+    done <<< "$rows"
     for want in $svc_list; do
         expect_cnt=$(( expect_cnt + 1 ))
         [[ "$seen" == *" $want "* ]] || return 1          # 缺任一服务 = 半套，不可接管

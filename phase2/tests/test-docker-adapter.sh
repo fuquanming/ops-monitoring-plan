@@ -56,6 +56,24 @@ NET="monitoring"
 SESSION="11111111-2222-3333-4444-555555555555"
 OWNER="monitor"
 GEN="phase2"
+ROOT_HASH="$(docker_stub_hex 'root:hash')"
+ROOT_HASH="${ROOT_HASH:0:12}"
+# 稳定身份摘要：**必须**由 compose_stable_identity 生成（账本 IDENTITY 的唯一来源）
+IDENT="$(compose_stable_identity "$COMPOSE_PROJECT" "$OWNER" "$GEN" "$ROOT_HASH" $STACK_SERVICES)"
+
+# 造齐"我方"容器的两个视图（两视图对应两条真实命令，缺一个就不是真实形态）：
+#   docker ps --filter label=com.docker.compose.project=...  → 归属判定
+#   docker compose ps --all --format json                    → 生命周期/健康
+stack_ct_ok() { # [owner] [gen] [root]（显式传空串 = 该标签缺失，必须保留空值，不能回落默认）
+    local o="${1-$OWNER}" g="${2-$GEN}" r="${3-$ROOT_HASH}" s
+    for s in $STACK_SERVICES; do
+        docker_stub_ct_add "$s" "p2-$s" running healthy "$o" "$g" "$r"
+    done
+}
+stack_ps_ok() {
+    local s
+    for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+}
 
 # 建一张"我方"网络：ID 由种子派生，标签齐三件套
 net_add_ours() { # <name> <seed> [session] [owner]
@@ -270,13 +288,17 @@ expect_rc 2 "D-18 镜像不存在 → 2（A-12：不返 0）" \
 
 echo "== D-19 T-08 容器重建（新 ID）不改归属判据 =="
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s-1" running healthy; done
-expect_rc 0 "D-19 稳定身份吻合 → 0（全部 running/healthy）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+stack_ct_ok
+expect_rc 0 "D-19 稳定身份摘要五项全等 → 0 EXISTS_MATCH" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+expect_out 0 "D-19 compose_containers_by_project 可用（归属视图）" compose_containers_by_project
+assert_eq "5" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-19 归属视图列出 5 个容器"
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s-2" running healthy; done
+for s in $STACK_SERVICES; do
+    docker_stub_ct_add "$s" "p2-$s-r2" running healthy "$OWNER" "$GEN" "$ROOT_HASH"
+done
 expect_rc 0 "D-19 容器全部被外部重建（新 ID）仍 → 0，不判漂移（T-08）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 
 echo "== D-20 compose 版本硬门槛（v2 之外一律拒绝）=="
 docker_stub_reset
@@ -313,55 +335,98 @@ else
     pass "D-21 down 不带 -v/--rmi（数据与镜像保留）"
 fi
 
-echo "== D-22 compose-project 三态 =="
+echo "== D-22 compose-project 三态（真实字段 + 稳定身份摘要）=="
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
-expect_rc 0 "D-22 全服务 running + generation 标签 → 0" \
+stack_ct_ok
+stack_ps_ok
+expect_rc 0 "D-22 摘要五项全等 + 全服务 running → 0 EXISTS_MATCH" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+if grep -qF 'io.monitoring' "$STUB_STATE/compose_ps" 2>/dev/null; then
+    fail "D-22 夹具把自定义标签塞进了 compose ps JSON（真实输出没有该字段，B-R1）"
+else
+    pass "D-22 compose ps JSON 夹具只含真实字段（不靠自定义标签凑绿）"
+fi
+expect_rc 1 "D-22 项目名不是本平台那个 → 1（身份优先于名称）" \
+    compose_probe_project "monitoring" "$IDENT" "-"
+expect_rc 2 "D-22 账本没记稳定身份（IDENTITY=-）→ 2（证明不了归属，不认领）" \
     compose_probe_project "$COMPOSE_PROJECT" "-" "-"
-rm -f -- "$STUB_STATE/compose_ps"
+expect_rc 2 "D-22 摘要格式不可信（缺 services）→ 2（不是外来，是判不了）" \
+    compose_probe_project "$COMPOSE_PROJECT" "project=$COMPOSE_PROJECT;owner=$OWNER;generation=$GEN;root=$ROOT_HASH" "-"
+expect_rc 2 "D-22 摘要含未知键 → 2" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT;extra=1" "-"
+
+docker_stub_reset
+stack_ct_ok "someone-else"
+expect_rc 1 "D-22 owner 标签不是本项目 → 1（他方部署，不接管）" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+docker_stub_reset
+stack_ct_ok "" "$GEN" "$ROOT_HASH"
+expect_rc 1 "D-22 缺 io.monitoring.owner 标签 → 1（证明不了归属）" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+docker_stub_reset
+stack_ct_ok "$OWNER" "$GEN" "deadbeef0000"
+expect_rc 1 "D-22 root 哈希不符（另一套部署根）→ 1" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+docker_stub_reset
+stack_ct_ok "$OWNER" "stage1" "$ROOT_HASH"
+expect_rc 1 "D-22 generation 标签不是 phase2 → 1" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+docker_stub_reset
+stack_ct_ok
+expect_rc 1 "D-22 账本摘要的服务集合与 STACK_SERVICES 不一致 → 1" \
+    compose_probe_project "$COMPOSE_PROJECT" \
+    "project=$COMPOSE_PROJECT;owner=$OWNER;generation=$GEN;root=$ROOT_HASH;services=prometheus" "-"
+
+docker_stub_reset
 for s in $STACK_SERVICES; do
     [[ "$s" == "grafana" ]] && continue
-    docker_stub_ps_add "$s" "p2-$s" running healthy
+    docker_stub_ct_add "$s" "p2-$s" running healthy "$OWNER" "$GEN" "$ROOT_HASH"
 done
 expect_rc 1 "D-22 缺一个服务（半套）→ 1 EXISTS_FOREIGN" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
-docker_stub_ps_add "cadvisor" "p2-cadvisor" running healthy
+stack_ct_ok
+docker_stub_ct_add "cadvisor" "p2-cadvisor" running healthy "$OWNER" "$GEN" "$ROOT_HASH"
 expect_rc 1 "D-22 混入非 STACK_SERVICES 的服务 → 1（外来，不删）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 docker_stub_reset
 for s in $STACK_SERVICES; do
-    if [[ "$s" == "blackbox" ]]; then docker_stub_ps_add "$s" "p2-$s" exited ""; else docker_stub_ps_add "$s" "p2-$s" running healthy; fi
+    if [[ "$s" == "blackbox" ]]; then
+        docker_stub_ct_add "$s" "p2-$s" exited "" "$OWNER" "$GEN" "$ROOT_HASH"
+    else
+        docker_stub_ct_add "$s" "p2-$s" running healthy "$OWNER" "$GEN" "$ROOT_HASH"
+    fi
 done
 expect_rc 1 "D-22 有服务 exited → 1（半套不可接管）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
-docker_stub_ps_add "prometheus" "p2-prometheus-2" running healthy
+stack_ct_ok
+docker_stub_ct_add "prometheus" "p2-prometheus-2" running healthy "$OWNER" "$GEN" "$ROOT_HASH"
 expect_rc 1 "D-22 同一服务出现两个容器（被扩过/有残留）→ 1，不接管" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
-docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy "stage1"; done
-expect_rc 1 "D-22 generation 标签不是 phase2 → 1（证明不了归属）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 docker_stub_reset
 expect_rc 2 "D-22 容器全无 → 2（A-12：不存在不返 0）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
-expect_rc 1 "D-22 项目名不是本平台那个 → 1（身份优先于名称）" \
-    compose_probe_project "monitoring" "-" "-"
+stack_ct_ok
+: > "$STUB_STATE/ps_fail"
+expect_rc 2 "D-22 docker ps 失败（daemon 不可达）→ 2" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+rm -f -- "$STUB_STATE/ps_fail"
 OLD_STACK="$STACK_SERVICES"
 STACK_SERVICES=""
 expect_rc 2 "D-22 没有 STACK_SERVICES 无法逐服务比对 → 2（不猜）" \
-    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 STACK_SERVICES="$OLD_STACK"
 
 echo "== D-23 compose_wait_healthy =="
 docker_stub_reset
-for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+stack_ps_ok
 expect_rc 0 "D-23 全部 healthy → 0" compose_wait_healthy 5 5
+docker_stub_reset
+stack_ps_ok
+docker_stub_ps_add "cadvisor" "p2-cadvisor" running healthy
+expect_rc 1 "D-23 容器数多于期望（6 > 5）→ 1（数量契约，B-R7）" compose_wait_healthy 5 1
 docker_stub_reset
 for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running starting; done
 WAIT_ERR="$(compose_wait_healthy 5 1 2>&1 >/dev/null)"
@@ -443,5 +508,105 @@ if [[ -n "$(code_hits '(^|[^_[:alnum:]-])rmi([^_[:alnum:]-]|$)' "$DEPLOY/adapter
 else
     pass "D-27 适配器不含 rmi（镜像恒 keep，§4.4）"
 fi
+
+echo "== D-28 标签读取不被 stderr 噪音带偏（审计 B-R4）=="
+docker_stub_reset
+net_add_ours
+: > "$STUB_STATE/label_noise"
+expect_out 0 "D-28 值前面有 WARNING 行仍能读到标签" _docker_network_label "$NET" io.monitoring.session
+assert_eq "$SESSION" "$LAST_OUT" "D-28 读到的是会话值，不是诊断行"
+expect_rc 0 "D-28 噪音下身份复核仍通过（session 与 ID 均吻合）" \
+    ledger_probe_resource docker-network "$NET" "$(net_id)" "$SESSION"
+rm -f -- "$STUB_STATE/label_noise"
+docker_stub_reset
+docker_stub_add_network "$NET" "$(docker_stub_hex ours)" "io.monitoring.owner=$OWNER"
+expect_rc 1 "D-28 缺该标签（<no value>）→ 1（不猜成有值）" _docker_network_label "$NET" io.monitoring.session
+
+echo "== D-29 subnet/gateway 数值范围（审计 B-R5）=="
+docker_stub_reset
+expect_rc 1 "D-29 八位组越界 999.999.999.999/99 → 1，不递给 docker" \
+    docker_res_create_network "n1" "999.999.999.999/99" "172.28.0.1" "io.monitoring.session=$SESSION"
+expect_rc 1 "D-29 前缀越界 /33 → 1" \
+    docker_res_create_network "n2" "172.28.0.0/33" "172.28.0.1" "io.monitoring.session=$SESSION"
+expect_rc 1 "D-29 gateway 八位组越界 → 1" \
+    docker_res_create_network "n3" "172.28.0.0/16" "172.28.0.300" "io.monitoring.session=$SESSION"
+expect_call "network create" no "D-29 越界参数一条都没递给 docker"
+expect_rc 0 "D-29 边界值 255.255.255.255/32 → 0（形状与范围都合法，由 docker 判语义）" \
+    docker_res_create_network "n4" "255.255.255.255/32" "255.255.255.255" "io.monitoring.session=$SESSION"
+
+echo "== D-30 镜像两个身份参数必须互证（审计 B-R6）=="
+REF2="prom/alertmanager@sha256:$(docker_stub_hex 'digest:am')"
+DIG2="${REF2#*@}"
+OTHER_DIG="sha256:$(docker_stub_hex 'digest:am-other')"
+docker_stub_reset
+docker_stub_add_image "$REF2" "sha256:$(docker_stub_hex 'id:am')" "$DIG2"
+expect_rc 1 "D-30 ref 的 digest 与期望不一致 → 1（拒绝执行，两个身份参数互证）" \
+    docker_res_ensure_image "$REF2" "$OTHER_DIG"
+expect_call "pull" no "D-30 参数互相矛盾时零拉取"
+docker_stub_reset
+NEAR="${DIG2%?}$( [[ "${DIG2: -1}" == "0" ]] && printf '1' || printf '0' )"
+docker_stub_add_image "$REF2" "sha256:$(docker_stub_hex 'id:am')" "prom/alertmanager@$NEAR"
+printf '%s\n' "$DIG2" > "$STUB_STATE/pull_digest"
+expect_rc 0 "D-30 RepoDigest 只差最后一位（近似命中）→ 必须重拉后 0" docker_res_ensure_image "$REF2" "$DIG2"
+expect_call "pull -- $REF2" yes "D-30 近似 RepoDigest 不算已存在（不靠子串命中）"
+
+echo "== D-31 网络删除的两种非零诊断（审计 B-R8）=="
+docker_stub_reset
+: > "$STUB_STATE/daemon_fail"
+RM_ERR="$(docker_res_remove_network "$NET" "$(docker_stub_hex ours)" "$SESSION" 2>&1 >/dev/null)" || true
+RM_RC=0
+( docker_res_remove_network "$NET" "$(docker_stub_hex ours)" "$SESSION" >/dev/null 2>&1 ) || RM_RC=$?
+rm -f -- "$STUB_STATE/daemon_fail"
+assert_eq "1" "$RM_RC" "D-31 daemon 不可达仍返回 1（未删成，不扩大返回码面）"
+if grep -qF '无法判定' <<< "$RM_ERR"; then
+    pass "D-31 daemon 不可达的诊断是'无法判定'，不是'已不存在'"
+else
+    fail "D-31 daemon 不可达被写成'已不存在'：$RM_ERR"
+fi
+docker_stub_reset
+ABSENT_ERR="$(docker_res_remove_network "no-such-net" "$(docker_stub_hex ours)" "$SESSION" 2>&1 >/dev/null)" || true
+if grep -qF '已不存在' <<< "$ABSENT_ERR"; then
+    pass "D-31 对象确实不存在时诊断是'已不存在'"
+else
+    fail "D-31 对象不存在时诊断不准确：$ABSENT_ERR"
+fi
+
+echo "== D-32 compose ps JSON 的注入面（审计 B-R3）=="
+docker_stub_reset
+printf '%s\n' '{"Command":"echo \"Service\":\"grafana\"","Health":"healthy","ID":"abc123456789","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-32 行内出现转义引号 → 2（不可信，不拿正则猜字段边界）" compose_ps
+docker_stub_reset
+printf '%s\n' '{"Health":"healthy","ID":"abc123456789","Name":"p2-x","Service":"prometheus","State":"weird"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-32 State 不在枚举内 → 2（形状白名单）" compose_ps
+
+echo "== D-33 稳定身份摘要的生成与解析（唯一入口）=="
+expect_out 0 "D-33 compose_stable_identity 生成成功" \
+    compose_stable_identity "$COMPOSE_PROJECT" "$OWNER" "$GEN" "$ROOT_HASH" $STACK_SERVICES
+assert_eq "$IDENT" "$LAST_OUT" "D-33 同一组字段生成的摘要逐字一致（可复算）"
+if [[ "$(compose_stable_identity "$COMPOSE_PROJECT" "" "$GEN" "$ROOT_HASH" $STACK_SERVICES)" == "" ]]; then
+    pass "D-33 缺 owner 时拒绝生成摘要（不输出半份身份）"
+else
+    fail "D-33 缺 owner 仍生成了摘要"
+fi
+BAD_RC=0
+( _compose_ident_fields "project=x;owner=y" >/dev/null 2>&1 ) || BAD_RC=$?
+assert_eq "2" "$BAD_RC" "D-33 摘要缺字段 → 2（判不了，不是外来）"
+
+echo "== D-34 自审两处收紧（S-37 ②③）=="
+docker_stub_reset
+stack_ct_ok
+STAGE1_IDENT="$(compose_stable_identity "$COMPOSE_PROJECT" "$OWNER" "stage1" "$ROOT_HASH" $STACK_SERVICES)"
+docker_stub_reset
+stack_ct_ok "$OWNER" "stage1" "$ROOT_HASH"
+expect_rc 1 "D-34 摘要与标签同为 generation=stage1 → 1（代际不是 phase2，不是本平台）" \
+    compose_probe_project "$COMPOSE_PROJECT" "$STAGE1_IDENT" "-"
+docker_stub_reset
+stack_ct_ok
+: > "$STUB_STATE/ps_noise"
+expect_rc 2 "D-34 docker ps 输出混入无制表符的诊断行 → 2（判不了，不判成外来）" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+rm -f -- "$STUB_STATE/ps_noise"
 
 finish_case "docker-adapter"

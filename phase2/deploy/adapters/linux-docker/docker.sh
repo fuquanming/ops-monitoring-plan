@@ -84,17 +84,30 @@ _docker_probe() {
 
 # 读取网络标签原值：0 + stdout 值；1 无此标签；2 无法判定（含网络不存在——那种情况
 # 必须先由 `docker_res_exists` 判掉，本函数不把"网络没了"说成"标签没有"）
+# 取值的纪律与 `_docker_probe` 一致（审计 `B-R4`）：**不取首行**，取第一个形状吻合的行。
+# stderr 合并后 `WARNING: ...` / `Cannot connect ...` 会排在值前面，取首行会把
+# "有标签"误判成"无标签"（方向错在 fail-closed 之外：会让一次正常删除被拒成身份不符）。
+DOCKER_LABEL_VALUE_RE='^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$'
 _docker_network_label() {
-    local n="${1:-}" k="${2:-}" rc=0 out=""
+    local n="${1:-}" k="${2:-}" rc=0 line="" val=""
     [[ -n "$n" ]] || return 2
     [[ "$k" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 2
     _docker_avail || return 2
     _docker_capture docker network inspect --format "{{index .Labels \"$k\"}}" -- "$n" || rc=$?
     (( rc == 0 )) || return 2
-    out="${DOCKER_LAST_OUT%%$'\n'*}"
-    out="${out%$'\r'}"
-    [[ "$out" == "<no value>" || -z "$out" ]] && return 1
-    printf '%s\n' "$out"
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        # 含空白的行一定是诊断文本（标签值里没有空格：session/owner/generation/root 都是
+        # 无空格的标识符），不剥空白再比——剥了反而让 "WARNING: ... /root/.x" 这类行漏过
+        [[ "$line" == *[[:space:]]* ]] && continue
+        [[ "$line" == "<no value>" ]] && continue        # 明确"没有该标签"
+        [[ "$line" =~ $DOCKER_LABEL_VALUE_RE ]] || continue
+        val="$line"
+        break
+    done <<< "$DOCKER_LAST_OUT"
+    [[ -n "$val" ]] || return 1
+    printf '%s\n' "$val"
     return 0
 }
 
@@ -127,6 +140,26 @@ docker_res_network_label() {
     _docker_network_label "${1:-}" "${2:-}"
 }
 
+# IPv4 点分四段：每段必须是 0-255 的十进制数（不许前导 0 之外的怪形状由 docker 兜底）
+_docker_ipv4_ok() {
+    local ip="${1:-}" a b c d
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}" d="${BASH_REMATCH[4]}"
+    (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
+}
+
+# CIDR：地址合规 + 前缀 0-32（审计 `B-R5`：只判"像不像 CIDR"会放过
+# `999.999.999.999/99` 这种纯形状通过、数值越界的值，白让 docker 去拒）
+_docker_cidr_ok() {
+    local cidr="${1:-}" ip="" pf=""
+    [[ "$cidr" == */* ]] || return 1
+    ip="${cidr%/*}"
+    pf="${cidr#*/}"
+    [[ "$pf" =~ ^[0-9]{1,2}$ ]] || return 1
+    (( 10#$pf <= 32 )) || return 1
+    _docker_ipv4_ok "$ip"
+}
+
 # <name> <subnet> <gw> <label...>：0 成功 / 1 失败
 # 标签与创建是**同一条命令**（§4.3：不留"先建后打标"的窗口）
 docker_res_create_network() {
@@ -134,9 +167,10 @@ docker_res_create_network() {
     shift 3 2>/dev/null || true
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || { printf 'docker_res_create_network：网络名不合规：%s\n' "$name" >&2; return 1; }
     [[ -n "$subnet" && -n "$gw" ]] || { printf 'docker_res_create_network：subnet/gateway 不能为空\n' >&2; return 1; }
-    # 形状自证：不合规的值不递给 docker（选项注入面 + "写错网段"是难回滚的破坏性错误）
-    [[ "$subnet" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { printf 'docker_res_create_network：subnet 形状不合规：%s\n' "$subnet" >&2; return 1; }
-    [[ "$gw" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { printf 'docker_res_create_network：gateway 形状不合规：%s\n' "$gw" >&2; return 1; }
+    # 形状与**数值范围**自证：不合规的值不递给 docker（选项注入面 + "写错网段"是难回滚的
+    # 破坏性错误）。subnet/gateway 是否互相包含由 docker 判，判不过就是创建失败 → rc=1。
+    _docker_cidr_ok "$subnet" || { printf 'docker_res_create_network：subnet 不是合法 CIDR 或数值越界：%s\n' "$subnet" >&2; return 1; }
+    _docker_ipv4_ok "$gw" || { printf 'docker_res_create_network：gateway 不是合法 IPv4 或数值越界：%s\n' "$gw" >&2; return 1; }
     [[ $# -ge 1 ]] || { printf 'docker_res_create_network：至少需要一个 --label\n' >&2; return 1; }
     local -a largs=()
     for l in "$@"; do
@@ -158,8 +192,18 @@ docker_res_remove_network() {
     _docker_avail || { printf 'docker_res_remove_network：无 docker 命令\n' >&2; return 1; }
 
     # ① 按名字重新取身份：不存在 = 没有可删对象（**不按 ID 盲删**，那会越过"身份要证明"）
+    #    区分 probe 的两种非零（审计 `B-R8`）：1 = 名字下确实没有对象；2 = 判不了（daemon
+    #    不可达 / 输出不合形状）。返回码不变（都算"未删成" = 1），但诊断必须能分开——
+    #    把"探不到"写成"没有"，会让值班的人以为已经删干净。
     id="$(_docker_probe network "$name")" || rc=$?
-    (( rc == 0 )) || { printf 'docker_res_remove_network：当前无同名网络（probe rc=%s）\n' "$rc" >&2; return 1; }
+    if (( rc != 0 )); then
+        if (( rc == 1 )); then
+            printf 'docker_res_remove_network：同名网络已不存在（无可删对象）\n' >&2
+        else
+            printf 'docker_res_remove_network：无法判定同名网络状态（probe rc=%s，疑似 daemon 不可达或输出不合形状），未删除\n' "$rc" >&2
+        fi
+        return 1
+    fi
     # ② 名字还在，但已经不是"账本里那一个" → 3，一步都不动（T-07 / R-117 的核心）
     [[ "$id" == "$want" ]] || { printf 'docker_res_remove_network：同名网络的 ID 已变（%s != %s），拒绝删除\n' "$id" "$want" >&2; return 3; }
     sess="$(_docker_network_label "$name" io.monitoring.session)" || {
@@ -174,18 +218,42 @@ docker_res_remove_network() {
     return 0
 }
 
+# RepoDigests 里是否存在**精确等于** `<repo>@<want>` 的条目：读 DOCKER_LAST_OUT 的每一行
+# 审计 `B-R6`：原来用 `grep -Fq <want>` 做子串命中，"包含该 digest 的别的东西"也会算成功；
+# 这里改为逐行拆 `@` 后**整段相等**，并要求 repo 段形状合规（排除 `<none>` 之类的噪音行）。
+_docker_repodigest_has() {
+    local want="${1:-}" line="" repo="" d=""
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        line="${line//[[:space:]]/}"
+        [[ -n "$line" && "$line" == *"@"* ]] || continue
+        repo="${line%@*}"
+        d="${line##*@}"
+        [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._/:-]*$ ]] || continue
+        [[ "$d" == "$want" ]] && return 0
+    done <<< "$DOCKER_LAST_OUT"
+    return 1
+}
+
 # <ref@sha256:...> <expected_digest>：0 本地已有该 digest（或拉取成功）/ 1 失败
 # digest 不符必须重拉，不得沿用同名镜像（§4.4）；本函数永不做删除
 docker_res_ensure_image() {
-    local ref="${1:-}" want="${2:-}" rc=0 digs="" id=""
+    local ref="${1:-}" want="${2:-}" rc=0 digs="" id="" ref_dig=""
     [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]] || { printf 'docker_res_ensure_image：ref 必须带 @sha256:，收到：%s\n' "$ref" >&2; return 1; }
     [[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf 'docker_res_ensure_image：期望 digest 形状不合规：%s\n' "$want" >&2; return 1; }
+    # 两个身份参数必须互证（审计 `B-R6`）：`ref` 里写的 digest 与 `want` 不一致时，
+    # "拉谁"和"验谁"就是两回事，任何一支单看都能过——直接拒，不猜调用方想用哪个。
+    ref_dig="${ref#*@}"
+    [[ "$ref_dig" == "$want" ]] || {
+        printf 'docker_res_ensure_image：ref 的 digest（%s）与期望 digest（%s）不一致，拒绝执行\n' "$ref_dig" "$want" >&2
+        return 1
+    }
     _docker_avail || { printf 'docker_res_ensure_image：无 docker 命令\n' >&2; return 1; }
 
     if id="$(_docker_probe image "$ref")"; then
         _docker_capture docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' -- "$ref" || rc=$?
         digs="$DOCKER_LAST_OUT"
-        if (( rc == 0 )) && printf '%s\n' "$digs" | grep -Fq -- "$want"; then
+        if (( rc == 0 )) && _docker_repodigest_has "$want"; then
             return 0
         fi
     fi
@@ -198,8 +266,8 @@ docker_res_ensure_image() {
     rc=0
     _docker_capture docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' -- "$ref" || rc=$?
     (( rc == 0 )) || { printf 'docker_res_ensure_image：拉取后 inspect 失败：%s\n' "$DOCKER_LAST_OUT" >&2; return 1; }
-    printf '%s\n' "$DOCKER_LAST_OUT" | grep -Fq -- "$want" || {
-        printf 'docker_res_ensure_image：拉取后 RepoDigest 仍不含 %s\n' "$want" >&2
+    _docker_repodigest_has "$want" || {
+        printf 'docker_res_ensure_image：拉取后 RepoDigests 无 %s（不接受子串命中）\n' "$want" >&2
         return 1
     }
     return 0
