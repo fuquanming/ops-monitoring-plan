@@ -492,11 +492,12 @@ chmod 755 "$AN" 2>/dev/null
 rm -rf -- "$AN"
 
 echo "== L-23 释放锁后身份快照必须清空（S-30 / S-05、T-15）=="
-LEDGER_HELD=1; LEDGER_DIR_ID="9:9"; LEDGER_ST_ID="9:9"
+LEDGER_HELD=1; LEDGER_DIR_ID="9:9"; LEDGER_ST_ID="9:9"; LEDGER_WRITE_AMBIGUOUS=1
 ledger_unlock
 assert_eq 0 "$LEDGER_HELD" "L-23 解锁后 LEDGER_HELD=0"
 assert_eq "" "${LEDGER_DIR_ID}" "L-23 解锁后 LEDGER_DIR_ID 清空"
 assert_eq "" "${LEDGER_ST_ID}" "L-23 解锁后 LEDGER_ST_ID 清空"
+assert_eq 0 "$LEDGER_WRITE_AMBIGUOUS" "L-23 解锁后歧义标记清零"
 
 echo "== L-24 锁期间替换目录 → 写入拒绝（S-30 / S-05、T-05、T-06）=="
 if [[ $HAS_FLOCK -eq 0 ]]; then
@@ -591,5 +592,85 @@ else
     unset -f ledger_probe_resource 2>/dev/null || true
     ledger_unlock
 fi
+
+# ---------------------------------------------------------------------------
+# L-28…L-31：S-31 独立审计整改（父目录属主 / txn_end 残留 / 歧义不得重读）
+# ---------------------------------------------------------------------------
+echo "== L-28 父目录属主必须可信（S-31 / S-01、T-01、T-02）=="
+AU="$WORK/anc-owner"
+mkdir -p "$AU/child" 2>/dev/null
+stat() {                                   # 只把该目录的 %u 换成外部 UID，其余透传
+    if [[ "${1:-}" == "-c" && "${2:-}" == "%u" && "${3:-}" == "$AU" ]]; then printf '424242\n'; return 0; fi
+    command stat "$@"
+}
+if _ledger_ancestors_ok "$AU/child"; then fail "L-28 不可信属主的 755 父目录被判安全"; else pass "L-28 不可信属主 755 → 拒绝"; fi
+stat() {                                   # 再叠加 1777：sticky 不得抵消属主不可信
+    if [[ "${1:-}" == "-c" && "${2:-}" == "%u" && "${3:-}" == "$AU" ]]; then printf '424242\n'; return 0; fi
+    if [[ "${1:-}" == "-c" && "${2:-}" == "%a" && "${3:-}" == "$AU" ]]; then printf '1777\n'; return 0; fi
+    command stat "$@"
+}
+if _ledger_ancestors_ok "$AU/child"; then fail "L-28 不可信属主的 sticky 父目录被判安全"; else pass "L-28 不可信属主 + 1777 → 仍拒绝"; fi
+stat() {                                   # 属主换成当前 UID：应放行（防止修过头把本机也堵死）
+    if [[ "${1:-}" == "-c" && "${2:-}" == "%u" && "${3:-}" == "$AU" ]]; then printf '%s\n' "$(id -u)"; return 0; fi
+    command stat "$@"
+}
+if _ledger_ancestors_ok "$AU/child"; then pass "L-28 属主=当前 UID + 755 → 放行"; else fail "L-28 可信属主被误拒"; fi
+unset -f stat 2>/dev/null || true
+rm -rf -- "$AU"
+
+echo "== L-29 state 目录身份采集失败 → 锁必须返回 5（S-31 / T-04）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-29 无 flock，身份采集发生在取锁成功之后"
+else
+    re_ledger
+    stat() {
+        if [[ "${1:-}" == "-c" && "${2:-}" == "%d:%i" && "${3:-}" == */state ]]; then return 1; fi
+        command stat "$@"
+    }
+    ledger_lock; rc=$?
+    unset -f stat 2>/dev/null || true
+    if [[ $rc -eq 5 ]]; then pass "L-29 取不到 state 身份 → rc=5"; else fail "L-29 rc=$rc（期望 5）"; fi
+    assert_eq 0 "$LEDGER_HELD" "L-29 采集失败后不得留下半持锁状态"
+    assert_eq "" "${LEDGER_ST_ID}" "L-29 采集失败不得写入 STATE 身份"
+    ledger_unlock
+fi
+
+echo "== L-30 txn_end 现场删除失败必须报告（S-31 / S-11、T-07）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-30 无 flock，txn_end 需要持锁"
+else
+    re_ledger
+    need_lock || true
+    tid="$(ledger_txn_begin install a_b)"
+    rm() { return 1; }                      # 让现场文件删不掉
+    ledger_txn_end "$tid" done; rc=$?
+    unset -f rm 2>/dev/null || true
+    if [[ $rc -eq 1 ]]; then pass "L-30 现场删不掉 → rc=1（不再谎报 0）"; else fail "L-30 rc=$rc（期望 1）"; fi
+    [[ -s "$AUDIT" ]] && grep -q 'ledger txn-file-rm' "$AUDIT" && pass "L-30 审计 txn-file-rm 已落盘" || fail "L-30 缺 txn-file-rm 审计"
+    ledger_unlock
+fi
+
+echo "== L-31 写盘歧义时禁止按路径重读（S-31 / S-12）=="
+_ledger_paths
+mkdir -p "$LEDGER_DIR" 2>/dev/null
+printf 'LEDGER_VERSION|1\n' > "$LEDGER_FILE" 2>/dev/null
+_L_VER=99
+LEDGER_WRITE_AMBIGUOUS=1
+_ledger_discard
+if [[ "${_L_VER}" -eq 0 ]]; then
+    pass "L-31 歧义状态下 discard 清空内存、未重读路径"
+else
+    fail "L-31 歧义状态下仍按路径重读（_L_VER=$_L_VER）"
+fi
+LEDGER_WRITE_AMBIGUOUS=0
+_L_VER=1
+_ledger_discard
+if [[ "${_L_VER}" -eq 1 ]]; then
+    pass "L-31 非歧义状态仍按路径重读（正常失败路径未被削弱）"
+else
+    fail "L-31 非歧义状态反而没重读（_L_VER=$_L_VER）"
+fi
+rm -f -- "$LEDGER_FILE" 2>/dev/null
+_ledger_reset_arrays
 
 finish_case "ledger"
