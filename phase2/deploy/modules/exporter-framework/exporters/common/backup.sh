@@ -1,11 +1,51 @@
 # shellcheck shell=bash
 # 所有 Exporter 共用：备份、失败回滚（只操作本工具管理的产物；所有关键动作打印路径/结果）
 
+# A-15：备份父目录是回滚恢复材料的唯一来源。若它可被非 root 主体写入，攻击者
+# 可以在 $BK_EXPORTER 建好后把它换掉，回滚就会以 root 身份把攻击者提供的
+# unit/config 「恢复」到受管路径上。故此处 fail-closed：不符号链接、是实体目录、
+# 属主 root、无组/其他写位、解析后仍在 $P1_ROOT 之内。权限设置失败不再「继续」。
+exporter_backup_dir_guard() {
+    local d="$P1_BACKUPS" own="" m="" bits="" root_real="" bk_real=""
+    [[ ! -L "$d" ]] || die "备份目录是符号链接，拒绝处理：$d" "ls -ld $d" "移出符号链接后重试"
+    mkdir -p "$d" || die "创建备份目录失败：$d" "ls -ld $P1_ROOT"
+    [[ -d "$d" ]] || die "备份路径存在但不是目录：$d" "ls -ld $d" "移出该占位物后重试"
+    root_real="$(linux_path_realpath_existing "$P1_ROOT")" \
+        || die "安装根目录无法解析：$P1_ROOT" "ls -ld $P1_ROOT"
+    bk_real="$(linux_path_realpath_existing "$d")" \
+        || die "备份目录无法解析：$d" "ls -ld $d"
+    [[ "$bk_real" == "$root_real"/* ]] \
+        || die "备份目录解析越界（$bk_real 不在 $root_real 之下）：$d" "readlink -f $d" "改用根目录内的备份路径后重试"
+    own="$(linux_fs_owner "$d" 2>/dev/null)" \
+        || die "无法读取备份目录属主（fail-closed）：$d" "stat -c '%u:%g' $d"
+    [[ "$own" == 0:* ]] || die "备份目录属主不是 root（实际 $own）：$d" \
+        "stat -c '%u:%g %a' $d" "把该目录交还 root 管理后重试"
+    linux_fs_chmod 700 "$d" \
+        || die "设置备份目录权限 700 失败（拒绝继续）：$d" "stat -c '%u:%g %a' $d" "修正权限后重试"
+    m="$(linux_fs_mode "$d" 2>/dev/null)" \
+        || die "无法读取备份目录权限（fail-closed）：$d" "stat -c '%u:%g %a' $d"
+    bits=$(( 8#$m & 8#022 ))
+    [[ "$bits" -eq 0 ]] \
+        || die "备份目录权限不安全（实际 $m，组/其他可写）：$d" "stat -c '%u:%g %a' $d" "去掉组/其他写位（go-w）后重试"
+    say "  [备份] 备份目录合规：$d（$own $m）"
+}
+
 exporter_backup_init() {
     say "  [备份] 准备备份现有产物"
-    mkdir -p "$P1_BACKUPS" || die "创建备份目录失败：$P1_BACKUPS" "ls -ld $P1_ROOT"
-    linux_fs_chmod 700 "$P1_BACKUPS" 2>/dev/null || warn "设置备份目录权限 700 失败（继续）：$P1_BACKUPS"
+    exporter_backup_dir_guard
     BK_EXPORTER="$(mktemp -d "$P1_BACKUPS/exporter-${MODULE_ID}-$(date +%Y%m%d-%H%M%S).XXXXXX")" || die "创建 Exporter 备份目录失败" "ls -ld $P1_BACKUPS"
+    # A-15：子目录由 mktemp -d 建（700），但仍复核一次身份，避免父目录在两步之间被换掉
+    # 而落的子目录落在别人可控的位置上。
+    local bk_own="" bk_mode="" bk_bits=""
+    bk_own="$(linux_fs_owner "$BK_EXPORTER" 2>/dev/null)" \
+        || die "无法读取备份子目录属主（fail-closed）：$BK_EXPORTER" "ls -ld $BK_EXPORTER"
+    [[ "$bk_own" == 0:* ]] \
+        || die "备份子目录属主不是 root（实际 $bk_own）：$BK_EXPORTER" "ls -ld $BK_EXPORTER" "人工核对备份目录后重试"
+    bk_mode="$(linux_fs_mode "$BK_EXPORTER" 2>/dev/null)" \
+        || die "无法读取备份子目录权限（fail-closed）：$BK_EXPORTER" "ls -ld $BK_EXPORTER"
+    bk_bits=$(( 8#$bk_mode & 8#022 ))
+    [[ "$bk_bits" -eq 0 ]] \
+        || die "备份子目录权限不安全（实际 $bk_mode，组/其他可写）：$BK_EXPORTER" "ls -ld $BK_EXPORTER" "人工核对备份目录后重试"
     say "  [备份] 备份目录：$BK_EXPORTER"
     BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0; SYMLINK_EXISTED=0; ANCHOR_TYPE="none"; MANIFEST_EXISTED=0; SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0
     MODULE_CREATED_DIRS=()
@@ -51,6 +91,12 @@ exporter_backup_init() {
         if exporter_systemd_is_enabled "$SERVICE_NAME"; then SERVICE_WAS_ENABLED=1; fi
     fi
     say "  [备份] 原服务状态：active=$SERVICE_WAS_ACTIVE enabled=$SERVICE_WAS_ENABLED"
+    # A-15：完整性标记。全部备份项写完才落 .complete；中途 die 的残留目录没有这个
+    # 标记，人工恢复前必须先看标记，避免把半个快照当成有效备份。回滚只按显式文件名
+    # 读取（bin/config/unit/manifest/symlink.target），不整目录搬用，故多一个标记文件无副作用。
+    if ! printf 'module=%s\ntime=%s\nroot=%s\n' "$MODULE_ID" "$(date '+%F %T')" "$P1_ROOT" > "$BK_EXPORTER/.complete" 2>/dev/null; then
+        warn "写备份完整性标记失败（该备份不可当作有效快照）：$BK_EXPORTER/.complete"
+    fi
     ok "已备份到：$BK_EXPORTER（原服务运行状态：active=$SERVICE_WAS_ACTIVE enabled=$SERVICE_WAS_ENABLED）"
 }
 
@@ -58,6 +104,12 @@ exporter_rollback() {
     local errs="" anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
     local restore_target=""
     say "  [回滚] 开始回滚本次安装产物（备份：${BK_EXPORTER:-无}）"
+    # A-15：.complete 由 exporter_backup_init 在全部备份项写完后落盘。缺标记说明快照
+    # 不完整（备份中途失败，或被外部改动）。回滚仍尽力恢复（不因缺标记就放弃），但必须
+    # 让操作者看到「这份恢复材料不完整」，而不是静默当成有效快照。
+    if [[ -n "${BK_EXPORTER:-}" && -d "${BK_EXPORTER:-}" && ! -f "$BK_EXPORTER/.complete" ]]; then
+        warn "回滚：备份目录缺少完整性标记（备份可能未完成，恢复材料不完整）：$BK_EXPORTER/.complete"
+    fi
 
     if command -v systemctl >/dev/null 2>&1; then
         say "  [回滚] 停止/禁用本次服务：$SERVICE_NAME"

@@ -71,9 +71,11 @@ module_write_config() {
     if [[ ! -d "$P1_SECRETS" ]]; then
         say "  [配置] 创建 secrets 目录：$P1_SECRETS"
         mkdir -p "$P1_SECRETS" || die "创建 secrets 目录失败：$P1_SECRETS" "ls -ld $P1_ROOT"
+        # A-17（与 node_exporter 同一口径）：标志先于权限设置，否则设置失败时回滚
+        # 不知道这个空目录是本次创建的，会残留在目标机上。
+        SECRETS_DIR_CREATED=1
         linux_fs_chmod 700 "$P1_SECRETS" || die "设置 secrets 目录权限 700 失败：$P1_SECRETS" "ls -ld $P1_SECRETS"
         say "  [配置] 已设置 secrets 目录权限 700：$P1_SECRETS"
-        SECRETS_DIR_CREATED=1
     else
         say "  [配置] 沿用已有 secrets 目录：$P1_SECRETS（不修改权限/属主，避免影响既有 Basic Auth）"
         SECRETS_DIR_CREATED=0   # 既有目录（如监控主机 750 root:worker）不改权限/属主，避免破坏 9091 Basic Auth

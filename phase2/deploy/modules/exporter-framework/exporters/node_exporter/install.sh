@@ -230,21 +230,33 @@ _node_ensure_textfile_dir() {
 # 写入，则配置文件可被「删除后重建」，600 只保护内容不保护目录项。
 # 判据刻意不用「不宽于 700」：既有部署存在 750 root:worker（redis/install.sh:78-79），
 # 组可读/可进入但不可写 → 不构成替换能力，只需拒绝组/其他可写位。
-_node_check_secrets_dir_state() {
-    local d="$P1_SECRETS" m="" own="" bits
-    [[ -e "$d" || -L "$d" ]] || return 0          # 不存在 ⇒ 由 module_write_config 新建 700
-    linux_path_is_symlink "$d" && die "secrets 路径是符号链接，拒绝处理：$d" "ls -ld $d" "移出符号链接后重试"
-    [[ -d "$d" ]] || die "secrets 路径存在但不是目录：$d" "ls -ld $d" "移出该占位物后重试"
-    own="$(linux_fs_owner "$d" 2>/dev/null)" || die "无法读取 secrets 目录属主（fail-closed）：$d" "stat -c '%u:%g' $d"
-    [[ "$own" == 0:* ]] || die "secrets 目录属主不是 root（实际 $own）：$d" \
-        "stat -c '%u:%g %a' $d" "把该目录交还 root 管理后重试（本模块不改写既有目录）"
-    m="$(linux_fs_mode "$d" 2>/dev/null)" || die "无法读取 secrets 目录权限（fail-closed）：$d" "stat -c '%u:%g %a' $d"
+# A-16：把只读判定拆成「返回原因串」的纯函数，安装守卫（die）与 verify 的
+# module_security_extra（warn + 计数）共用同一判据，避免两处口径漂移。
+# 返回 0 = 合规（含目录不存在，由 module_write_config 新建 700），stdout 为空；
+# 返回 1 = 不合规，stdout 为原因（不带路径，调用方补）。
+_node_secrets_dir_problem() {
+    local d="$P1_SECRETS" m="" own="" bits=""
+    [[ -e "$d" || -L "$d" ]] || return 0
+    if linux_path_is_symlink "$d"; then printf '%s\n' "secrets 路径是符号链接"; return 1; fi
+    if [[ ! -d "$d" ]]; then printf '%s\n' "secrets 路径存在但不是目录"; return 1; fi
+    own="$(linux_fs_owner "$d" 2>/dev/null)" || { printf '%s\n' "无法读取 secrets 目录属主（fail-closed）"; return 1; }
+    if [[ "$own" != 0:* ]]; then printf 'secrets 目录属主不是 root（实际 %s）\n' "$own"; return 1; fi
+    m="$(linux_fs_mode "$d" 2>/dev/null)" || { printf '%s\n' "无法读取 secrets 目录权限（fail-closed）"; return 1; }
     bits=$(( 8#$m & 8#022 ))
     if [[ "$bits" -ne 0 ]]; then
-        die "secrets 目录权限过宽：$d（实际 $m，组/其他可写）；该目录存放 unit 环境文件，可写即可替换" \
-            "stat -c '%u:%g %a' $d" "chmod g-w,o-w $d 后重试（本模块不改写既有目录）"
+        printf 'secrets 目录权限过宽（实际 %s，组/其他可写；该目录存放 unit 环境文件，可写即可替换）\n' "$m"
+        return 1
     fi
-    say "  [校验] secrets 目录合规：$d（$own $m，无组/其他写位）"
+    return 0
+}
+
+_node_check_secrets_dir_state() {
+    local d="$P1_SECRETS" why=""
+    if why="$(_node_secrets_dir_problem)"; then
+        [[ -e "$d" || -L "$d" ]] && say "  [校验] secrets 目录合规：$d"
+        return 0
+    fi
+    die "$why：$d" "stat -c '%u:%g %a' $d" "把该目录交还 root 管理（或 chmod g-w,o-w）后重试（本模块不改写既有目录）"
 }
 
 # ---------- （4）契约函数 ----------
@@ -269,9 +281,12 @@ module_write_config() {
     if [[ ! -d "$P1_SECRETS" ]]; then
         say "  [配置] 创建 secrets 目录：$P1_SECRETS"
         mkdir -p "$P1_SECRETS" || die "创建 secrets 目录失败：$P1_SECRETS" "ls -ld $P1_ROOT"
+        # A-17：mkdir 成功即算「本次创建」，标志必须先于权限设置落定。原顺序在设置
+        # 失败时 die，而回滚读到的 SECRETS_DIR_CREATED 仍未设置，于是把本次新建的
+        # 空目录留在目标机上。回滚只 rmdir 空目录，提前置标志不会误删既有目录。
+        SECRETS_DIR_CREATED=1
         linux_fs_chmod 700 "$P1_SECRETS" || die "设置 secrets 目录权限 700 失败：$P1_SECRETS" "ls -ld $P1_SECRETS"
         say "  [配置] 已设置 secrets 目录权限 700：$P1_SECRETS"
-        SECRETS_DIR_CREATED=1
     else
         say "  [配置] 沿用已有 secrets 目录：$P1_SECRETS（不修改权限/属主）"
         SECRETS_DIR_CREATED=0

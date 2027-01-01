@@ -562,6 +562,23 @@ done
 for c in /usr/bin/chown /bin/chown; do [[ -x "$c" ]] && exec "$c" "$@"; done
 echo "chown 桩：未找到真实 chown（PATH 异常）" >&2; exit 127'
 
+    # M3-2 R15（N-T56）：cp 故障注入，用于制造「备份初始化中途失败」，
+    #   验证 .complete 完整性标记的语义（失败残留目录不得被当成有效快照）。
+    #   ${STUB_STATE}/fail_cp_paths 每行一个绝对路径，命中即 exit 1；未命中透传真实 cp。
+    stub "$stub_dir/cp" '#!/usr/bin/env bash
+state="${STUB_STATE:-/tmp/phase2-stub-state}"
+if [[ -f "$state/fail_cp_paths" ]]; then
+  for a in "$@"; do
+    case "$a" in -*) continue ;; esac
+    if grep -Fxq -- "$a" "$state/fail_cp_paths" 2>/dev/null; then
+      echo "cp: simulated failure: $a" >&2
+      exit 1
+    fi
+  done
+fi
+for c in /usr/bin/cp /bin/cp; do [[ -x "$c" ]] && exec "$c" "$@"; done
+echo "cp 桩：未找到真实 cp（PATH 异常）" >&2; exit 127'
+
     stub "$stub_dir/id" '#!/usr/bin/env bash
 # 测试用 id 桩：用状态文件记录 redis_exporter 用户是否存在
 #   -gn：输出单行主组名（状态文件 group_for_<user>，缺省 redis）。

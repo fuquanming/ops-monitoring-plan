@@ -82,7 +82,7 @@ run_group "online-install（自动探测在线安装/SHA256）" bash "$SCRIPT_DI
 run_group "manifest（混合/根目录/损坏/缺函数）" bash "$SCRIPT_DIR/test-manifest.sh"
 run_group "tar-safety（纯 Bash + GNU tar）" bash "$SCRIPT_DIR/test-tar-safety.sh"
 run_group "signals（INT/TERM/HUP 回滚）" bash "$SCRIPT_DIR/test-signals.sh"
-run_group "exporter-framework（N-T1…N-T51 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
+run_group "exporter-framework（N-T1…N-T59 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
 
 if [[ $failed -eq 0 ]]; then

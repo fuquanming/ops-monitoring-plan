@@ -3156,7 +3156,7 @@ r35_has "artifact.sh 运行时目录 755 走 Adapter" "$R35_ART" 'linux_fs_chmod
 r35_has "artifact.sh 解压目录 700 走 Adapter" "$R35_ART" 'linux_fs_chmod 700 "$tmp/extract" 2>/dev/null || warn'
 r35_has "artifact.sh:18 离线二进制调用点（N1）" "$R35_ART" 'linux_fs_install_file 0755 "$EXPORTER_OFFLINE_BIN" "$dest"'
 r35_has "artifact.sh:80 解压后二进制调用点（N1）" "$R35_ART" 'linux_fs_install_file 0755 "$found" "$dest"'
-r35_has "backup.sh 备份目录 700 走 Adapter" "$R35_BK" 'linux_fs_chmod 700 "$P1_BACKUPS" 2>/dev/null || warn'
+r35_has "backup.sh 备份目录 700 走 Adapter" "$R35_BK" 'linux_fs_chmod 700 "$d"'
 r35_has "backup.sh 回滚恢复二进制" "$R35_BK" 'linux_fs_install_file 0755 "$BK_EXPORTER/$EXPORTER_BIN"'
 r35_has "backup.sh 回滚恢复配置" "$R35_BK" 'linux_fs_install_file 600 "$BK_EXPORTER/config"'
 r35_has "backup.sh 回滚恢复 unit" "$R35_BK" 'linux_fs_install_file 644 "$BK_EXPORTER/unit.service"'

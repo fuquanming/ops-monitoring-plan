@@ -2,8 +2,8 @@
 # M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
 #       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
-# 说明：M3-2 F 段覆盖 N-T1…N-T51（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
-#       加上既有平台用例；实测 130 PASS + 10 SKIP（本机 MSYS，随用例增删以实跑结果为准）。
+# 说明：M3-2 F 段覆盖 N-T1…N-T59（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
+#       加上既有平台用例；实测 136 PASS + 12 SKIP（修订 13：N-T52/N-T57 因本机 ln -s 退化为复制而 SKIP，归 Linux 实机）。
 #       覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单/账户身份/目录三态。只在临时 fixture 写入。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -707,14 +707,14 @@ else
 fi
 
 # ===========================================================================
-# F 段：M3-2 node_exporter 模块（N-T1…N-T43，对应实施设计 §6）
+# F 段：M3-2 node_exporter 模块（N-T1…N-T59，对应实施设计 §6）
 #   夹具规则（与 D/E 段一致）：
 #   - 每个用例独立「安装根 + 桩状态」，互不共享 active_/user_ 标记；
 #   - node 用例只写覆盖表（stat 桩对 %u:%g 恒 0:0，%a 走真实 stat，MSYS 上 chmod 不可靠）；
 #   - 所有断言都带编号，失败信息里给出实际输出尾部，避免只报「不符」。
 # ===========================================================================
 echo
-echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T43） =="
+echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T59） =="
 
 NODE_DIR="$PHASE2_ROOT/modules/exporter-framework/exporters/node_exporter"
 N_BIN="$WORK/fake-node-exporter"
@@ -1366,6 +1366,102 @@ if [[ $N_RC -eq 3 ]] && n_has "目录身份已变" && [[ -d "$R51/textfile" ]]; 
     pass "N-T51 textfile 目录被替换为同路径新目录 → 回滚比对 device:inode 后保留替代目录并 exit 3"
 else
     fail "N-T51 不符（rc=$N_RC，textfile 存在=$([[ -d "$R51/textfile" ]] && echo 是 || echo 否)）：$(n_tail)"
+fi
+
+# ---------- N-T52…N-T55：备份父目录安全复核（A-15，修订03 R06/§5.1）----------
+# 备份目录是回滚恢复材料的唯一来源：它可被非 root 写入时，攻击者能在 $BK_EXPORTER
+# 建好后替换内容，回滚就以 root 身份把攻击者提供的 unit/config 恢复回受管路径。
+# 故这里全部要求 fail-closed（die），不允许「warn 后继续」。
+n_bk_case() {   # <编号> <标签> <预置函数体> <期望片段> <说明>
+    local id="$1" tag="$2" prep="$3" want="$4" desc="$5"
+    local r s
+    r="$(n_root "$tag")"; s="$(n_state "$tag")"; n_over "$s" "$r"
+    eval "$prep"
+    n_run "$r" "$s" '' install node_exporter --root "$r" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    if [[ $N_RC -ne 0 ]] && n_has "$want" && [[ ! -f "$r/runtime/node_exporter" ]]; then
+        pass "$id $desc"
+    else
+        fail "$id 不符（rc=$N_RC，期望片段「$want」）：$(n_tail)"
+    fi
+}
+n_bk_case "N-T53" t53 'mkdir -p "$r/backups"; printf "%s\n" "$r/backups=1000:1000" >> "$s/owner_overrides"' \
+    "备份目录属主不是 root" "backups 属主 1000:1000 → die（不当作可信恢复源）"
+n_bk_case "N-T54" t54 'mkdir -p "$r/backups"; printf "%s\n" "$r/backups" > "$s/fail_chmod_paths"' \
+    "设置备份目录权限 700 失败" "backups chmod 失败 → die（不再 warn 后继续）"
+n_bk_case "N-T55" t55 'mkdir -p "$r/backups"; printf "%s\n" "$r/backups=775" >> "$s/mode_overrides"' \
+    "备份目录权限不安全" "backups chmod 后实际 775（组可写）→ mode&022 非 0 → die"
+# N-T52 的「符号链接」面**更早一层**由 exporter_preflight（preflight.sh:37-41，遍历含
+# $P1_BACKUPS）拦下，A-15 的 `-L` 分支只是 preflight 与备份初始化之间那个窗口的第二层；
+# 故断言取 preflight 文案（真实生效的那层），不为「第二层也命中」伪造证据。
+if n_symlink_ok; then
+    n_bk_case "N-T52" t52 'mkdir -p "$r/outside-backups"; ln -s "$r/outside-backups" "$r/backups"' \
+        "不能是符号链接" "backups 是符号链接 → preflight 拒绝（A-15 的 -L 为窗口期第二层），零受管写入"
+else
+    skip "N-T52 backups 是符号链接（本机 ln -s 退化为复制，构造不出链接；Linux 实机必须真跑）"
+fi
+
+# ---------- N-T56：备份初始化中途失败 → 残留目录不带 .complete（A-15/R15）----------
+# 注入点：manifest 备份的 cp 失败。此时 bin/config/unit 已复制、.complete 尚未落盘。
+# cmd_install 的 EXIT trap 在 backup_init 之后才安装，故此处不会回滚，必然留下残留目录；
+# 该目录必须「没有完整性标记」，人工恢复前才不会把半个快照当成有效备份。
+R56="$(n_root t56)"; S56="$(n_state t56)"; n_over "$S56" "$R56"
+mkdir -p "$R56/state"
+init_root_manifest "$R56"
+printf '%s\n' "$R56/state/manifest.list" > "$S56/fail_cp_paths"
+n_run "$R56" "$S56" '' install node_exporter --root "$R56" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n56_dirs=0; n56_marked=0
+for n56_d in "$R56"/backups/exporter-*; do
+    [[ -d "$n56_d" ]] || continue
+    n56_dirs=$((n56_dirs+1))
+    [[ -f "$n56_d/.complete" ]] && n56_marked=$((n56_marked+1))
+done
+if [[ $N_RC -ne 0 ]] && n_has "备份 manifest 失败" && [[ $n56_dirs -ge 1 && $n56_marked -eq 0 ]] \
+    && [[ ! -f "$R56/runtime/node_exporter" ]]; then
+    pass "N-T56 备份中途失败 → 残留备份目录（$n56_dirs 个）无 .complete 标记，不构成有效快照"
+else
+    fail "N-T56 不符（rc=$N_RC，残留目录=$n56_dirs，带标记=$n56_marked）：$(n_tail)"
+fi
+
+# ---------- N-T57：secrets 是符号链接 → 拒绝（preflight 第一层；A-11 的 -L 为第二层）----------
+# 符号链接会让「既有目录属主/权限」的判定落在链接目标之外的对象上，必须先拒绝链接本身。
+# 真实生效的是 preflight 的受管目录遍历（preflight.sh:37-41，含 $P1_SECRETS），
+# 故断言取该层文案；A-11 判定函数里的 -L 分支是 preflight 与守卫之间窗口的第二层。
+if n_symlink_ok; then
+    R57="$(n_root t57)"; S57="$(n_state t57)"; n_over "$S57" "$R57"
+    mkdir -p "$R57/secrets-real"; ln -s "$R57/secrets-real" "$R57/secrets"
+    n_run "$R57" "$S57" '' install node_exporter --root "$R57" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    if [[ $N_RC -ne 0 ]] && n_has "不能是符号链接" && [[ ! -f "$R57/runtime/node_exporter" ]]; then
+        pass "N-T57 secrets 是符号链接 → 受管目录符号链接门拒绝（A-11 的 -L 为第二层），零受管写入"
+    else
+        fail "N-T57 不符（rc=$N_RC）：$(n_tail)"
+    fi
+else
+    skip "N-T57 secrets 符号链接（本机 ln -s 退化为复制；Linux 实机必须真跑）"
+fi
+
+# ---------- N-T58：新建 secrets 后 chmod 失败 → 回滚清掉本次新建的空目录（A-17/R07）----------
+# 原顺序 mkdir → chmod(die) → 置标志，使回滚看不到创建标志而残留空目录。
+R58="$(n_root t58)"; S58="$(n_state t58)"; n_over "$S58" "$R58"
+printf '%s\n' "$R58/secrets" > "$S58/fail_chmod_paths"
+n_run "$R58" "$S58" '' install node_exporter --root "$R58" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "设置 secrets 目录权限 700 失败" && [[ ! -d "$R58/secrets" ]] \
+    && n_has "已删除空 secrets 目录"; then
+    pass "N-T58 secrets chmod 失败 → 回滚按创建标志删除本次新建的空目录（标志先于 chmod）"
+else
+    fail "N-T58 不符（rc=$N_RC，secrets 存在=$([[ -d "$R58/secrets" ]] && echo 是 || echo 否)）：$(n_tail)"
+fi
+
+# ---------- N-T59：安装后 secrets 目录权限漂移 → verify 必须失败（A-16/R10）----------
+# 配置 600 只保护文件内容，不保护目录项：目录若被改成组/其他可写，文件可被删后重建。
+R59="$(n_root t59)"; S59="$(n_state t59)"; n_over "$S59" "$R59"
+n_run "$R59" "$S59" '' install node_exporter --root "$R59" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n59_rc_i=$N_RC; n59_out_i="$N_OUT"
+printf '%s\n' "$R59/secrets=777" >> "$S59/mode_overrides"
+n_run "$R59" "$S59" '' verify node_exporter --root "$R59"
+if [[ $n59_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "secrets 目录权限过宽" && n_has "安全审计未通过"; then
+    pass "N-T59 安装成功后 secrets 被改为 777 → verify 复用同一判据报「权限过宽」并以安全审计失败退出"
+else
+    fail "N-T59 不符（install rc=$n59_rc_i，verify rc=$N_RC）：$(n_tail)"
 fi
 
 # ---------- N-T42：LISTEN_ADDR 非回环 → load_module 拒绝（D-16 不变量）----------
