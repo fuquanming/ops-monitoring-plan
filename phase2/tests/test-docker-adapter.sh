@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# M3-3-B 批单测：adapters/linux-docker/{docker,compose}.sh
+# 覆盖（本地可判部分，§12 出口证据）：
+#   R-117 网络删除按 Engine ID（不是名字）、T-07 同名网络被替换、T-08 容器重建不改判据，
+#   以及三态探测（EXISTS_MATCH / EXISTS_FOREIGN / UNREACHABLE）各自用例。
+# 另附 compose 版本硬门槛、`-p`/`-f` 必带、ps 解析与 wait_healthy 的本地分支。
+# 不在本文件判的：真实 Docker daemon 行为、compose v2 真实输出形态、网络命名空间语义
+#   （§9.4 `[待实机验证]`，本地只判"实参是什么"与"桩摆出的时序下返回什么"）。
+set -uo pipefail
+# 与 A 批一致：建目录前压住 umask（ledger.sh 载入后会变成 077，快照必须提前取）
+umask 022
+UMASK_AT_START="$(umask)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+source "$SCRIPT_DIR/lib/test-helpers.sh"
+source "$SCRIPT_DIR/lib/docker-stubs.sh"
+
+new_workspace >/dev/null
+WORK="$TEST_WORKSPACE"
+DEPLOY="$WORKROOT_PHASE2_DIR/deploy"
+
+ROOT="$WORK/root"
+mkdir -p "$ROOT/state" "$ROOT/logs" "$ROOT/etc/compose"
+P1_ROOT="$ROOT"
+export P1_ROOT
+# shellcheck source=/dev/null
+source "$DEPLOY/lib/paths.sh"
+# shellcheck source=/dev/null
+source "$DEPLOY/lib/lib.sh"
+# shellcheck source=/dev/null
+source "$DEPLOY/lib/ledger.sh"
+# shellcheck source=/dev/null
+source "$DEPLOY/adapters/linux-docker/docker.sh"
+# shellcheck source=/dev/null
+source "$DEPLOY/adapters/linux-docker/compose.sh"
+
+# lib.sh 自带一个只打印不计数的 skip，source 之后会把 test-helpers 的计数版顶掉
+skip() {
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    printf '  [SKIP] %s\n' "$*"
+}
+
+STUB_STATE="$WORK/stub"
+export STUB_STATE
+STUB_BIN="$WORK/bin"
+install_docker_stubs "$STUB_BIN" || { printf '[失败] 无法安装 docker 桩\n' >&2; exit 1; }
+
+printf 'services:\n  prometheus:\n    image: x\n' > "$P1_COMPOSE_FILE"
+STACK_SERVICES="prometheus alertmanager grafana blackbox webhook-dingtalk"
+COMPOSE_PROJECT="phase2-monitor-stack"
+export STACK_SERVICES COMPOSE_PROJECT
+
+# ---------------------------------------------------------------------------
+# 基础夹具
+# ---------------------------------------------------------------------------
+NET="monitoring"
+SESSION="11111111-2222-3333-4444-555555555555"
+OWNER="monitor"
+GEN="phase2"
+
+# 建一张"我方"网络：ID 由种子派生，标签齐三件套
+net_add_ours() { # <name> <seed> [session] [owner]
+    local n="${1:-$NET}" seed="${2:-ours}" s="${3:-$SESSION}" o="${4:-$OWNER}"
+    docker_stub_add_network "$n" "$(docker_stub_hex "$seed")" \
+        "io.monitoring.session=$s" "io.monitoring.owner=$o" "io.monitoring.generation=$GEN" \
+        "io.monitoring.res=$n"
+}
+
+# 取某张网络的当前 ID
+net_id() { cat -- "$STUB_STATE/networks/${1:-$NET}" 2>/dev/null; }
+
+# 断言 rc：<期望> <标签> <命令...>
+expect_rc() {
+    local want="$1" label="$2" got=0
+    shift 2
+    "$@" >/dev/null 2>&1 || got=$?
+    assert_eq "$want" "$got" "$label"
+}
+
+# 断言 rc 并把 stdout 留在 LAST_OUT（stderr 丢弃）
+LAST_OUT=""
+expect_out() {
+    local want="$1" label="$2" got=0 out=""
+    shift 2
+    out="$("$@" 2>/dev/null)" || got=$?
+    LAST_OUT="$out"
+    assert_eq "$want" "$got" "$label"
+}
+
+# 断言日志里有/没有以某前缀开头的调用：<前缀> <期望 yes|no> <标签>
+expect_call() {
+    local prefix="$1" want="$2" label="$3" n=0
+    n="$(grep -cF -- "$prefix" "$STUB_STATE/docker_calls.log" 2>/dev/null || true)"
+    n="${n:-0}"
+    if [[ "$want" == "yes" ]]; then
+        if (( n > 0 )); then pass "$label"; else fail "$label（docker_calls.log 中无 $prefix）"; fi
+    else
+        if (( n == 0 )); then pass "$label"; else fail "$label（docker_calls.log 中出现了 $prefix ×$n）"; fi
+    fi
+}
+
+echo "== D-01…D-04 基础探测：0 有值 / 1 明确不存在 / 2 无法判定 =="
+docker_stub_reset
+net_add_ours
+expect_out 0 "D-01 存在的网络探测 rc=0" _docker_probe network "$NET"
+if [[ "$LAST_OUT" =~ ^[0-9a-f]{64}$ ]]; then
+    pass "D-01 探测输出是 64 位 hex Engine ID"
+else
+    fail "D-01 探测输出不是 64 位 hex：$LAST_OUT"
+fi
+expect_rc 1 "D-02 不存在的网络返回 1（明确不存在）" _docker_probe network "no-such-net"
+
+docker_stub_reset
+: > "$STUB_STATE/daemon_fail"
+expect_rc 2 "D-03 daemon 不可达返回 2（不得折叠成 1）" _docker_probe network "$NET"
+
+docker_stub_reset
+printf 'not-a-hex-id\n' > "$STUB_STATE/networks/$NET"
+expect_rc 2 "D-04 输出不合形状（非 64 位 hex）返回 2" _docker_probe network "$NET"
+
+echo "== D-05…D-08 三态钩子：docker-network =="
+docker_stub_reset
+net_add_ours
+expect_rc 0 "D-05 session/ID 均吻合 → 0 EXISTS_MATCH" \
+    ledger_probe_resource docker-network "$NET" "$(net_id)" "$SESSION"
+expect_rc 1 "D-06 session 不符 → 1 EXISTS_FOREIGN" \
+    ledger_probe_resource docker-network "$NET" "$(net_id)" "99999999-0000-0000-0000-000000000000"
+expect_rc 1 "D-06 同 session 但 ID 不符 → 1 EXISTS_FOREIGN" \
+    ledger_probe_resource docker-network "$NET" "$(docker_stub_hex other)" "$SESSION"
+expect_rc 2 "D-07 网络不存在 → 2（A-12：不存在绝不返 0）" \
+    ledger_probe_resource docker-network "gone" "-" "$SESSION"
+expect_rc 2 "D-07 账本没记 Engine ID（IDENTITY=-）→ 2（标签可被复制，ID 才是充分条件）" \
+    ledger_probe_resource docker-network "$NET" "-" "$SESSION"
+expect_rc 2 "D-07 名字以 - 开头 → 2（不把可疑串递给 docker，参数注入面）" \
+    _docker_probe network "--help"
+expect_rc 2 "D-07 镜像引用不带 @sha256: → 2（tag 不是身份，§4.4）" \
+    _docker_probe image "prom/prometheus:latest"
+: > "$STUB_STATE/daemon_fail"
+expect_rc 2 "D-08 daemon 不可达 → 2 UNREACHABLE" \
+    ledger_probe_resource docker-network "$NET" "-" "$SESSION"
+rm -f -- "$STUB_STATE/daemon_fail"
+expect_rc 2 "D-08 缺 session 无法证明归属 → 2（不猜）" \
+    ledger_probe_resource docker-network "$NET" "-" "-"
+
+echo "== D-09/D-10 R-117 网络删除按 Engine ID =="
+docker_stub_reset
+net_add_ours
+OLD_ID="$(net_id)"
+expect_rc 0 "D-09 身份三项吻合 → 删除成功 rc=0" \
+    docker_res_remove_network "$NET" "$OLD_ID" "$SESSION"
+if grep -qF "network rm -- $OLD_ID" "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    pass "D-09 network rm 用的是 Engine ID（不是名字）"
+else
+    fail "D-09 network rm 未使用 Engine ID：$(grep -F 'network rm' "$STUB_STATE/docker_calls.log" 2>/dev/null || echo 无调用)"
+fi
+assert_file_missing "$STUB_STATE/networks/$NET" "D-09 删除后网络确已消失"
+
+# R-117：inspect 通过后、rm 之前，同名网络被删掉并重建（新 ID）
+docker_stub_reset
+net_add_ours
+OLD_ID="$(net_id)"
+NEW_ID="$(docker_stub_hex "replaced:$OLD_ID")"
+printf '%s\n' "$NEW_ID" > "$STUB_STATE/race_net/$NET"
+expect_rc 1 "D-10 R-117 竞态下返回 1（旧 ID 已不存在，rm 失败）" \
+    docker_res_remove_network "$NET" "$OLD_ID" "$SESSION"
+assert_file_exists "$STUB_STATE/networks/$NET" "D-10 同名新网络仍在（未被误删）"
+assert_eq "$NEW_ID" "$(net_id)" "D-10 同名新网络的 ID 未被改动"
+if grep -qE '^network rm -- [0-9a-f]{64}$' "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    pass "D-10 docker_calls.log 里 network rm 的实参是 64 位 ID"
+else
+    fail "D-10 network rm 实参不是 64 位 ID：$(grep -F 'network rm' "$STUB_STATE/docker_calls.log" 2>/dev/null || echo 无调用)"
+fi
+if grep -qF "network rm -- $NEW_ID" "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    fail "D-10 误按新 ID 删除（应当只用账本里的旧 ID，且失败即止）"
+else
+    pass "D-10 未使用竞态后出现的新 ID"
+fi
+
+echo "== D-11…D-14 身份不符一律 3（拒绝，零删除）=="
+docker_stub_reset
+net_add_ours
+expect_rc 3 "D-11 T-07 同名但 ID 已变 → 3（拒绝删除）" \
+    docker_res_remove_network "$NET" "$(docker_stub_hex other)" "$SESSION"
+assert_file_exists "$STUB_STATE/networks/$NET" "D-11 网络仍在（零删除）"
+expect_call "network rm" no "D-11 未发起任何 network rm"
+
+docker_stub_reset
+net_add_ours
+expect_rc 3 "D-12 session 标签不符 → 3" \
+    docker_res_remove_network "$NET" "$(net_id)" "00000000-0000-0000-0000-000000000000"
+expect_call "network rm" no "D-12 未发起任何 network rm"
+
+docker_stub_reset
+docker_stub_add_network "$NET" "$(docker_stub_hex ours)" "io.monitoring.owner=$OWNER"
+expect_rc 3 "D-13 缺 io.monitoring.session 标签 → 3（证明不了归属）" \
+    docker_res_remove_network "$NET" "$(net_id)" "$SESSION"
+expect_call "network rm" no "D-13 未发起任何 network rm"
+
+docker_stub_reset
+net_add_ours
+expect_rc 3 "D-14 期望 ID 不是 64 位 hex → 3（拒绝按它删）" \
+    docker_res_remove_network "$NET" "$NET" "$SESSION"
+expect_call "network rm" no "D-14 未发起任何 network rm"
+
+echo "== D-14b 网络创建：参数形状自证 =="
+docker_stub_reset
+expect_rc 0 "D-14b 合规参数创建成功" docker_res_create_network "monitoring" "172.28.0.0/16" "172.28.0.1" \
+    "io.monitoring.session=$SESSION" "io.monitoring.generation=phase2"
+if grep -qE '^network create ' "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    if grep -qE '^network create .*--label io\.monitoring\.session=' "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+        pass "D-14b 标签与创建是同一条命令（不留先建后打标的窗口）"
+    else
+        fail "D-14b 标签未与 create 同批传递"
+    fi
+else
+    fail "D-14b 未发起 network create"
+fi
+expect_rc 1 "D-14b 非法 subnet（不是 CIDR）→ 1，且不递给 docker" \
+    docker_res_create_network "monitoring2" "8.8.8.8" "8.8.8.1" "io.monitoring.session=$SESSION"
+expect_rc 1 "D-14b 非法 gateway → 1" \
+    docker_res_create_network "monitoring3" "172.29.0.0/16" "--help" "io.monitoring.session=$SESSION"
+expect_rc 1 "D-14b 标签形状不合规 → 1" \
+    docker_res_create_network "monitoring4" "172.30.0.0/16" "172.30.0.1" "not a label"
+expect_call "network create --driver bridge --subnet 8.8.8.8" no "D-14b 非法 subnet 未到达 docker"
+
+echo "== D-15…D-18 镜像：digest 复核与重拉（§4.4）=="
+REF="prom/prometheus@sha256:$(docker_stub_hex 'digest:prom')"
+DIG="${REF#*@}"
+docker_stub_reset
+docker_stub_add_image "$REF" "sha256:$(docker_stub_hex 'id:prom')" "$DIG"
+expect_rc 0 "D-15 本地 RepoDigest 已含声明 digest → 0" docker_res_ensure_image "$REF" "$DIG"
+expect_call "pull" no "D-15 未重复拉取"
+
+docker_stub_reset
+docker_stub_add_image "$REF" "sha256:$(docker_stub_hex 'id:prom-wrong')" \
+    "prom/prometheus@sha256:$(docker_stub_hex 'digest:other')"
+printf '%s\n' "$DIG" > "$STUB_STATE/pull_digest"
+expect_rc 0 "D-16 本地 digest 不符 → 重拉后 rc=0" docker_res_ensure_image "$REF" "$DIG"
+expect_call "pull -- $REF" yes "D-16 digest 不符必须重拉（不静默沿用同名镜像）"
+
+docker_stub_reset
+docker_stub_add_image "$REF" "sha256:$(docker_stub_hex 'id:prom-wrong')" \
+    "prom/prometheus@sha256:$(docker_stub_hex 'digest:other')"
+: > "$STUB_STATE/fail_pull"
+expect_rc 1 "D-17 重拉失败 → 1" docker_res_ensure_image "$REF" "$DIG"
+rm -f -- "$STUB_STATE/fail_pull"
+
+# 首次 RepoDigests 读失败（rc≠0）→ 重拉 → 复核成功：必须返回 0。
+# 若把上一次的失败码带进"重拉后复核"，这里会假报"拉取后 inspect 失败"（审计 S-35 ⑤）。
+docker_stub_reset
+docker_stub_add_image "$REF" "sha256:$(docker_stub_hex 'id:prom-wrong')" \
+    "prom/prometheus@sha256:$(docker_stub_hex 'digest:other')"
+printf '%s\n' "$DIG" > "$STUB_STATE/pull_digest"
+: > "$STUB_STATE/repodigest_fail"
+expect_rc 0 "D-17 首次 digest 读取失败后重拉成功 → 0（失败码不得跨调用复用）" \
+    docker_res_ensure_image "$REF" "$DIG"
+
+docker_stub_reset
+expect_rc 1 "D-17 未带 @sha256: 的 ref 一律拒绝（tag 不是身份）" \
+    docker_res_ensure_image "prom/prometheus:v2.51.0" "$DIG"
+
+docker_stub_reset
+IMG_ID="sha256:$(docker_stub_hex 'id:prom')"
+docker_stub_add_image "$REF" "$IMG_ID" "$DIG"
+expect_out 0 "D-18 镜像在且 ID 吻合 → 0 EXISTS_MATCH" \
+    ledger_probe_resource docker-image "$REF" "$IMG_ID" "-"
+expect_rc 1 "D-18 镜像在但 ID 不符 → 1 EXISTS_FOREIGN" \
+    ledger_probe_resource docker-image "$REF" "sha256:$(docker_stub_hex 'id:other')" "-"
+expect_rc 2 "D-18 镜像不存在 → 2（A-12：不返 0）" \
+    ledger_probe_resource docker-image "redis@sha256:$(docker_stub_hex 'digest:redis')" "-" "-"
+
+echo "== D-19 T-08 容器重建（新 ID）不改归属判据 =="
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s-1" running healthy; done
+expect_rc 0 "D-19 稳定身份吻合 → 0（全部 running/healthy）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s-2" running healthy; done
+expect_rc 0 "D-19 容器全部被外部重建（新 ID）仍 → 0，不判漂移（T-08）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+
+echo "== D-20 compose 版本硬门槛（v2 之外一律拒绝）=="
+docker_stub_reset
+expect_rc 0 "D-20 v2 版本输出 → 0" compose_version_ok
+: > "$STUB_STATE/compose_v1"
+expect_out 1 "D-20 v1（docker-compose 1.29.2）→ 1" compose_version_ok
+if grep -qF 'compose-v1-rejected' <<< "$(compose_version_ok 2>&1)"; then
+    pass "D-20 拒绝时输出 compose-v1-rejected 标记"
+else
+    fail "D-20 拒绝时缺少 compose-v1-rejected 标记"
+fi
+rm -f -- "$STUB_STATE/compose_v1"
+printf 'Docker Compose version v2\n' > "$STUB_STATE/compose_version"
+expect_rc 1 "D-20 形似 v2 但缺小版本号 → 1（按契约正则严格匹配）" compose_version_ok
+rm -f -- "$STUB_STATE/compose_version"
+
+echo "== D-21 compose up/down 必须显式 -p 与 -f =="
+docker_stub_reset
+expect_rc 0 "D-21 compose_up rc=0" compose_up
+expect_rc 0 "D-21 compose_down rc=0" compose_down
+if grep -qF "compose -p $COMPOSE_PROJECT -f $P1_COMPOSE_FILE up" "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    pass "D-21 up 显式带 -p \$COMPOSE_PROJECT 与 -f"
+else
+    fail "D-21 up 未显式带 -p/-f：$(grep -F 'compose' "$STUB_STATE/docker_calls.log" 2>/dev/null | head -3)"
+fi
+if grep -qF "compose -p $COMPOSE_PROJECT -f $P1_COMPOSE_FILE down --remove-orphans" "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    pass "D-21 down 显式带 -p/-f 且只加 --remove-orphans"
+else
+    fail "D-21 down 参数不符：$(grep -F 'down' "$STUB_STATE/docker_calls.log" 2>/dev/null | head -3)"
+fi
+if grep -qE 'compose .* down .*(-v|--rmi|--volumes)' "$STUB_STATE/docker_calls.log" 2>/dev/null; then
+    fail "D-21 down 带了 -v/--rmi（数据与镜像必须保留）"
+else
+    pass "D-21 down 不带 -v/--rmi（数据与镜像保留）"
+fi
+
+echo "== D-22 compose-project 三态 =="
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+expect_rc 0 "D-22 全服务 running + generation 标签 → 0" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+rm -f -- "$STUB_STATE/compose_ps"
+for s in $STACK_SERVICES; do
+    [[ "$s" == "grafana" ]] && continue
+    docker_stub_ps_add "$s" "p2-$s" running healthy
+done
+expect_rc 1 "D-22 缺一个服务（半套）→ 1 EXISTS_FOREIGN" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+docker_stub_ps_add "cadvisor" "p2-cadvisor" running healthy
+expect_rc 1 "D-22 混入非 STACK_SERVICES 的服务 → 1（外来，不删）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+for s in $STACK_SERVICES; do
+    if [[ "$s" == "blackbox" ]]; then docker_stub_ps_add "$s" "p2-$s" exited ""; else docker_stub_ps_add "$s" "p2-$s" running healthy; fi
+done
+expect_rc 1 "D-22 有服务 exited → 1（半套不可接管）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+docker_stub_ps_add "prometheus" "p2-prometheus-2" running healthy
+expect_rc 1 "D-22 同一服务出现两个容器（被扩过/有残留）→ 1，不接管" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy "stage1"; done
+expect_rc 1 "D-22 generation 标签不是 phase2 → 1（证明不了归属）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+expect_rc 2 "D-22 容器全无 → 2（A-12：不存在不返 0）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+expect_rc 1 "D-22 项目名不是本平台那个 → 1（身份优先于名称）" \
+    compose_probe_project "monitoring" "-" "-"
+OLD_STACK="$STACK_SERVICES"
+STACK_SERVICES=""
+expect_rc 2 "D-22 没有 STACK_SERVICES 无法逐服务比对 → 2（不猜）" \
+    compose_probe_project "$COMPOSE_PROJECT" "-" "-"
+STACK_SERVICES="$OLD_STACK"
+
+echo "== D-23 compose_wait_healthy =="
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running healthy; done
+expect_rc 0 "D-23 全部 healthy → 0" compose_wait_healthy 5 5
+docker_stub_reset
+for s in $STACK_SERVICES; do docker_stub_ps_add "$s" "p2-$s" running starting; done
+WAIT_ERR="$(compose_wait_healthy 5 1 2>&1 >/dev/null)"
+expect_rc 1 "D-23 一直 starting → 超时返回 1" compose_wait_healthy 5 1
+if grep -qF '健康=starting' <<< "$WAIT_ERR"; then
+    pass "D-23 超时输出各服务最后一态"
+else
+    fail "D-23 超时未输出各服务最后一态"
+fi
+expect_rc 1 "D-23 服务数非正整数 → 1（不猜期望数量）" compose_wait_healthy 0 1
+
+echo "== D-24 compose_config_check 与 -p 覆盖 =="
+docker_stub_reset
+expect_rc 0 "D-24 配置可解析 → 0" compose_config_check
+: > "$STUB_STATE/config_fail"
+expect_rc 1 "D-24 config -q 失败 → 1" compose_config_check
+rm -f -- "$STUB_STATE/config_fail"
+mv -- "$P1_COMPOSE_FILE" "$P1_COMPOSE_FILE.bak"
+expect_rc 1 "D-24 compose 文件缺失 → 1（不猜）" compose_config_check
+mv -- "$P1_COMPOSE_FILE.bak" "$P1_COMPOSE_FILE"
+
+echo "== D-25 D-8 项目名不可覆盖 =="
+docker_stub_reset
+expect_rc 0 "D-25 COMPOSE_PROJECT 等于内置常量 → 0" compose_project_ok
+UNSET_RC=0
+( unset COMPOSE_PROJECT; compose_project_ok >/dev/null 2>&1 ) || UNSET_RC=$?
+assert_eq "0" "$UNSET_RC" "D-25 COMPOSE_PROJECT 未设置 → 用内置常量（0）"
+OVERRIDE_RC=0
+( COMPOSE_PROJECT=monitoring; compose_project_ok >/dev/null 2>&1 ) || OVERRIDE_RC=$?
+assert_eq "5" "$OVERRIDE_RC" "D-25 试图覆盖成 monitoring → 5（D-8 拒绝）"
+OVERRIDE_RC=0
+( COMPOSE_PROJECT=monitoring; compose_down >/dev/null 2>&1 ) || OVERRIDE_RC=$?
+assert_eq "5" "$OVERRIDE_RC" "D-25 覆盖后的 compose_down 直接 5，不执行任何删除"
+expect_call "down" no "D-25 覆盖被拒时未发起 down"
+
+echo "== D-26 唯一出口与缺依赖的返回码 =="
+if declare -F ledger_run_ext >/dev/null 2>&1; then
+    pass "D-26 ledger_run_ext 由 deploy/lib/ledger.sh 提供（适配器不自己实现出口）"
+else
+    fail "D-26 未载入 ledger_run_ext"
+fi
+MISS_RC=0
+( unset -f ledger_run_ext; _docker_ext docker info >/dev/null 2>&1 ) || MISS_RC=$?
+assert_eq "70" "$MISS_RC" "D-26 缺 ledger_run_ext 时外部出口返回 70"
+MISS_RC=0
+( unset -f ledger_run_ext; _docker_probe network "$NET" >/dev/null 2>&1 ) || MISS_RC=$?
+assert_eq "2" "$MISS_RC" "D-26 缺出口时探测返回 2（不得说成'不存在'）"
+
+for f in "$DEPLOY/adapters/linux-docker/docker.sh" "$DEPLOY/adapters/linux-docker/compose.sh"; do
+    # 判据：`docker` 出现在**命令位置**（行首或命令分隔符之后）且后跟真实子命令。
+    # 这样 `_docker_ext docker ...`（唯一出口）与提示文案里的"无 docker 命令"都不算命中。
+    bare="$(grep -nE '(^|[;&|({]|then|else|do)[[:space:]]*docker[[:space:]]+(network|image|ps|info|pull|compose|rmi|container|volume|system|version)' "$f" 2>/dev/null || true)"
+    if [[ -z "$bare" ]]; then
+        pass "D-26 $(basename "$f") 无裸 docker 调用（外部命令只经唯一出口）"
+    else
+        fail "D-26 $(basename "$f") 存在裸 docker 调用：$(printf '%s' "$bare" | head -3 | tr '\n' ' ')"
+    fi
+done
+
+assert_eq "0022" "$UMASK_AT_START" "D-26 建目录前 umask=0022（不依赖调用方环境）"
+
+echo "== D-27 R-58 责任面：谁才许含删除字面量 =="
+# 只判**可执行行**：注释里写"本文件不提供 rmi"是说明，不是调用（R-58 针对的是实参/命令字面量）
+code_hits() { # <pattern> <file...>
+    grep -nE "$1" "${@:2}" 2>/dev/null | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#' || true
+}
+if [[ -n "$(code_hits 'network rm' "$DEPLOY/adapters/linux-docker/compose.sh")" ]]; then
+    fail "D-27 compose.sh 出现 network rm 字面量（网络只能由 docker.sh 删）"
+else
+    pass "D-27 compose.sh 不含 network rm（网络删除责任在 docker.sh）"
+fi
+if [[ -n "$(code_hits '(^|[^_[:alnum:]-])down([^_[:alnum:]-]|$)' "$DEPLOY/adapters/linux-docker/docker.sh")" ]]; then
+    fail "D-27 docker.sh 出现 down（栈删除只能由 compose.sh 做）"
+else
+    pass "D-27 docker.sh 不含 down（容器删除责任在 compose.sh）"
+fi
+if [[ -n "$(code_hits '(^|[^_[:alnum:]-])rmi([^_[:alnum:]-]|$)' "$DEPLOY/adapters/linux-docker/"*.sh)" ]]; then
+    fail "D-27 适配器出现 rmi（镜像 keep，平台不删镜像）"
+else
+    pass "D-27 适配器不含 rmi（镜像恒 keep，§4.4）"
+fi
+
+finish_case "docker-adapter"
