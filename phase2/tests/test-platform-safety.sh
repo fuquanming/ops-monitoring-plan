@@ -52,7 +52,11 @@ chmod +x "$STUB/curl" 2>/dev/null || true
 echo "== 无依赖语言运行时检查 =="
 bad_ext="$(find "$REAL_DEPLOY" -type f \( -name '*.py' -o -name '*.js' -o -name '*.pl' -o -name '*.rb' -o -name '*.go' -o -name '*.jar' \) -print)"
 if [[ -z "$bad_ext" ]]; then pass "deploy/ 内无 .py/.js/.pl/.rb/.go/.jar 文件"; else fail "deploy/ 含依赖语言文件：$bad_ext"; fi
-bad_cmd="$(grep -RInE '(^|[^A-Za-z0-9_])(python3?|perl|ruby|java|node|nodejs|npm|pip|pip3|go)([^A-Za-z0-9_]|$)' "$REAL_DEPLOY" 2>/dev/null || true)"
+bad_cmd="$(grep -RInE '(^|[^A-Za-z0-9_])(python3?|perl|ruby|java|nodejs?|npm|pip3?)([^A-Za-z0-9_]|$)' "$REAL_DEPLOY" 2>/dev/null || true)"
+# go 单独判：裸 `go` 会命中 `chmod go-w` / `chmod go-r`（组/其他人位），那是 shell 权限参数
+# 不是 Go 工具链。只有 "go <子命令>" 才算依赖（实测撞过：`chmod go-w` 让本组假红 4 条）。
+bad_go="$(grep -RInE '(^|[^A-Za-z0-9_])go[[:space:]]+(build|run|test|mod|env|version|vet|install|get)([^A-Za-z0-9_]|$)' "$REAL_DEPLOY" 2>/dev/null || true)"
+bad_cmd="${bad_cmd}${bad_go}"
 if [[ -z "$bad_cmd" ]]; then pass "deploy/ 全部文件无 python/node/perl/ruby/java/go/npm/pip 调用"; else fail "deploy/ 发现依赖语言调用：$bad_cmd"; fi
 
 echo "== 入口/CWD 独立性 =="
@@ -188,14 +192,36 @@ T2_RC=0
 # 在命令替换的子 shell 里执行，对数组的追加回不到父 shell——旧实现 T2_ROOTS
 # 恒为空，收尾循环一次都没删过，每跑一遍全量就在 tests/.tmp 漏下 58 个空目录。
 T2_ROOTS_FILE="$WORK/.t2-roots"
-: > "$T2_ROOTS_FILE" 2>/dev/null || true
+T2_REG_LOST=0
+# 初始化失败不能吞（修订 11 第 8 项）：登记表不可写 = 收尾看不见任何根，
+# 整节清理契约随之失效，必须当场变红，而不是 || true 过去。
+if ! : > "$T2_ROOTS_FILE" 2>/dev/null; then
+    fail "T2 登记表初始化失败：$T2_ROOTS_FILE 不可写（收尾将看不见任何隔离根）"
+fi
 export SCRIPT_DIR TESTS_DIR PHASE2_DIR WORKROOT_CANON
 
 t2_root() {
     local R
     R="$(mktemp -d "$WORKROOT_CANON/t2-$1.XXXXXX")" || return 1
-    printf '%s\n' "$R" >> "$T2_ROOTS_FILE" 2>/dev/null || true
+    # 登记失败不得把目录交给调用方：未登记的根收尾看不见，会静默残留。
+    # 就地回收，回收不掉就把绝对路径喊出来，仍返回非 0。
+    if ! printf '%s\n' "$R" >> "$T2_ROOTS_FILE" 2>/dev/null; then
+        printf '[告警] T2 隔离根登记失败，就地回收：%s\n' "$R" >&2
+        rm -rf -- "$R" 2>/dev/null
+        if [[ -e "$R" || -L "$R" ]]; then
+            printf '[告警] T2 隔离根登记失败且回收失败，仍在：%s\n' "$R" >&2
+        fi
+        return 1
+    fi
     printf '%s\n' "$R"
+}
+
+# 调用点统一用 `R="$(t2_root aNN)" || t2_root_lost aNN`：根建不出来 / 登记不上，
+# 该用例作废并变红，绝不带着空 R 继续跑（空 R 会让用例要么假通过、要么报一堆看不懂的错）。
+t2_root_lost() {
+    T2_REG_LOST=$((T2_REG_LOST + 1))
+    fail "T2 隔离根不可用（$1）：创建或登记失败，该用例作废，不得静默继续"
+    return 1
 }
 
 t2_run() {
@@ -253,7 +279,7 @@ t2_run t2_a1
 t2_rc "A1 默认根 rc=0" 0
 if [[ -n "$T2_OUT" && -d "$T2_OUT" ]]; then pass "A1 输出 canonical 且目录存在"; else fail "A1 输出不是可用目录：$T2_OUT"; fi
 
-R="$(t2_root a2)"
+R="$(t2_root a2)" || t2_root_lost a2
 t2_run workroot_validate "$R/missing"
 t2_rc "A2 不存在被拒 rc=10" 10
 t2_err_has "A2 原因=不存在" "不存在"
@@ -358,7 +384,7 @@ else
     fail "A11 工作区没有归属标记"
 fi
 
-R="$(t2_root a12)"
+R="$(t2_root a12)" || t2_root_lost a12
 : > "$R/rm.log"
 # A12(a)：伪造空 TEST_WORKSPACE，不建真实工作区——守卫必须在任何副作用之前命中；
 #         此处也绝不调 new_workspace，否则 EXIT trap 会拿空路径去保留证据（cp -a "/."）。
@@ -400,7 +426,7 @@ else
 fi
 
 # A12(c)：空工作区直接调 keep_evidence 必须 30 且不建证据目录（防 cp -a "/."）
-R3="$(t2_root a12c)"
+R3="$(t2_root a12c)" || t2_root_lost a12c
 t2_run_c "$R3" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -414,7 +440,7 @@ if [[ ! -e "$R3/.evidence" ]]; then pass "A12(c) 未创建任何证据目录"; e
 
 # A13：`/` 必须被拒。这里不建真实工作区、也不装 trap——若装 trap，EXIT 时
 #      keep_evidence 会拿着 "/" 去保留证据（cp -a "/."）；保留证据自身的守卫另有 A12(c)/A13(b) 覆盖。
-R="$(t2_root a13)"
+R="$(t2_root a13)" || t2_root_lost a13
 : > "$R/rm.log"
 t2_run_c "$R" '
 set -uo pipefail
@@ -438,13 +464,13 @@ t2_rc "A13(b) / 的保留证据被拒 → 30" 30
 t2_err_has "A13(b) 原因=workspace-outside" "workspace-outside"
 [[ ! -e "$R/.evidence" ]] && pass "A13(b) 未创建证据目录" || fail "A13(b) 证据目录被创建"
 
-R="$(t2_root a14)"
+R="$(t2_root a14)" || t2_root_lost a14
 mkdir -p "$R/regression.plain"
 t2_run owned_dir_authorized "$R/regression.plain" crossrun
 t2_rc "A14 无标记 crossrun → 10" 10
 t2_err_has "A14 原因=标记" "标记"
 
-R="$(t2_root a15)"
+R="$(t2_root a15)" || t2_root_lost a15
 d="$R/regression.wrong"
 mkdir -p "$d"
 printf 'phase2-tests\n/other-root\n%s\nstate=ACTIVE\ncreated=20260101T000000Z\n' "$d" > "$d/.phase2-test-owned"
@@ -453,7 +479,7 @@ t2_rc "A15 归属不符 → 10" 10
 t2_err_has "A15 原因=归属" "归属"
 
 # ---- A16～A23：清理失败、删除范围、证据 ----
-R="$(t2_root a16)"
+R="$(t2_root a16)" || t2_root_lost a16
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -463,7 +489,7 @@ cleanup_workspace; echo "clean_rc=$?"; exit 0'
 t2_out_has "A16 cleanup_workspace rc=20" "clean_rc=20"
 t2_err_has "A16 stderr 含 [失败]" "[失败]"
 
-R="$(t2_root a17)"
+R="$(t2_root a17)" || t2_root_lost a17
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -472,7 +498,7 @@ rm() { return 1; }
 exit 0'
 t2_rc "A17 真实 EXIT trap 传播 20" 20
 
-R="$(t2_root a18)"
+R="$(t2_root a18)" || t2_root_lost a18
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -495,7 +521,7 @@ else
     fail "A18 rm -rf 目标可疑：$(grep -F 'RM -rf' "$R/rm.log" || true)"
 fi
 
-R="$(t2_root a19)"
+R="$(t2_root a19)" || t2_root_lost a19
 mkdir -p "$R/.evidence"
 t2_run_c "$R" '
 set -uo pipefail
@@ -545,7 +571,7 @@ else
     fail "A20 未找到 meta.txt"
 fi
 
-R21="$(t2_root a21)"
+R21="$(t2_root a21)" || t2_root_lost a21
 mkdir -p "$R21/.evidence"
 t2_run_c "$R21" '
 set -uo pipefail
@@ -592,7 +618,7 @@ t2_rc "A23 KEEP 成功也保留 rc=0" 0
 ls "$R21/.evidence" | grep -q -- '-keep-' && pass "A23 成功现场已保留" || fail "A23 成功现场未保留"
 
 # ---- A24～A32：授权 / 锁 / meta ----
-R="$(t2_root a24)"
+R="$(t2_root a24)" || t2_root_lost a24
 mkdir -p "$R/regression.unreg"
 t2_run owned_dir_authorized "$R/regression.unreg" inproc
 t2_rc "A24 未登记 inproc → 10" 10
@@ -610,7 +636,7 @@ printf 'phase2-tests\n%s\n%s\nstate=ACTIVE\ncreated=20260101T000000Z\n' "$R" "$R
 t2_run owned_dir_authorized "$R/regression.active" crossrun
 t2_rc "A24 ACTIVE 且无账本 → 10" 10
 
-R="$(t2_root a25)"
+R="$(t2_root a25)" || t2_root_lost a25
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -622,7 +648,7 @@ workroot_unlock
 printf "%s %s\n" "$a" "$b"' _ "$R"
 if [[ "$T2_OUT" == "31 0" ]]; then pass "A25 第二个入口 31、解锁后 0"; else fail "A25 互斥结果不符：$T2_OUT"; fi
 
-R="$(t2_root a26)"
+R="$(t2_root a26)" || t2_root_lost a26
 if [[ -d "$ws21" ]]; then
     t2_run_c "$R21" '
 set -uo pipefail
@@ -638,7 +664,7 @@ else
     skip "A26 依赖 A21 的现场，未建立"
 fi
 
-R="$(t2_root a27)"
+R="$(t2_root a27)" || t2_root_lost a27
 t2_run write_meta "$R/no-such-dir" "$R" "$R" 0 0 0 0
 t2_rc "A27(a) dst 不存在 → 30" 30
 d27="$(mktemp -d "$R/test-fail-20260101T000000Z-XXXXXX")"
@@ -654,7 +680,7 @@ t2_rc "A27(c) meta.txt 已存在 → 30" 30
 sha_after="$(sha256sum "$d27/meta.txt" | cut -d' ' -f1)"
 [[ "$sha_before" == "$sha_after" ]] && pass "A27(c) 既有 meta.txt 未被改写" || fail "A27(c) 既有 meta.txt 被改写"
 
-R="$(t2_root a28)"
+R="$(t2_root a28)" || t2_root_lost a28
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -666,7 +692,7 @@ cleanup_owned_dir "$TMP" inproc' _ "$R"
 t2_rc "A28 独立脚本可清理 rc=0" 0
 ls -d "$R"/.tar-test.* 2>/dev/null | grep -q . && fail "A28 目录残留" || pass "A28 目录已删"
 
-R="$(t2_root a29)"
+R="$(t2_root a29)" || t2_root_lost a29
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -678,7 +704,7 @@ exit $rc' _ "$R"
 t2_rc "A29 未登记 → 10" 10
 t2_err_has "A29 原因=未登记" "未登记"
 
-R="$(t2_root a30)"
+R="$(t2_root a30)" || t2_root_lost a30
 t2_run_bash_script="$(cat <<'EOS'
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -695,7 +721,7 @@ t2_err_absent "A30 无 [拒绝]" "[拒绝]"
 t2_err_absent "A30 无 [告警]" "[告警]"
 t2_err_absent "A30 无 [清理]" "[清理]"
 
-R="$(t2_root a31)"
+R="$(t2_root a31)" || t2_root_lost a31
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -705,7 +731,7 @@ exit 0'
 t2_rc "A31 登记丢失 → 10" 10
 t2_err_has "A31 原因=因清理被拒" "因清理被拒"
 
-R="$(t2_root a32)"
+R="$(t2_root a32)" || t2_root_lost a32
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -721,7 +747,7 @@ if [[ "$T2_OUT" == "32 0" ]]; then pass "A32 首次 32、回收后可再取锁";
 t2_err_has "A32 提示已回收" "已回收"
 
 # ---- A33～A44：证据完整性、登记边界、生命周期 ----
-R="$(t2_root a33)"
+R="$(t2_root a33)" || t2_root_lost a33
 mkdir -p "$R/src/logs" "$R/src/etc"
 printf 'audit\n' > "$R/src/logs/audit-001.log"
 printf 'audit2\n' > "$R/src/logs/audit-002.log"
@@ -740,12 +766,12 @@ else
     skip "A33/A65 当前环境不支持符号链接（Linux 需 PASS）"
 fi
 
-R="$(t2_root a34)"
+R="$(t2_root a34)" || t2_root_lost a34
 t2_run cleanup_owned_dir "$R/regression.*" inproc
 t2_rc "A34 通配符参数 → 10" 10
 t2_err_has "A34 原因=通配符" "通配符"
 
-R="$(t2_root a35)"
+R="$(t2_root a35)" || t2_root_lost a35
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -763,7 +789,7 @@ t2_out_has "A35 cleanup_workspace rc=0" "clean=0"
 ws35="$(printf '%s' "$T2_OUT" | sed -n 's/^WS=//p' | head -1)"
 [[ ! -e "$ws35" ]] && pass "A35 目录已回收" || fail "A35 目录残留：$ws35"
 
-R="$(t2_root a36)"
+R="$(t2_root a36)" || t2_root_lost a36
 d="$R/regression.short"
 mkdir -p "$d"
 printf 'phase2-tests\n%s\n' "$R" > "$d/.phase2-test-owned"
@@ -773,7 +799,7 @@ t2_rc "A36 不完整标记 → 10" 10
 t2_run owned_dir_authorized "$d" inproc
 t2_rc "A36 inproc 授权也 10" 10
 
-R="$(t2_root a37)"
+R="$(t2_root a37)" || t2_root_lost a37
 t2_run_counter() {
     printf '%s\n' "${OWNED_DIRS:-}" > "$R/owned.log"
 }
@@ -795,7 +821,7 @@ printf "%s %s %s\n" "$a" "$b" "$c"' _ "$R"
 if [[ "$T2_OUT" == "0 1 0" ]]; then pass "A37 幂等登记与注销边界正确"; else fail "A37 注册表口径不符：$T2_OUT"; fi
 if [[ "$(grep -c '^/' "$R/owned.log")" == 2 ]]; then pass "A37 两次登记只有 2 条记录"; else fail "A37 记录数=$(grep -c '^/' "$R/owned.log")"; fi
 
-R="$(t2_root a38)"
+R="$(t2_root a38)" || t2_root_lost a38
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -809,7 +835,7 @@ t2_rc "A38 非法 basename → 10" 10
 t2_err_has "A38 提示人工删除" "临时目录未清理，请人工删除"
 ls -d "$R"/.wrong-name.* 2>/dev/null | grep -q . && pass "A38 目录仍在（不越权删）" || fail "A38 目录被删"
 
-R="$(t2_root a39)"
+R="$(t2_root a39)" || t2_root_lost a39
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -834,7 +860,7 @@ else
     pass "A39 on_suite_exit 不含 cleanup 字样"
 fi
 
-R="$(t2_root a40)"
+R="$(t2_root a40)" || t2_root_lost a40
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -859,7 +885,7 @@ me40="$(printf '%s' "$T2_OUT" | sed -n 's/^me=//p' | head -1)"
 lk40="$(printf '%s' "$T2_OUT" | sed -n 's/^pid=//p' | head -1)"
 if [[ -n "$me40" && "$lk40" == "$me40" ]]; then pass "A40 子进程未释放父锁"; else fail "A40 父锁 pid 被改动（锁=$lk40 持有者=$me40）"; fi
 
-R="$(t2_root a41)"
+R="$(t2_root a41)" || t2_root_lost a41
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -880,7 +906,7 @@ t2_out_has "A41 子进程返回 31" "rc=31"
 t2_out_has "A41 锁内容未被改写" "sha=same"
 t2_err_has "A41 提示 pid 与锁路径" "锁="
 
-R="$(t2_root a42)"
+R="$(t2_root a42)" || t2_root_lost a42
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -907,7 +933,7 @@ t2_out_has "A42 无令牌 → 31" "b=31"
 t2_out_has "A42 继承时不释放父锁" "lock=yes"
 t2_out_has "A42 无残留工作区" "res=no"
 
-R="$(t2_root a43)"
+R="$(t2_root a43)" || t2_root_lost a43
 d="$R/regression.act"
 mkdir -p "$d"
 printf 'phase2-tests\n%s\n%s\nstate=ACTIVE\ncreated=20260101T000000Z\n' "$R" "$d" > "$d/.phase2-test-owned"
@@ -923,7 +949,7 @@ t2_rc "A43 crossrun 不删 ACTIVE（rc=0）" 0
 t2_err_has "A43 打印 [跳过]" "[跳过]"
 [[ -d "$d" ]] && pass "A43 ACTIVE 目录仍在" || fail "A43 ACTIVE 目录被删"
 
-R="$(t2_root a44)"
+R="$(t2_root a44)" || t2_root_lost a44
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -942,7 +968,7 @@ ws44="$(printf '%s' "$T2_OUT" | sed -n 's/^ws=//p' | head -1)"
 [[ ! -e "$ws44" ]] && pass "A44 目录已删" || fail "A44 目录仍在：$ws44"
 [[ ! -s "$R/.phase2-test-pending" ]] && pass "A44 账本 A 行同时消失" || fail "A44 账本残留：$(cat "$R/.phase2-test-pending")"
 
-R="$(t2_root a45)"
+R="$(t2_root a45)" || t2_root_lost a45
 mkdir -p "$R/src/etc"
 printf 'a\n' > "$R/src/etc/app.conf"
 printf 'b\n' > "$R/src/etc/other.conf"
@@ -954,7 +980,7 @@ t2_run evidence_complete "$R/src" "$R/dst"
 t2_rc "A45 非关键文件被改 → 20" 20
 t2_err_has "A45 归属到 contents" "manifest=contents"
 
-R="$(t2_root a46)"
+R="$(t2_root a46)" || t2_root_lost a46
 if ln -s "$R/no-such-target" "$R/regression.dangling" 2>/dev/null && [[ -L "$R/regression.dangling" ]]; then
     t2_run bash -c '
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -968,7 +994,7 @@ else
     skip "A46 当前环境不支持符号链接（Linux 需 PASS）"
 fi
 
-R="$(t2_root a47)"
+R="$(t2_root a47)" || t2_root_lost a47
 d="$R/regression.tmpcase"
 mkdir -p "$d/.phase2-test-owned.tmp.$$"
 t2_run bash -c '
@@ -989,7 +1015,7 @@ t2_rc "A47(b) 他人标记 → 10" 10
 [[ "$(sha256sum "$d2/.phase2-test-owned" | cut -d' ' -f1)" == "$sha47" ]] && pass "A47(b) 他人标记未被覆盖" || fail "A47(b) 他人标记被改写"
 
 # ---- A48～A55：crossrun 凭据与撤销矩阵 ----
-R="$(t2_root a48)"
+R="$(t2_root a48)" || t2_root_lost a48
 mkdir -p "$R/regression.noa"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$R/regression.noa" > "$R/regression.noa/.phase2-test-owned"
 t2_run bash -c '
@@ -1013,7 +1039,7 @@ t2_err_has "A48 打印 [跳过]" "[跳过]"
 [[ -d "$R/regression.noa" ]] && pass "A48 目录仍在" || fail "A48 目录被删"
 [[ ! -s "$R/rm.log" ]] && pass "A48 rm 桩零调用" || fail "A48 rm 被调用：$(cat "$R/rm.log")"
 
-R="$(t2_root a49)"
+R="$(t2_root a49)" || t2_root_lost a49
 d="$R/regression.rmfail"
 mkdir -p "$d"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$d" > "$d/.phase2-test-owned"
@@ -1043,7 +1069,7 @@ workroot_unlock'
 t2_err_has "A49 第二轮 [跳过]" "[跳过]"
 [[ -d "$d" ]] && pass "A49 第二轮目录仍在" || fail "A49 第二轮目录被删"
 
-R="$(t2_root a50)"
+R="$(t2_root a50)" || t2_root_lost a50
 mkdir -p "$R/regression.gone" "$R/regression.act" "$R/regression.keepme"
 printf 'phase2-tests\n%s\n%s\nstate=ACTIVE\ncreated=20260101T000000Z\n' "$R" "$R/regression.act" > "$R/regression.act/.phase2-test-owned"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$R/regression.keepme" > "$R/regression.keepme/.phase2-test-owned"
@@ -1061,7 +1087,7 @@ else
     fail "A50 prune 结果不符：$(cat "$R/.phase2-test-pending")"
 fi
 
-R="$(t2_root a51)"
+R="$(t2_root a51)" || t2_root_lost a51
 t2_run_c "$R" '
 set -euo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -1091,7 +1117,7 @@ workroot_pending_add() { return 14; }
 exit 0'
 t2_rc "A51③ 凭据写不进 → 10" 10
 
-R="$(t2_root a52)"
+R="$(t2_root a52)" || t2_root_lost a52
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -1106,7 +1132,7 @@ t2_out_has "A52 unlock 返回 1" "unlock=1"
 t2_out_has "A52 pid 与锁目录仍在" "lockdir=yes"
 t2_err_has "A52 告警含锁路径" "[告警] 锁释放失败"
 
-R="$(t2_root a53)"
+R="$(t2_root a53)" || t2_root_lost a53
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -1134,7 +1160,7 @@ workroot_unlock'
 t2_err_has "A53(a) 第二轮 [跳过]" "[跳过]"
 [[ -d "$ws53" ]] && pass "A53(a) 第二轮目录仍在" || fail "A53(a) 第二轮目录被删"
 
-R="$(t2_root a53b)"
+R="$(t2_root a53b)" || t2_root_lost a53b
 d="$R/regression.startfail"
 mkdir -p "$d"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$d" > "$d/.phase2-test-owned"
@@ -1164,7 +1190,7 @@ workroot_unlock'
 [[ ! -e "$d" ]] && pass "A53(b) 第二轮按批准删除成功" || fail "A53(b) 第二轮未删除"
 [[ ! -s "$R/.phase2-test-pending" ]] && pass "A53(b) A 行随之消失" || fail "A53(b) A 行残留"
 
-R="$(t2_root a54)"
+R="$(t2_root a54)" || t2_root_lost a54
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -1189,7 +1215,7 @@ workroot_cleanup_leftovers
 workroot_unlock'
 t2_err_has "A54 第二轮 [跳过]" "[跳过]"
 
-R="$(t2_root a55)"
+R="$(t2_root a55)" || t2_root_lost a55
 t2_run_c "$R" '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -1216,7 +1242,7 @@ t2_err_has "A55 第二轮仍 [跳过]" "[跳过]"
 [[ -d "$ws55" ]] && pass "A55 第二轮目录仍在（fail-closed）" || fail "A55 第二轮目录被删"
 
 # ---- A56～A61：证据失败注入、脚本尾部、锁 ----
-R="$(t2_root a56)"
+R="$(t2_root a56)" || t2_root_lost a56
 mkdir -p "$R/src" "$R/dst"; printf 'a\n' > "$R/src/f"; cp -a "$R/src/." "$R/dst/"
 t2_run bash -c '
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -1225,7 +1251,7 @@ evidence_complete "$1" "$2"' _ "$R/src" "$R/dst"
 t2_rc "A56 sort 失败 → 20" 20
 t2_err_has "A56 reason=manifest-sort" "reason=manifest-sort"
 
-R="$(t2_root a57)"
+R="$(t2_root a57)" || t2_root_lost a57
 mkdir -p "$R/src" "$R/dst"
 printf 'a\n' > "$R/src/f"
 if ln -s f "$R/src/l" 2>/dev/null && [[ -L "$R/src/l" ]]; then
@@ -1240,7 +1266,7 @@ else
     skip "A57 当前环境不支持符号链接（MSYS 允许 SKIP）"
 fi
 
-R="$(t2_root a58)"
+R="$(t2_root a58)" || t2_root_lost a58
 mkdir -p "$R/src" "$R/dst" "$R/bin"
 printf 'a\n' > "$R/src/f"
 cp -a "$R/src/." "$R/dst/"
@@ -1263,7 +1289,7 @@ evidence_complete "$2" "$3"' _ "$R/bin" "$R/src" "$R/dst"
     t2_err_has "A58 归属到 contents" "manifest=contents"
 fi
 
-R="$(t2_root a59)"
+R="$(t2_root a59)" || t2_root_lost a59
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -1328,7 +1354,7 @@ a59_static() {
 }
 if a59_static; then pass "A59 trap 体语句白名单 PASS"; else fail "A59 trap 体出现白名单外语句"; fi
 
-R="$(t2_root a60)"
+R="$(t2_root a60)" || t2_root_lost a60
 mkdir -p "$R/ws"
 # 必须传一个真实存在的目录：ws 为空/不存在时 workroot_script_exit 会短路成 clean=10，
 # 桩 cleanup_owned_dir 根本不会被调用，(1,0) 与 (1,20) 两条就失去了意义
@@ -1340,7 +1366,7 @@ t2_run bash -c 'source "$SCRIPT_DIR/lib/workroot.sh"; cleanup_owned_dir() { retu
 t2_rc "A60 (1,20)→20" 20
 [[ -d "$R/ws" ]] && pass "A60 桩未真的删目录" || fail "A60 目录被删（桩失效）"
 
-R="$(t2_root a61)"
+R="$(t2_root a61)" || t2_root_lost a61
 t2_run bash -c '
 set -uo pipefail
 source "$SCRIPT_DIR/lib/workroot.sh"
@@ -1354,7 +1380,7 @@ t2_err_has "A61 拒绝递归删除" "拒绝递归删除"
 t2_out_has "A61 extra 仍在" "extra=yes"
 
 # ---- A62～A70：换行、历史目录、逃逸、账本不可用、真实 trap、B 阻断 ----
-R="$(t2_root a62)"
+R="$(t2_root a62)" || t2_root_lost a62
 mkdir -p "$R/src"
 nl_name="$R/src/"$'nl\nname'
 # MSYS/NTFS 建不出含换行的文件名（会被改名或直接失败），此时没有可测对象，只能 SKIP
@@ -1366,7 +1392,7 @@ else
     skip "A62 当前环境无法创建含换行文件名（Linux 需 PASS）"
 fi
 
-R="$(t2_root a63)"
+R="$(t2_root a63)" || t2_root_lost a63
 mkdir -p "$R/src" "$R/dst"
 if ln -s "$(printf 'a\nb')" "$R/src/l" 2>/dev/null && [[ -L "$R/src/l" ]]; then
     mkdir -p "$R/dst"
@@ -1378,7 +1404,7 @@ else
     skip "A63 当前环境无法创建含换行目标的链接（MSYS 允许 SKIP）"
 fi
 
-R="$(t2_root a64)"
+R="$(t2_root a64)" || t2_root_lost a64
 d="$R/regression.history"
 mkdir -p "$d"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$d" > "$d/.phase2-test-owned"
@@ -1396,7 +1422,7 @@ t2_run bash -c 'source "$SCRIPT_DIR/lib/workroot.sh"; WORKROOT_CANON="$1"; clean
 t2_out_has "A64 crossrun 可删" "cross=0"
 [[ ! -e "$d" ]] && pass "A64 历史目录已删" || fail "A64 历史目录仍在"
 
-R="$(t2_root a66)"
+R="$(t2_root a66)" || t2_root_lost a66
 mkdir -p "$R/src" "$R/dst"
 if ln -s 'x -> y' "$R/src/a" 2>/dev/null && ln -s 'z' "$R/src/b" 2>/dev/null && [[ -L "$R/src/a" ]]; then
     ln -s 'z' "$R/dst/a"; ln -s 'x -> y' "$R/dst/b"
@@ -1407,7 +1433,7 @@ else
     skip "A66 当前环境不支持符号链接（Linux 需 PASS）"
 fi
 
-R="$(t2_root a67)"
+R="$(t2_root a67)" || t2_root_lost a67
 mkdir -p "$R/.evidence-outside" "$R/.tmpdir"
 ln -s "$R/.evidence-outside" "$R/.tmpdir/.evidence" 2>/dev/null || true
 if [[ -L "$R/.tmpdir/.evidence" ]]; then
@@ -1425,7 +1451,7 @@ else
     skip "A67 当前环境不支持符号链接（Linux 需 PASS）"
 fi
 
-R="$(t2_root a68)"
+R="$(t2_root a68)" || t2_root_lost a68
 mkdir -p "$R/cand"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$R/regression.keep01" > /dev/null
 mkdir -p "$R/regression.keep01"
@@ -1469,7 +1495,7 @@ grep() { return 2; }
 owned_dir_authorized "$1/regression.keep01" crossrun; printf "auth=%s\n" "$?"' _ "$R"
 t2_out_has "A68(d) grep 返回 2 → 授权 10" "auth=10"
 
-R="$(t2_root a69)"
+R="$(t2_root a69)" || t2_root_lost a69
 mkdir -p "$R/.evidence"
 t2_run_c "$R" '
 set -uo pipefail
@@ -1484,7 +1510,7 @@ t2_err_has "A69 告警含归属标记写入失败" "归属标记写入失败"
 ls -d "$R"/regression.* 2>/dev/null | grep -q . && fail "A69 工作根下残留 regression.*" || pass "A69 工作根下无残留"
 [[ -z "$(ls -A "$R/.evidence" 2>/dev/null)" ]] && pass "A69 .evidence 无新增" || fail "A69 .evidence 有新增"
 
-R="$(t2_root a70)"
+R="$(t2_root a70)" || t2_root_lost a70
 d="$R/regression.busy"
 mkdir -p "$d"
 printf 'phase2-tests\n%s\n%s\nstate=CLEANUP_ALLOWED\ncreated=20260101T000000Z\n' "$R" "$d" > "$d/.phase2-test-owned"
@@ -1524,6 +1550,41 @@ elif [[ $t2_roots_left -ne 0 ]]; then
     fail "T2 收尾：$t2_roots_left/$t2_roots_n 个隔离根残留（见上方绝对路径）"
 else
     pass "T2 收尾：$t2_roots_n 个隔离根已全部删除"
+fi
+
+# --- 修订 11 第 8 项：登记链路本身也要能被证伪 ---------------------------------
+# ①静态守门：每个 t2_root 调用点都必须带 `|| t2_root_lost`。删掉任何一处，这里立刻变红，
+#   不必等到某天真漏一个目录才发现（"登记只证明至少登记过一个根"是上一轮的漏洞）。
+t2_unchecked="$(grep -cE '^[A-Za-z0-9_]+="\$\(t2_root [^)]*\)"[[:space:]]*$' "$0" 2>/dev/null)"
+if [[ "${t2_unchecked:-0}" -eq 0 ]]; then
+    pass "T2 登记守门：所有 t2_root 调用点都检查了返回码"
+else
+    fail "T2 登记守门：仍有 $t2_unchecked 个 t2_root 调用点未检查返回码（登记失败会被吞）"
+fi
+# ②实执行负例：把登记表指到一个「目录」上，追加必失败 → 必须返回非 0、不交出路径、
+#   并且把刚建好的根就地回收（否则"登记失败"就退化成"静默残留"）。
+t2_neg_reg="$WORK/.t2-roots-as-dir"
+if mkdir -p -- "$t2_neg_reg" 2>/dev/null; then
+    t2_saved_file="$T2_ROOTS_FILE"
+    T2_ROOTS_FILE="$t2_neg_reg"
+    t2_neg_out="$(t2_root regfail 2>/dev/null)"
+    t2_neg_rc=$?
+    T2_ROOTS_FILE="$t2_saved_file"
+    t2_neg_left="$(find "$WORKROOT_CANON" -maxdepth 1 -name 't2-regfail.*' 2>/dev/null | wc -l | tr -d ' ')"
+    rm -rf -- "$t2_neg_reg" 2>/dev/null
+    if [[ $t2_neg_rc -ne 0 && -z "$t2_neg_out" && "${t2_neg_left:-0}" -eq 0 ]]; then
+        pass "T2 登记失败：返回非 0、不交出路径、刚建的根已就地回收"
+    else
+        fail "T2 登记失败处理不符（rc=$t2_neg_rc out=${t2_neg_out:-空} 残留=$t2_neg_left）"
+    fi
+else
+    skip "T2 登记失败负例无法构造（$t2_neg_reg 建不出目录）"
+fi
+# ③运行期计数：任何一次调用点走到 t2_root_lost 都算失败
+if [[ ${T2_REG_LOST:-0} -eq 0 ]]; then
+    pass "T2 登记守门：本轮没有出现「根不可用」的用例"
+else
+    fail "T2 登记守门：本轮有 $T2_REG_LOST 个隔离根创建/登记失败（见上文 T2 隔离根不可用）"
 fi
 
 # ===========================================================================
@@ -1750,7 +1811,10 @@ else
 fi
 
 # R-03 / R-29：权限类用例（root 的 DAC 覆盖与 MSYS 权限模拟都会让 chmod 000 仍可读 → SKIP）
-R_UID="$(id -u 2>/dev/null || printf 'unknown')"
+#   UID 只用于文案，但仍必须是真实身份：`$(id -u)` 会被套件前置到 PATH 的 `id` 桩吃掉
+#   （桩对 -u 无输出），root 机上曾把证据写成 uid=unknown —— 与 §10.5 S-10 同类，
+#   判"我是谁"只用 bash 内建 $EUID。
+R_UID="${EUID}"
 r_make_copy "$R_LINK"
 write_registry_fixture "$R_LINK" "$R_ROW_EXPORTER" "$R_ROW_REDIS" >/dev/null
 chmod 000 "$R_LINK/registry/modules.conf"
@@ -3224,8 +3288,10 @@ fi
 #   层 3 = 锚点信任门：目录链（⑨a～f）+ 条目属主（⑨g / ⑪）+ ensure 后复核
 #          （⑨h helper 单测、⑨i / ⑨j / ⑨k 两段式、⑨l 回滚路径 in-process）
 #   证明什么 / 不证明什么（设计 §3.4.1 末段）：证明「判据顺序、失败文案、调用点处置」；
-#   不证明「锚点真的存在过」，也不证明「删除真的发生在两次判定之间」——后者只有
-#   Linux 真机 ⑨m / ⑫ 能证。本文件不得把桩序列结果表述为「并发已被测试覆盖」。
+#   桩序列**不**证明「锚点真的存在过」，也**不**证明「删除真的发生在两次判定之间」。
+#   后两件事在本文件内由 Linux 真机用例 ⑨m / ⑫-a / ⑫-b 承担（PATH 包装器 + 真实
+#   rm/ln/readlink，按 symlink_supported 探测执行，非 Linux 才 SKIP），⑩ 承担真实
+#   锚点目录链；即便真跑，也不得把受控注入表述为「并发已被测试覆盖」（A-02 残留）。
 # ===========================================================================
 echo
 echo "== path Adapter、锚点信任门与回滚六态（R-36） =="
@@ -3626,7 +3692,9 @@ if [[ $r36_rc -eq 1 && ! -e "$R36_LINK" && -f "$R36_LINK.hard" && "$(cat "$R36_L
 else
     r36_fail "R-36 ⑧-b：rc=$r36_rc 硬链接「$(cat "$R36_LINK.hard" 2>/dev/null)」错误「${r36_err//$'\n'/ }」"
 fi
-skip "R-36 ⑧-b 说明：本场景删掉的是他人拥有的普通文件目录项（数据本体经硬链接仍在），不得表述为「只删符号链接」"
+# ⑧-b 的口径是文档约束而不是待跑用例：用一行说明输出，**不计入 SKIP**
+#   （本用例的断言在上面的 r36_pass/r36_fail 里，已正常计过；下面这句只是口径提醒）
+printf '  [说明] R-36 ⑧-b：本场景删掉的是他人拥有的普通文件目录项（数据本体经硬链接仍在），不得表述为「只删符号链接」\n'
 r36_end
 
 # ---- 层 1-D：realpath 的 -e 与 -m 不混用，失败一律 2 ----
@@ -4028,9 +4096,199 @@ if symlink_supported "$WORK"; then
 else
     skip "R-36 ⑨k 端到端（真实链接 + 属主不可信 → 1-c 必须失败）：本平台不支持符号链接（S1/Linux）"
 fi
-skip "R-36 ⑨m 真机端到端复核时序（真实链接 + PATH 包装 readlink 返回后 rm 掉锚点）：Linux 真机，与 ⑨j 桩序列互不替代"
-skip "R-36 ⑩ Linux 真机锚点目录链 ls -ld / /etc /etc/systemd /etc/systemd/system：硬闸门 E-3 未取得（Linux）"
-skip "R-36 ⑫ Linux 真实替换竞态（PATH 包装 readlink + 真实 rm/重建）：不可 SKIP 项归 Linux 真机"
+# ---------------------------------------------------------------------------
+# ⑨m / ⑩ / ⑫：设计点名的「只有真机能证」三项。
+#   此前这里是三条**无条件** skip —— 在本文件里等于自认缺口：Linux 上同样永远
+#   看不到结果，也就永远无法在平台测试里签收。现改为按能力探测执行：
+#   能力不足才 SKIP 且必须写明缺什么；Linux 上必须真跑（SKIP 只允许出现在
+#   「本平台无符号链接 / 无真实 /etc/systemd/system」两种可复述的理由上）。
+#   ⑨m / ⑫ 用 PATH 包装器而不是函数桩：被替换的是「文件系统事实」，
+#   判定函数仍是被测实现本身；否则又变成「用桩证明桩」。
+# ---------------------------------------------------------------------------
+R36_WRAP="$WORK/r36-wrap-bin"
+R36_WRAP_REAL_READLINK="$(command -v readlink 2>/dev/null || true)"
+R36_WRAP_REAL_RM="$(command -v rm 2>/dev/null || true)"
+mkdir -p "$R36_WRAP"
+
+# r36_wrap_bin <变体> <命令名> <真实命令绝对路径> <命中后执行的一行片段>
+#   变体隔离成子目录：包装器文件名必须与命令同名才可能被 PATH 命中，
+#   而三个用例包的是不同组合（readlink 删 / readlink 换 / rm 重建），
+#   同名文件放一个目录里会互相覆盖。
+#   命中条件：本次调用成功、末个非选项参数等于 $R36W_PATH、且 $R36W_MARK 尚不存在
+#   （一次性）。包装器一律用真实命令的绝对路径转发，不做自我递归。
+r36_wrap_bin() {
+    local variant="$1" cmd="$2" real="$3" side="$4"
+    [[ -n "$real" ]] || return 1
+    mkdir -p "$R36_WRAP/$variant"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'out="$("%s" "$@")"; rc=$?\n' "$real"
+        printf '[[ -n "$out" ]] && printf "%%s\\n" "$out"\n'
+        printf 'target=""\n'
+        printf 'for a in "$@"; do [[ "$a" == -* ]] || target="$a"; done\n'
+        printf 'if [[ $rc -eq 0 && -n "$target" && "$target" == "${R36W_PATH:-}" && ! -e "${R36W_MARK:-/nonexistent}" ]]; then\n'
+        printf '    : > "$R36W_MARK"\n'
+        printf '    { printf "== 注入前 ==\\n"; ls -li -- "$target"; } >> "${R36W_EVID:-/dev/null}" 2>&1\n'
+        printf '    %s\n' "$side"
+        printf '    { printf "== 注入后 ==\\n"; ls -li -- "$target" 2>&1; } >> "${R36W_EVID:-/dev/null}" 2>&1\n'
+        printf 'fi\n'
+        printf 'exit "$rc"\n'
+    } > "$R36_WRAP/$variant/$cmd"
+    chmod +x "$R36_WRAP/$variant/$cmd" 2>/dev/null || true
+    [[ -x "$R36_WRAP/$variant/$cmd" ]]
+}
+
+# 开/关包装器：只改 PATH 与 R36W_* 环境变量，不碰任何被测函数
+r36_wrap_on() {  # <变体> <锚点> <一次性标记> <证据文件> [其它目标]
+    export R36W_PATH="$2" R36W_MARK="$3" R36W_EVID="$4"
+    export R36W_OTHER="${5:-}"
+    PATH="$R36_WRAP/$1:$PATH"
+}
+r36_wrap_off() {
+    PATH="$R36_SAVE_PATH"
+    unset R36W_PATH R36W_MARK R36W_EVID R36W_OTHER
+}
+
+# ⑨m 真机端到端复核时序：真实链接 + ensure 那次 readlink 返回后由真实 rm 删掉锚点
+#   期望：ensure 仍按「已存在且指向同一目标」幂等成功（判定发生在删除之前），
+#         紧接的 1-c 必须发现「不存在」并返回 1。这就是「删除真的落在两次判定
+#         之间」的可复现证据，与 ⑨j 的 islink_seq 桩序列互不替代。
+if ! symlink_supported "$WORK"; then
+    skip "R-36 ⑨m 真机端到端复核时序：本平台不支持符号链接（S1/Linux）"
+elif ! r36_wrap_bin 9m readlink "$R36_WRAP_REAL_READLINK" 'rm -f -- "$target"'; then
+    skip "R-36 ⑨m 真机端到端复核时序：无法生成 PATH 包装器（$R36_WRAP 不可执行）"
+else
+    r36_begin
+    R36_M="$WORK/r36-anchor-m"; rm -rf -- "$R36_M"; mkdir -p "$R36_M"
+    R36_ML="$R36_M/redis_exporter.service"
+    ln -s -- "$R36_UNIT" "$R36_ML"
+    install_path_function_stubs   # 只重置序列；该路径不在表内 → 判定走真实实现
+    R36_M_EVID="$R36_STATE/9m-inject.log"
+    r36_wrap_on 9m "$R36_ML" "$R36_M/wrap-once" "$R36_M_EVID"
+    r36_err="$( { linux_path_symlink_ensure "$R36_ML" "$R36_UNIT"; } 2>&1 )"; r36_rc1=$?
+    r36_err2="$( { exporter_check_anchor_entry_trust_after_ensure "$R36_ML" "$R36_UNIT"; } 2>&1 )"; r36_rc2=$?
+    r36_wrap_off
+    r36_m_ok=1
+    [[ -f "$R36_M/wrap-once" ]] || r36_m_ok=0
+    grep -qF -- "-> $R36_UNIT" "$R36_M_EVID" 2>/dev/null || r36_m_ok=0
+    [[ $r36_rc1 -eq 0 && "$r36_err" == *"已存在且指向同一目标，按幂等成功处理"* ]] || r36_m_ok=0
+    [[ $r36_rc2 -eq 1 && "$r36_err2" == *"锚点不存在或不是符号链接"* ]] || r36_m_ok=0
+    [[ ! -e "$R36_ML" && ! -L "$R36_ML" ]] || r36_m_ok=0
+    if [[ $r36_m_ok -eq 1 ]]; then
+        r36_pass "R-36 ⑨m 真机端到端复核时序：注入的真实 rm 删掉真实链接后 ensure rc=0（幂等文案）、1-c rc=1（锚点不存在）、锚点确实已消失"
+    else
+        r36_fail "R-36 ⑨m 真机端到端复核时序：ensure=$r36_rc1 1-c=$r36_rc2 注入=$([[ -f "$R36_M/wrap-once" ]] && echo 发生 || echo 未发生) 锚点=$([[ -e "$R36_ML" || -L "$R36_ML" ]] && echo 仍在 || echo 已消失)"
+    fi
+    r36_end
+fi
+
+# ⑩ Linux 真机锚点目录链：真实 / → /etc → /etc/systemd → /etc/systemd/system
+#   只读，不写系统目录。证两件事：(a) 链门在真实链上逐级走满 4 层，没有落进
+#   「锚点目录不存在，跳过权限校验」的空转分支；(b) 每层判定与真实 ls -ld/stat
+#   自洽 —— 放行时 4 层都报「层级可信」，拒绝时被点名的层级确实在真实链上。
+if [[ ! -d /etc/systemd/system ]]; then
+    skip "R-36 ⑩ Linux 真机锚点目录链：本机无真实 /etc/systemd/system（MSYS 或非 systemd），无真实链可测"
+else
+    r36_begin
+    R36_LD="$(ls -ld / /etc /etc/systemd /etc/systemd/system 2>&1)"
+    r36_err="$( { exporter_check_anchor_dir_trust /etc/systemd/system; } 2>&1 )"; r36_rc=$?
+    r36_n_ok="$(printf '%s\n' "$r36_err" | grep -c '锚点目录链层级可信：' || true)"
+    r36_bad="$(printf '%s\n' "$r36_err" | grep '锚点目录链可被非 root 写入：' || true)"
+    r36_ok10=1
+    [[ "$r36_err" != *"锚点目录不存在，跳过权限校验"* ]] || r36_ok10=0
+    r36_lvl=""
+    if [[ $r36_rc -eq 0 ]]; then
+        [[ "$r36_n_ok" == "4" ]] || r36_ok10=0
+        for _lvl in /etc/systemd/system /etc/systemd /etc /; do
+            [[ "$r36_err" == *"锚点目录链层级可信：$_lvl（"* ]] || r36_ok10=0
+        done
+    else
+        r36_lvl="${r36_bad#*锚点目录链可被非 root 写入：}"; r36_lvl="${r36_lvl%%（*}"
+        case "$r36_lvl" in
+            /|/etc|/etc/systemd|/etc/systemd/system) ;;
+            *) r36_ok10=0 ;;
+        esac
+        # 被点名的层级必须真含组/其它写位，否则是判定错（不是环境不合规）
+        if [[ -n "$r36_lvl" ]]; then
+            r36_m10="$(linux_fs_mode "$r36_lvl" 2>/dev/null || echo '')"
+            if [[ -n "$r36_m10" ]] && (( (8#0$r36_m10 & 8#022) == 0 )); then r36_ok10=0; fi
+        fi
+    fi
+    if [[ $r36_ok10 -eq 1 ]]; then
+        if [[ $r36_rc -eq 0 ]]; then
+            r36_pass "R-36 ⑩ Linux 真机锚点目录链：真实链 4 层逐级判定并全部放行（/ → /etc → /etc/systemd → /etc/systemd/system），与 ls -ld 自洽"
+        else
+            r36_pass "R-36 ⑩ Linux 真机锚点目录链：真实链被点名层级为 $r36_lvl（真实含组/其它写位），链门按设计拒绝"
+        fi
+    else
+        r36_fail "R-36 ⑩ Linux 真机锚点目录链：rc=$r36_rc 层级可信=$r36_n_ok 被点名=${r36_lvl:-无} 事实「$(printf '%s' "$R36_LD" | tr '\n' ' ')」输出「$(printf '%s' "$r36_err" | tr '\n' ' ')」"
+    fi
+    r36_end
+fi
+
+# ⑫-a Linux 真实替换竞态（替换落在 readlink 返回之后、rm 之前）
+#   锚点被换成指向他人目标的真实链接，remove_exact 随后删掉的是替换后的条目。
+#   本文件只断言两件能断言的事：「注入确实发生在真实链上」+「不得假成功（rc=0 时
+#   不能还留着指向期望目标的链接）」，实测 rc 原样写进文案。
+#   不写成 red 断言的原因：纯 bash 无法把「判等 + rm」做成原子操作，把中间替换
+#   判成 FAIL 等于要求实现做到它做不到的事；该残留窗口已在 §10.7 登记（A-02），
+#   本用例的作用是让它**每次跑都被实测到**，而不是被一句 skip 藏起来。
+if ! symlink_supported "$WORK"; then
+    skip "R-36 ⑫-a Linux 真实替换竞态（readlink 返回后换成他目标链接）：本平台不支持符号链接（S1/Linux）"
+elif ! r36_wrap_bin 12a readlink "$R36_WRAP_REAL_READLINK" 'rm -f -- "$target"; ln -s -- "$R36W_OTHER" "$target"'; then
+    skip "R-36 ⑫-a Linux 真实替换竞态（readlink 返回后换成他目标链接）：无法生成 PATH 包装器（$R36_WRAP 不可执行）"
+else
+    r36_begin
+    R36_P="$WORK/r36-race-a"; rm -rf -- "$R36_P"; mkdir -p "$R36_P"
+    R36_PL="$R36_P/redis_exporter.service"
+    ln -s -- "$R36_UNIT" "$R36_PL"
+    install_path_function_stubs
+    R36_P_EVID="$R36_STATE/12a-inject.log"
+    r36_wrap_on 12a "$R36_PL" "$R36_P/wrap-once" "$R36_P_EVID" "$R36_OTHER"
+    r36_err="$( { linux_path_symlink_remove_exact "$R36_PL" "$R36_UNIT"; } 2>&1 )"; r36_rc=$?
+    r36_wrap_off
+    r36_a_ok=1
+    [[ -f "$R36_P/wrap-once" ]] || r36_a_ok=0
+    grep -qF -- "-> $R36_UNIT" "$R36_P_EVID" 2>/dev/null || r36_a_ok=0
+    grep -qF -- "-> $R36_OTHER" "$R36_P_EVID" 2>/dev/null || r36_a_ok=0
+    [[ $r36_rc -eq 0 || $r36_rc -eq 1 ]] || r36_a_ok=0
+    if [[ $r36_rc -eq 0 && -L "$R36_PL" && "$(readlink -- "$R36_PL" 2>/dev/null)" == "$R36_UNIT" ]]; then r36_a_ok=0; fi
+    if [[ $r36_a_ok -eq 1 ]]; then
+        if [[ $r36_rc -eq 0 ]]; then
+            r36_pass "R-36 ⑫-a Linux 真实替换竞态：替换真实发生，remove_exact rc=0（删掉的是替换后的条目——A-02 残留窗口，实测登记，不表述为并发已覆盖）"
+        else
+            r36_pass "R-36 ⑫-a Linux 真实替换竞态：替换真实发生，remove_exact rc=1（拒绝删除被替换后的条目）"
+        fi
+    else
+        r36_fail "R-36 ⑫-a Linux 真实替换竞态：rc=$r36_rc 注入=$([[ -f "$R36_P/wrap-once" ]] && echo 发生 || echo 未发生) 锚点=$(readlink -- "$R36_PL" 2>/dev/null || echo 不存在) 输出「${r36_err//$'\n'/ }」"
+    fi
+    r36_end
+fi
+
+# ⑫-b Linux 真实重建竞态（重建立即发生在 rm 之后、删除后复核之前）
+#   这是函数写明的契约：删除后同路径又出现 → 必须 reject，文案「删除后该路径仍存在（竞态）」。
+if ! symlink_supported "$WORK"; then
+    skip "R-36 ⑫-b Linux 真实重建竞态（rm 之后路径被重建）：本平台不支持符号链接（S1/Linux）"
+elif ! r36_wrap_bin 12b rm "$R36_WRAP_REAL_RM" 'ln -s -- "$R36W_OTHER" "$target"'; then
+    skip "R-36 ⑫-b Linux 真实重建竞态（rm 之后路径被重建）：无法生成 PATH 包装器（$R36_WRAP 不可执行）"
+else
+    r36_begin
+    R36_Q="$WORK/r36-race-b"; rm -rf -- "$R36_Q"; mkdir -p "$R36_Q"
+    R36_QL="$R36_Q/redis_exporter.service"
+    ln -s -- "$R36_UNIT" "$R36_QL"
+    install_path_function_stubs
+    R36_Q_EVID="$R36_STATE/12b-inject.log"
+    r36_wrap_on 12b "$R36_QL" "$R36_Q/wrap-once" "$R36_Q_EVID" "$R36_OTHER"
+    r36_err="$( { linux_path_symlink_remove_exact "$R36_QL" "$R36_UNIT"; } 2>&1 )"; r36_rc=$?
+    r36_wrap_off
+    if [[ $r36_rc -eq 1 && "$r36_err" == *"删除后该路径仍存在（竞态）"* && -L "$R36_QL" \
+          && "$(readlink -- "$R36_QL" 2>/dev/null)" == "$R36_OTHER" && -f "$R36_Q/wrap-once" ]]; then
+        r36_pass "R-36 ⑫-b Linux 真实重建竞态：真 rm 之后路径被真实重建 → 删除后复核 rc=1「删除后该路径仍存在（竞态）」，且该路径确为重建后的他目标链接"
+    else
+        r36_fail "R-36 ⑫-b Linux 真实重建竞态：rc=$r36_rc 重建=$([[ -f "$R36_Q/wrap-once" ]] && echo 发生 || echo 未发生) 锚点=$(readlink -- "$R36_QL" 2>/dev/null || echo 不存在) 输出「${r36_err//$'\n'/ }」"
+    fi
+    r36_end
+fi
 r36_end
 
 # ⑨i 两段式：ensure 走同目标幂等分支后，1-c 复核必须拒绝「属主不可信」
@@ -4124,7 +4382,7 @@ else
 fi
 r36_end
 if [[ $R36_FAILS -eq 0 ]]; then
-    r36_pass "R-36 汇总：六函数映射 + 回滚态 + 竞态 + 三道信任门（含 skip 清单）"
+    r36_pass "R-36 汇总：六函数映射 + 回滚态 + 竞态 + 三道信任门；⑨m/⑩/⑫ 为能力探测真跑项（非 Linux 记 SKIP 并给理由）"
 else
     r36_fail "R-36 汇总：${R36_FAILS} 条未通过"
 fi

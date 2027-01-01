@@ -104,6 +104,33 @@ assert_dir_exists() {
     if [[ -d "$1" ]]; then pass "$2"; else fail "$2（目录不存在：$1）"; fi
 }
 
+# workroot_chain_offender <dir>：从 <dir> 逐级上溯到 /，返回第一个「组/他人可写且非 sticky」
+#   的层级（命中即打印 "<层>（权限 <mode>）"，返回 0）；全链干净返回 1。
+#   为什么在取根阶段就判：产品侧的锚点目录链门（exporter_check_anchor_dir_trust）会从
+#   P1_SYSTEMD_UNIT_DIR 一路查到 /，而测试把这个目录重定向到工作根下 —— 于是工作根及其
+#   祖先全进了同一条判据。工作根若是 775（umask 002 的普通用户很常见），每个安装入口
+#   都会各自报一次「锚点目录链可被非 root 写入」：B 机实测一次跑出 11 条红，而根因只有
+#   一个。这里提前判死，只报一处、直接停，且**不放宽 S-11**（判据与产品侧同源：
+#   组写位/他人写位 且 无 sticky）。
+workroot_chain_offender() {
+    local cur="${1:-}" m=""
+    [[ -n "$cur" ]] || return 1
+    while :; do
+        m="$(stat -c '%a' -- "$cur" 2>/dev/null || true)"
+        m="${m##*$'\n'}"
+        if [[ -n "$m" && "$m" =~ ^[0-7]{3,4}$ ]]; then
+            if (( (8#0$m & 8#022) != 0 )) && (( (8#0$m & 8#1000) == 0 )); then
+                printf '%s（权限 %s）' "$cur" "$m"
+                return 0
+            fi
+        fi
+        [[ "$cur" == "/" ]] && break
+        cur="${cur%/*}"
+        [[ -n "$cur" ]] || cur="/"
+    done
+    return 1
+}
+
 # 创建本次用例的临时工作区，并登记到工作根（清理由 on_exit 统一负责）
 # A 预检取根（默认根才创建）→ B 建区 → C 装 trap → D 规范化 → E 登记
 # 注意：此处强杀 B→C 之间会留下一个空目录且无标记，只能人工删（已在设计里声明）。
@@ -112,6 +139,13 @@ new_workspace() {
         printf '[失败] 工作根不可用（rc=%s），无法创建测试工作区\n' "$?" >&2
         exit 1
     }
+    # 取根之后、建区之前判环境：工作根链有组写位时安装类用例必然全红，只报这一处
+    local __offender=""
+    if __offender="$(workroot_chain_offender "$WORKROOT_CANON")"; then
+        printf '[环境] 工作根链可被组/他人写入：%s —— 锚点目录链门会从工作根一路查到 /，本机无法执行安装类用例；把该层 chmod 755，或用 PHASE2_TEST_WORKROOT=<不含组写位的路径> 重跑（这不是代码缺陷，S-11 判据不放宽）\n' \
+            "$__offender" >&2
+        exit 13
+    fi
     TEST_WORKSPACE="$(mktemp -d "$WORKROOT_CANON/regression.XXXXXX")" || {
         printf '[失败] 无法创建临时目录：%s/regression.XXXXXX\n' "$WORKROOT_CANON" >&2
         exit 12
