@@ -115,7 +115,9 @@ if [[ $HAS_FLOCK -eq 0 ]]; then
     skip "L-03 本机无 flock，无法构造竞争"
 else
     mkdir -m 700 -p "$TXND"
-    ( exec 8>>"$LOCKP"; flock 8; sleep 3 ) & HOLDER=$!
+    # 子 shell 必须用 `exec sleep` 自我替换：否则 kill 掉的是外层 shell，真正握着 fd 8 的
+    # sleep 变成孤儿继续持锁 3 秒，第二次取锁必然失败——那是测试自己制造的假 FAIL。
+    ( exec 8>>"$LOCKP"; flock 8; exec sleep 3 ) & HOLDER=$!
     sleep 1
     ledger_lock; rc=$?
     if [[ $rc -eq 1 ]]; then pass "L-03 竞争失败返回 1（不是 5，也不是崩溃）"; else fail "L-03 竞争返回码错误（rc=$rc，期望 1）"; fi
@@ -261,7 +263,7 @@ else
     if : > "$probe" 2>/dev/null; then
         rm -f -- "$probe"
         chmod 700 "$P1_STATE/ownership"
-        skip "L-11 本机权限模型不阻止 500 目录写入（MSYS/管理员），无法本地模拟写失败"
+        skip "L-11 运行身份可无视 500 目录权限（root/MSYS 管理员），无法模拟写失败"
     else
         ledger_set_state a_b DELETING; rc=$?
         chmod 700 "$P1_STATE/ownership"
