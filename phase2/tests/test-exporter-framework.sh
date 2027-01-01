@@ -2,7 +2,7 @@
 # M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
 #       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
-# 说明：M3-2 F 段覆盖 N-T1…N-T64（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
+# 说明：M3-2 F 段覆盖 N-T1…N-T75（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
 #       加上既有平台用例；实测 136 PASS + 12 SKIP（修订 13：N-T52/N-T57 因本机 ln -s 退化为复制而 SKIP，归 Linux 实机）。
 #       覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单/账户身份/目录三态。只在临时 fixture 写入。
 set -uo pipefail
@@ -707,14 +707,14 @@ else
 fi
 
 # ===========================================================================
-# F 段：M3-2 node_exporter 模块（N-T1…N-T64，对应实施设计 §6）
+# F 段：M3-2 node_exporter 模块（N-T1…N-T75，对应实施设计 §6）
 #   夹具规则（与 D/E 段一致）：
 #   - 每个用例独立「安装根 + 桩状态」，互不共享 active_/user_ 标记；
 #   - node 用例只写覆盖表（stat 桩对 %u:%g 恒 0:0，%a 走真实 stat，MSYS 上 chmod 不可靠）；
 #   - 所有断言都带编号，失败信息里给出实际输出尾部，避免只报「不符」。
 # ===========================================================================
 echo
-echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T64） =="
+echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T75） =="
 
 NODE_DIR="$PHASE2_ROOT/modules/exporter-framework/exporters/node_exporter"
 N_BIN="$WORK/fake-node-exporter"
@@ -1560,6 +1560,172 @@ if [[ $n64_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "未钉死" && n_has "drop-in �
 else
     fail "N-T64 不符（install=$n64_rc_i verify=$N_RC）：$(n_tail)"
 fi
+
+# ---------- N-T65…N-T72：A-21 —— 钉死判定面本身的三个缺陷（R-06 / R-07 / R-08 / R-09）----------
+# R-06 语法：systemd 249 的 parse_line 对「第一个 = 之前的键名」与「= 之后的值」各做一次
+#   strstrip（`l = strstrip(l)`；`*e = 0` 后 `strstrip(l)`/`strstrip(e)`），故 `User =root`
+#   与 `User=root` 等价。只认「名称紧跟等号」的正则会把它当成无关行 → 漏判第 2 条 User=。
+# R-07 位置：drop-in 不只来自 $P1_SYSTEMD_UNIT_DIR —— 文档明载 /etc 优先于 /run 优先于 /usr/lib，
+#   且「这些目录下的 drop-in 优先于任何位置的 unit 文件」；另有类型级 service.d/ 对全部 service 生效。
+# R-08/R-09 形态：符号链接目录、符号链接 .conf、非普通文件（FIFO）、读取失败，都不得被当作
+#   「没有危险 drop-in」—— 一律 fail-closed 报「无法判定」。
+R65="$(n_root t65)"; S65="$(n_state t65)"; n_over "$S65" "$R65"
+n_run "$R65" "$S65" '' install node_exporter --root "$R65" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n65_rc_i=$N_RC
+n62_unit_append "$R65" 'User =root'
+n_run "$R65" "$S65" '' verify node_exporter --root "$R65"
+if [[ $n65_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "未钉死" && n_has "重复定义" && n_has "User=2"; then
+    pass "N-T65 主 unit 追加「User =root」（等号前空白）→ 仍计为第 2 条 User= 并拒绝（R-06）"
+else
+    fail "N-T65 不符（install=$n65_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+R66="$(n_root t66)"; S66="$(n_state t66)"; n_over "$S66" "$R66"
+n_run "$R66" "$S66" '' install node_exporter --root "$R66" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n66_rc_i=$N_RC
+n62_unit_append "$R66" 'SupplementaryGroups =docker'
+n_run "$R66" "$S66" '' verify node_exporter --root "$R66"
+if [[ $n66_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "重复定义" && n_has "SupplementaryGroups=2"; then
+    pass "N-T66 主 unit 追加「SupplementaryGroups =docker」（等号前空白）→ 列表型第 2 条 → 拒绝（R-06）"
+else
+    fail "N-T66 不符（install=$n66_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+R67="$(n_root t67)"; S67="$(n_state t67)"; n_over "$S67" "$R67"
+n_run "$R67" "$S67" '' install node_exporter --root "$R67" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n67_rc_i=$N_RC
+mkdir -p "$R67/systemd-anchor/node_exporter.service.d"
+printf '[Service]\nSupplementaryGroups =docker\n' \
+    > "$R67/systemd-anchor/node_exporter.service.d/10-space.conf"
+n_run "$R67" "$S67" '' verify node_exporter --root "$R67"
+if [[ $n67_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 覆盖凭据指令" && n_has "10-space.conf"; then
+    pass "N-T67 drop-in 里写「SupplementaryGroups =docker」→ 仍命中「drop-in 覆盖凭据指令」（R-06）"
+else
+    fail "N-T67 不符（install=$n67_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+if n_symlink_ok; then
+    R68="$(n_root t68)"; S68="$(n_state t68)"; n_over "$S68" "$R68"
+    n_run "$R68" "$S68" '' install node_exporter --root "$R68" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    n68_rc_i=$N_RC
+    mkdir -p "$R68/outside-dropin"
+    ln -s "$R68/outside-dropin" "$R68/systemd-anchor/node_exporter.service.d"
+    n_run "$R68" "$S68" '' verify node_exporter --root "$R68"
+    if [[ $n68_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 无法判定" && n_has "不是普通目录"; then
+        pass "N-T68 drop-in 目录被换成符号链接 → 不当作「无 drop-in」，报「无法判定」拒绝（R-08）"
+    else
+        fail "N-T68 不符（install=$n68_rc_i verify=$N_RC）：$(n_tail)"
+    fi
+
+    R69="$(n_root t69)"; S69="$(n_state t69)"; n_over "$S69" "$R69"
+    n_run "$R69" "$S69" '' install node_exporter --root "$R69" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    n69_rc_i=$N_RC
+    mkdir -p "$R69/systemd-anchor/node_exporter.service.d"
+    printf '[Service]\nTimeoutStopSec=5\n' > "$R69/outside-real.conf"
+    ln -s "$R69/outside-real.conf" "$R69/systemd-anchor/node_exporter.service.d/10-link.conf"
+    n_run "$R69" "$S69" '' verify node_exporter --root "$R69"
+    if [[ $n69_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 无法判定" && n_has "不是普通文件"; then
+        pass "N-T69 drop-in 是符号链接（目标内容无害）→ 仍按「无法判定」拒绝（R-08）"
+    else
+        fail "N-T69 不符（install=$n69_rc_i verify=$N_RC）：$(n_tail)"
+    fi
+else
+    skip "N-T68/N-T69 drop-in 符号链接（本机 ln -s 退化为复制；Linux 实机必须真跑）"
+fi
+
+if command -v mkfifo >/dev/null 2>&1; then
+    R70="$(n_root t70)"; S70="$(n_state t70)"; n_over "$S70" "$R70"
+    n_run "$R70" "$S70" '' install node_exporter --root "$R70" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    n70_rc_i=$N_RC
+    mkdir -p "$R70/systemd-anchor/node_exporter.service.d"
+    mkfifo "$R70/systemd-anchor/node_exporter.service.d/10-fifo.conf"
+    n_run "$R70" "$S70" '' verify node_exporter --root "$R70"
+    if [[ $n70_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 无法判定" && n_has "不是普通文件"; then
+        pass "N-T70 drop-in 是 FIFO（读不出内容）→ 不当作无命中，按「无法判定」拒绝（R-09）"
+    else
+        fail "N-T70 不符（install=$n70_rc_i verify=$N_RC）：$(n_tail)"
+    fi
+    rm -f -- "$R70/systemd-anchor/node_exporter.service.d/10-fifo.conf"
+else
+    skip "N-T70 drop-in 读取失败面（本机无 mkfifo；Linux 实机必须真跑）"
+fi
+
+# R-07：搜索范围。锚点取 <root>/etc/systemd/system 形态，`_node_dropin_bases` 据此把
+# /run、/usr/lib、类型级 service.d 派生到同一 fixture 根内 —— 与生产同一段代码，不做测试特殊分支。
+n_root2() {  # <标签> → 隔离根（锚点为 <root>/etc/systemd/system，可派生同级搜索路径）
+    local r="$WORK/n-root-$1"
+    rm -rf -- "$r"
+    mkdir -p -- "$r/etc/systemd/system" "$r/tmp"
+    printf '%s\n' "$r"
+}
+n_run2() {   # <root> <state> <锚点目录> <标准输入> <入口参数...>
+    local r="$1" s="$2" u="$3" input="$4"
+    shift 4
+    N_OUT="$( printf '%b' "$input" | env \
+        P1_SYSTEMD_UNIT_DIR="$u" P1_TMP_DIR="$r/tmp" \
+        STUB_STATE="$s" STUB_EXPORTER_UNIT=active_node_exporter STUB_LISTEN_PORT=9100 \
+        STUB_METRICS_FILE="$N_STUB_METRICS" \
+        bash "$ENTRYPOINT" "$@" 2>&1 )"
+    N_RC=$?
+}
+R71="$(n_root2 t71)"; S71="$(n_state t71)"; n_over "$S71" "$R71"
+n_run2 "$R71" "$S71" "$R71/etc/systemd/system" '' install node_exporter --root "$R71" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n71_rc_i=$N_RC
+mkdir -p "$R71/usr/lib/systemd/system/node_exporter.service.d"
+printf '[Service]\nSupplementaryGroups=docker\n' \
+    > "$R71/usr/lib/systemd/system/node_exporter.service.d/10-usrlib.conf"
+n_run2 "$R71" "$S71" "$R71/etc/systemd/system" '' verify node_exporter --root "$R71"
+if [[ $n71_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 覆盖凭据指令" \
+   && n_has "usr/lib/systemd/system"; then
+    pass "N-T71 凭据 drop-in 放在 /usr/lib/systemd/system 下 → 仍被扫描到并拒绝（R-07 搜索范围）"
+else
+    fail "N-T71 不符（install=$n71_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+R72="$(n_root2 t72)"; S72="$(n_state t72)"; n_over "$S72" "$R72"
+n_run2 "$R72" "$S72" "$R72/etc/systemd/system" '' install node_exporter --root "$R72" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n72_rc_i=$N_RC
+mkdir -p "$R72/etc/systemd/system/service.d"
+printf '[Service]\nGroup = root\n' > "$R72/etc/systemd/system/service.d/10-global.conf"
+n_run2 "$R72" "$S72" "$R72/etc/systemd/system" '' verify node_exporter --root "$R72"
+if [[ $n72_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 覆盖凭据指令" && n_has "service.d"; then
+    pass "N-T72 类型级 service.d/（对全部 service 生效）含「Group = root」→ 命中并拒绝（R-07 + R-06）"
+else
+    fail "N-T72 不符（install=$n72_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+# R-08 的最后一层：drop-in 的「来源」不可信（属主非 root / 组或其他可写）—— 任何人都能在
+# 本次判定之后再改它，等价于「无法判定」。MSYS 上真实 chmod 只能模拟写位，故走 mode/owner 桩。
+n_dropin_trust_case() {  # <编号> <标签> <表> <相对路径> <值> <期望片段> <说明>
+    local id="$1" tag="$2" tbl="$3" rel="$4" val="$5" want="$6" desc="$7"
+    local r s p
+    r="$(n_root "$tag")"; s="$(n_state "$tag")"; n_over "$s" "$r"
+    n_run "$r" "$s" '' install node_exporter --root "$r" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    local rc_i=$N_RC
+    p="$r/$rel"
+    if [[ "$rel" == *.conf ]]; then
+        mkdir -p "$(dirname "$p")"
+        printf '[Service]\nTimeoutStopSec=5\n' > "$p"
+    else
+        mkdir -p "$p"
+    fi
+    n_ov_set "$s" "$tbl" "$p" "$val"
+    n_run "$r" "$s" '' verify node_exporter --root "$r"
+    if [[ $rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "drop-in 无法判定" && n_has "$want"; then
+        pass "$id $desc"
+    else
+        fail "$id 不符（install=$rc_i verify=$N_RC）：$(n_tail)"
+    fi
+}
+n_dropin_trust_case "N-T73" t73 mode_overrides \
+    "systemd-anchor/node_exporter.service.d/10-x.conf" 666 "文件不可信" \
+    "drop-in 文件组/其他可写（666）→ 不当作可信配置，按「无法判定」拒绝"
+n_dropin_trust_case "N-T74" t74 mode_overrides \
+    "systemd-anchor/node_exporter.service.d" 775 "目录不可信" \
+    "drop-in 目录组可写（775）→ 任何人都能事后补文件，同样拒绝"
+n_dropin_trust_case "N-T75" t75 owner_overrides \
+    "systemd-anchor/node_exporter.service.d/10-x.conf" 1000:1000 "属主不是 root" \
+    "drop-in 文件属主非 root（1000:1000）→ 拒绝"
 
 # ---------- N-T42：LISTEN_ADDR 非回环 → load_module 拒绝（D-16 不变量）----------
 cp -- "$NODE_DIR/module.conf" "$WORK/n42-module.conf.bak"

@@ -55,38 +55,146 @@ _node_unit_is_ours() {   # 类型 + 非链接 + 0:0 + 标记
 # A-20（drop-in）：`<unit>.d/*.conf` 由 systemd 在主 unit 之后合并，含凭据指令即可绕过三行钉死，
 #   而主 unit 一个字节都不用改。本模块从不创建 drop-in，故出现即判异常。
 #   边界：drop-in 里的 `ExecStart=` 不改凭据，不在本判定面（二进制与参数完整性属 M3-4 供应链）。
-_node_cred_dropin_hits() {   # 打印含凭据指令的 drop-in 文件；0 = 无
-    local d="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service.d" f hits=""
-    [[ -d "$d" && ! -L "$d" ]] || return 1
-    for f in "$d"/*.conf; do
-        [[ -f "$f" && ! -L "$f" ]] || continue
-        grep -qE '^[[:space:]]*(User|Group|SupplementaryGroups)=' "$f" 2>/dev/null && hits="$hits $f"
+#
+# A-21（R-06/R-07/R-08/R-09）：上面两条的判定面本身有两个缺陷，全部按 fail-closed 收口 ——
+#   ① 语法：systemd 249 的 parse_line 会对「第一个 = 之前的键名」和「= 之后的值」各做一次
+#      strstrip，故 `User =root` 与 `User=root` 等价；只认「名称紧跟等号」会漏判。这里改为
+#      按行解析出键名与取值（含注释行排除），不再用字面 grep 计数。
+#   ② 位置/形态：drop-in 不只来自 $P1_SYSTEMD_UNIT_DIR（文档明载 /etc 优先于 /run 优先于
+#      /usr/lib，且「这些目录下的 drop-in 优先于任何位置的 unit 文件」），还有类型级
+#      `service.d/`（对全部 service 生效）。故扫描面按 systemd 单元搜索路径展开；
+#      符号链接目录/文件、非普通文件、读取失败一律判「无法判定」→ 拒绝，不当作「没有 drop-in」。
+#   ③ 来源：drop-in 的属主非 root、或组/其他可写，等于「别人能在本次判定之后再改它」，
+#      同样按「无法判定」拒绝（`_node_dropin_untrusted`）。
+_node_cred_key() {   # <行> → stdout 归一化后的凭据指令名；非凭据指令/注释/无等号 → 1
+    local line="$1" key=""
+    line="${line#"${line%%[![:space:]]*}"}"        # 掐掉行首空白
+    [[ -n "$line" ]] || return 1
+    case "$line" in '#'*|';'*) return 1 ;; esac    # 注释行不是有效配置
+    [[ "$line" == *=* ]] || return 1
+    key="${line%%=*}"                              # 第一个 = 之前是键名
+    key="${key%"${key##*[![:space:]]}"}"           # 掐掉键名尾部空白（strstrip 等价）
+    case "$key" in
+        User|Group|SupplementaryGroups) printf '%s\n' "$key"; return 0 ;;
+    esac
+    return 1
+}
+
+_node_cred_value() { # <行> → stdout 去掉首尾空白的取值
+    local v="${1#*=}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s\n' "$v"
+}
+
+_node_dropin_bases() {  # stdout：参与凭据 drop-in 扫描的 unit 目录（保序、去重）
+    local anchor="$P1_SYSTEMD_UNIT_DIR" prefix="" b
+    case "$anchor" in
+        */etc/systemd/system) prefix="${anchor%/etc/systemd/system}" ;;
+    esac
+    printf '%s\n' "$anchor"
+    for b in "${prefix}/etc/systemd/system.control" "${prefix}/run/systemd/system" \
+             "${prefix}/run/systemd/system.control" "${prefix}/usr/local/lib/systemd/system" \
+             "${prefix}/usr/lib/systemd/system"; do
+        if [[ "$b" == "$anchor" ]]; then continue; fi
+        printf '%s\n' "$b"
     done
+}
+
+_NODE_DROPIN_HITS=""
+_NODE_DROPIN_WHY=""
+_node_dropin_untrusted() {  # <path> → stdout 原因 + rc=0 表示「不可信」；rc=1 表示可信
+    local own="" m=""
+    own="$(linux_fs_owner "$1" 2>/dev/null || true)"
+    [[ "$own" == "0:0" ]] || { printf '属主不是 root（%s）\n' "${own:-不可解析}"; return 0; }
+    m="$(linux_fs_mode "$1" 2>/dev/null || true)"
+    [[ "$m" =~ ^[0-7]{3,4}$ ]] || { printf '权限不可解析（%s）\n' "${m:-空}"; return 0; }
+    if (( (8#$m & 8#022) != 0 )); then
+        printf '组/其他可写（%s）\n' "$m"; return 0
+    fi
+    return 1
+}
+
+_node_cred_dropin_hits() {   # 结果写 _NODE_DROPIN_HITS / _NODE_DROPIN_WHY；0=命中 1=无 2=无法判定
+    local base d f hits="" files=() rc=0 why=""
+    _NODE_DROPIN_HITS=""
+    _NODE_DROPIN_WHY=""
+    while IFS= read -r base; do
+        for d in "$base/$SERVICE_NAME.service.d" "$base/service.d"; do
+            [[ -e "$d" || -L "$d" ]] || continue          # 不存在 = 正常（本模块从不建 drop-in）
+            if [[ -L "$d" || ! -d "$d" ]]; then
+                _NODE_DROPIN_WHY="drop-in 目录不是普通目录：$d"; return 2
+            fi
+            if [[ ! -r "$d" || ! -x "$d" ]]; then
+                _NODE_DROPIN_WHY="drop-in 目录不可读：$d"; return 2
+            fi
+            # 目录不可信 = 任何人都能在本次判定之后再放一个 drop-in（时点问题，见 §9-22）
+            if why="$(_node_dropin_untrusted "$d")"; then
+                _NODE_DROPIN_WHY="drop-in 目录不可信（${why//$'\n'/ }）：$d"; return 2
+            fi
+            files=()
+            for f in "$d"/*; do
+                [[ -e "$f" || -L "$f" ]] || continue
+                [[ "${f##*.}" == "conf" ]] || continue
+                files+=("$f")
+            done
+            [[ ${#files[@]} -gt 0 ]] || continue
+            for f in "${files[@]}"; do
+                if [[ -L "$f" || ! -f "$f" ]]; then
+                    _NODE_DROPIN_WHY="drop-in 不是普通文件（无法判定内容）：$f"; return 2
+                fi
+                if why="$(_node_dropin_untrusted "$f")"; then
+                    _NODE_DROPIN_WHY="drop-in 文件不可信（${why//$'\n'/ }）：$f"; return 2
+                fi
+                rc=0
+                grep -qE '^[[:space:]]*(User|Group|SupplementaryGroups)[[:space:]]*=' "$f" 2>/dev/null || rc=$?
+                case "$rc" in
+                    0) hits="$hits $f" ;;
+                    1) : ;;
+                    *) _NODE_DROPIN_WHY="drop-in 读取失败：$f"; return 2 ;;
+                esac
+            done
+        done
+    done < <(_node_dropin_bases)
     [[ -n "$hits" ]] || return 1
-    printf '%s\n' "${hits# }"
+    _NODE_DROPIN_HITS="${hits# }"
+    return 0
 }
 
 _node_unit_pins_ok() {
-    local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service" n_u n_g n_s drops
+    local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service" line key val
+    local n_u=0 n_g=0 n_s=0 v_u="" v_g="" v_s="" drc=0
     _NODE_PINS_WHY=""
     [[ -f "$f" && ! -L "$f" ]] || { _NODE_PINS_WHY="unit 不是普通文件"; return 1; }
-    grep -qx "User=$SERVICE_USER" "$f" 2>/dev/null \
-        || { _NODE_PINS_WHY="缺少 User=$SERVICE_USER"; return 1; }
-    grep -qx "Group=$SERVICE_GROUP" "$f" 2>/dev/null \
-        || { _NODE_PINS_WHY="缺少 Group=$SERVICE_GROUP"; return 1; }
-    grep -qx 'SupplementaryGroups=$' "$f" 2>/dev/null \
-        || { _NODE_PINS_WHY="缺少空值 SupplementaryGroups="; return 1; }
-    n_u="$(grep -cE '^[[:space:]]*User=' "$f" 2>/dev/null || true)"
-    n_g="$(grep -cE '^[[:space:]]*Group=' "$f" 2>/dev/null || true)"
-    n_s="$(grep -cE '^[[:space:]]*SupplementaryGroups=' "$f" 2>/dev/null || true)"
+    [[ -r "$f" ]] || { _NODE_PINS_WHY="unit 不可读"; return 1; }
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        key="$(_node_cred_key "$line")" || continue
+        val="$(_node_cred_value "$line")"
+        case "$key" in
+            User)                n_u=$((n_u + 1)); v_u="$val" ;;
+            Group)               n_g=$((n_g + 1)); v_g="$val" ;;
+            SupplementaryGroups) n_s=$((n_s + 1)); v_s="$val" ;;
+        esac
+    done < "$f"
+    [[ "$n_u" -ge 1 ]] || { _NODE_PINS_WHY="缺少 User=$SERVICE_USER"; return 1; }
+    [[ "$n_g" -ge 1 ]] || { _NODE_PINS_WHY="缺少 Group=$SERVICE_GROUP"; return 1; }
+    [[ "$n_s" -ge 1 ]] || { _NODE_PINS_WHY="缺少空值 SupplementaryGroups="; return 1; }
     if [[ "$n_u" != "1" || "$n_g" != "1" || "$n_s" != "1" ]]; then
         _NODE_PINS_WHY="凭据指令重复定义（User=$n_u Group=$n_g SupplementaryGroups=$n_s；systemd 按后者覆盖或累加合并）"
         return 1
     fi
-    if drops="$(_node_cred_dropin_hits)"; then
-        _NODE_PINS_WHY="drop-in 覆盖凭据指令：$drops"
-        return 1
-    fi
+    [[ "$v_u" == "$SERVICE_USER" ]] \
+        || { _NODE_PINS_WHY="User= 取值不是 $SERVICE_USER（实际「$v_u」）"; return 1; }
+    [[ "$v_g" == "$SERVICE_GROUP" ]] \
+        || { _NODE_PINS_WHY="Group= 取值不是 $SERVICE_GROUP（实际「$v_g」）"; return 1; }
+    [[ -z "$v_s" ]] \
+        || { _NODE_PINS_WHY="SupplementaryGroups= 必须为空值（实际「$v_s」）"; return 1; }
+    _node_cred_dropin_hits || drc=$?
+    case "$drc" in
+        0) _NODE_PINS_WHY="drop-in 覆盖凭据指令：$_NODE_DROPIN_HITS"; return 1 ;;
+        1) : ;;
+        *) _NODE_PINS_WHY="drop-in 无法判定（${_NODE_DROPIN_WHY:-原因未知}）"; return 1 ;;
+    esac
     return 0
 }
 
