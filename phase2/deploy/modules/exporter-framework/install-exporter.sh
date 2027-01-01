@@ -551,13 +551,14 @@ cmd_install() {
 
     say "  [锁] 获取并发锁：$P1_RUN/.lock"
     p1_lock
-    exporter_backup_init
-    # F-2：锁内最终守卫（可选契约）。die 时 INSTALL_IN_PROGRESS 仍为 0、
-    # manifest 与受管写入均未发生，无需回滚。
+    # F-2：锁内最终守卫（可选契约）。刻意排在 exporter_backup_init 之前：拒绝安装时
+    # 连备份目录都不创建（与 F-3 卸载守卫「拒绝即零变更」同口径，见 A-9）。
+    # die 时 INSTALL_IN_PROGRESS 仍为 0、manifest 与受管写入均未发生，无需回滚。
     if declare -F module_pre_install_guard >/dev/null 2>&1; then
         say "  [安装] 锁内最终守卫：module_pre_install_guard"
         module_pre_install_guard
     fi
+    exporter_backup_init
     INSTALL_IN_PROGRESS=1
     trap rollback_on_exit EXIT
     say "  [安装] 进入写入阶段（任一步失败将自动回滚）"

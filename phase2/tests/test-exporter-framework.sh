@@ -959,6 +959,21 @@ else
     fail "N-T9 不符（rc=$N_RC）：$(n_tail)"
 fi
 
+# ---------- N-T45：守卫拒绝时未进入备份初始化（F-2 早于 exporter_backup_init，A-9）----------
+# 入口与 N-T7 相同（预置「已管理」清单 + 外来 unit，故死在模块守卫而非 preflight）；
+# 额外断言：拒绝发生在 `exporter_backup_init` 之前 —— 无 [备份] 日志、无备份子目录。
+R45="$(n_root t45)"; S45="$(n_state t45)"; n_over "$S45" "$R45"
+n_manifest_managed "$R45"
+mkdir -p "$R45/etc/systemd"
+printf '# foreign unit from phase1\n' > "$R45/etc/systemd/node_exporter.service"
+n_run "$R45" "$S45" '' install node_exporter --root "$R45" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "非本模块管理" && [[ "$N_OUT" != *"[备份] 准备备份现有产物"* ]] \
+    && ! ls -d "$R45/backups"/exporter-node_exporter-* >/dev/null 2>&1; then
+    pass "N-T45 锁内守卫拒绝 → 未进入备份初始化（无 [备份] 日志、无备份目录）：拒绝即零变更"
+else
+    fail "N-T45 守卫拒绝后仍走了备份流程（rc=$N_RC）：$(n_tail)"
+fi
+
 # ---------- N-T10 / N-T11 / N-T27 / N-T41：重入与调用顺序（同一夹具复用）----------
 R10="$(n_root t10)"; S10="$(n_state t10)"; n_over "$S10" "$R10"
 n_run "$R10" "$S10" '' install node_exporter --root "$R10" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
@@ -1297,6 +1312,8 @@ n_id_case "N-T33" t33 'printf "999 27\n" > "$s/groups_node_exporter"' "附加组
 n_id_case "N-T35" t35 ': > "$s/fail_id_G"' "id -G 失败" "id -G 失败 → 守卫 die，不把空输出当「无附加组」"
 n_id_case "N-T36" t36 'printf "999 998\n" > "$s/groups_node_exporter"' "附加组必须为空" "附加组 docker(998) → 守卫 die"
 n_id_case "N-T37" t37 'printf "999 998 27\n" > "$s/groups_node_exporter"' "附加组必须为空" "多附加组（adm/sudo 等）→ 守卫 die"
+# A-10：shell 白名单 —— 只有「路径以 /nologin 结尾」不再算合规
+n_id_case "N-T44" t44 'printf "/tmp/fake-nologin\n" > "$s/shell_node_exporter"' "登录 shell 非 nologin/false" "shell=/tmp/fake-nologin（仅名字像 nologin）→ 守卫 die"
 
 # ---------- N-T38 / N-T39 / N-T40：安装回滚面（F-4）----------
 n_rb_case() {   # <编号> <标签> <注入> <说明>

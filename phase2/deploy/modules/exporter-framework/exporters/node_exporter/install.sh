@@ -116,10 +116,13 @@ _node_identity_shell_ok() {
     line="$(getent passwd "$SERVICE_USER" 2>/dev/null)" || line=""
     [[ -n "$line" ]] || { _NODE_ID_WHY="无法读取账户记录"; return 1; }
     sh="$(awk -F: 'NR==1{print $7}' <<< "$line")"
+    # A-10：只认系统发布路径上的 nologin/false。后缀匹配（*/nologin|*/false）会把
+    # /tmp/fake-nologin 之类自定义路径放行——用「文件名像」代替「确实是禁止登录的 shell」。
     case "$sh" in
-        */nologin|*/false) return 0 ;;
+        /usr/sbin/nologin|/sbin/nologin|/usr/bin/nologin|/bin/nologin|/usr/bin/false|/bin/false) return 0 ;;
     esac
-    _NODE_ID_WHY="登录 shell 非 nologin/false（$sh）"; return 1
+    _NODE_ID_WHY="登录 shell 非 nologin/false（$sh；仅接受 /usr/sbin/nologin、/sbin/nologin、/usr/bin/nologin、/bin/nologin、/bin/false、/usr/bin/false）"
+    return 1
 }
 
 # D-17：附加组必须为空 —— id -G 恰一个 GID 且等于 passwd 主组。
