@@ -673,4 +673,116 @@ fi
 rm -f -- "$LEDGER_FILE" 2>/dev/null
 _ledger_reset_arrays
 
+# ---------------------------------------------------------------------------
+# L-32…L-34：S-32 独立审计（写盘歧义后的删除 / 恢复返回码降级）
+#   这三条是**分支级**用例：手工置 LEDGER_HELD=1 + 采集身份，只验证"失败语义"，
+#   不替代锁用例（真锁语义由 L-01 / L-24 / L-25 覆盖，且本机为 SKIP）。
+# ---------------------------------------------------------------------------
+save_fn()    { declare -f "$1" > "$WORK/fn-$1.sh" 2>/dev/null; }
+restore_fn() {
+    unset -f "$1" 2>/dev/null || true
+    if [[ -s "$WORK/fn-$1.sh" ]]; then . "$WORK/fn-$1.sh"; fi
+}
+manual_hold() {                       # 只为分支用例造"已持锁"状态
+    re_ledger
+    mkdir -m 700 -p "$TXND" 2>/dev/null
+    _ledger_paths
+    LEDGER_HELD=1
+    LEDGER_DIR_ID="$(stat -c '%d:%i' "$LEDGER_DIR" 2>/dev/null)"
+    LEDGER_ST_ID="$(stat -c '%d:%i' "$LEDGER_ST" 2>/dev/null)"
+    LEDGER_WRITE_AMBIGUOUS=0
+}
+release_manual() {
+    LEDGER_HELD=0; LEDGER_DIR_ID=""; LEDGER_ST_ID=""; LEDGER_WRITE_AMBIGUOUS=0
+}
+
+echo "== L-32 写盘歧义时 txn_begin 不得按路径删现场（S-32 / P1-B、T-32）=="
+save_fn _ledger_write
+manual_hold
+_ledger_write() { LEDGER_WRITE_AMBIGUOUS=1; return 1; }      # 模拟"mv 已执行、写后身份复核失败"
+before="$(ls "$TXND"/*.txn 2>/dev/null | wc -l)"
+ledger_txn_begin install a_b >/dev/null; rc=$?
+after="$(ls "$TXND"/*.txn 2>/dev/null | wc -l)"
+restore_fn _ledger_write
+if [[ $rc -eq 5 ]]; then pass "L-32 歧义写失败 → rc=5"; else fail "L-32 rc=$rc（期望 5）"; fi
+if [[ "$after" -eq "$((before + 1))" ]]; then
+    pass "L-32 现场文件被保留（歧义时不得盲删）"
+else
+    fail "L-32 现场被删/未创建：before=$before after=$after"
+fi
+if [[ -s "$AUDIT" ]] && grep -q 'ledger txn-ambiguous-keep' "$AUDIT"; then
+    pass "L-32 审计 txn-ambiguous-keep 已落盘"
+else
+    fail "L-32 缺 txn-ambiguous-keep 审计"
+fi
+release_manual
+
+echo "== L-33 recover 必须把 txn_end 的 5 原样上报（S-32 / P1-A、T-33）=="
+save_fn ledger_txn_end
+manual_hold
+tid="$(ledger_txn_begin install a_b)"
+ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+ledger_set_state a_b ACTIVE >/dev/null
+ledger_txn_end() { return 5; }                               # 账本写失败/不可用
+ledger_recover stack >/dev/null; rc=$?
+restore_fn ledger_txn_end
+if [[ $rc -eq 5 ]]; then pass "L-33 txn_end=5 → recover=5（未降级成 1）"; else fail "L-33 recover=$rc（期望 5）"; fi
+if [[ -s "$AUDIT" ]] && grep -q 'ledger txn-end-fatal' "$AUDIT"; then
+    pass "L-33 审计 txn-end-fatal 已落盘"
+else
+    fail "L-33 缺 txn-end-fatal 审计"
+fi
+release_manual
+
+echo "== L-34 recover 对 txn_end 的 1 只报待处理（S-32 / P1-A、T-34）=="
+save_fn ledger_txn_end
+manual_hold
+tid="$(ledger_txn_begin install a_b)"
+ledger_put a_b dir /tmp/x stack stack PREPARING exact '-' 'stack-20260101T000000Z-1' "$tid" >/dev/null
+ledger_set_state a_b ACTIVE >/dev/null
+ledger_txn_end() { return 1; }                               # 状态已落盘、现场残留
+ledger_recover stack >/dev/null; rc=$?
+restore_fn ledger_txn_end
+if [[ $rc -eq 1 ]]; then pass "L-34 txn_end=1 → recover=1（待处理）"; else fail "L-34 recover=$rc（期望 1）"; fi
+release_manual
+
+# ---------------------------------------------------------------------------
+# L-35…L-37：S-32 自审追加（同一类缺陷的其余落点）
+#   "路径上有东西就删" 属于同一族错误：删现场必须同时证明目录身份 + 属性 + 文件内 id。
+# ---------------------------------------------------------------------------
+echo "== L-35 txn_end 现场内容不是本事务 → 不得删（S-32 自审）=="
+manual_hold
+tid="$(ledger_txn_begin install a_b)"
+f="$TXND/$tid.txn"
+printf 'TXN_FILE|txn-other-00000000-0|install|a_b|open|2026-01-01T00:00:00Z\n' > "$f"   # 名字对、内容不是自己的
+ledger_txn_end "$tid" done >/dev/null; rc=$?
+if [[ $rc -eq 1 ]]; then pass "L-35 内容不符 → rc=1（不谎报 0）"; else fail "L-35 rc=$rc（期望 1）"; fi
+if [[ -e "$f" ]]; then pass "L-35 现场被保留（不凭文件名就删）"; else fail "L-35 现场被误删"; fi
+[[ -s "$AUDIT" ]] && grep -q 'ledger txn-file-unsafe' "$AUDIT" && pass "L-35 审计 txn-file-unsafe 已落盘" || fail "L-35 缺 txn-file-unsafe 审计"
+rm -f -- "$f" 2>/dev/null
+release_manual
+
+echo "== L-36 非歧义写失败仍必须清掉自己的现场（S-32 自审：防修过头）=="
+save_fn _ledger_write
+manual_hold
+_ledger_write() { LEDGER_WRITE_AMBIGUOUS=0; return 1; }   # 失败但落点是确定的
+ledger_txn_begin install a_b >/dev/null; rc=$?
+restore_fn _ledger_write
+left="$(ls "$TXND"/*.txn 2>/dev/null | wc -l)"
+if [[ $rc -eq 5 ]]; then pass "L-36 非歧义写失败 → rc=5"; else fail "L-36 rc=$rc（期望 5）"; fi
+if [[ "${left:-0}" -eq 0 ]]; then pass "L-36 自己的现场被清掉（正常路径未被削弱）"; else fail "L-36 残留 $left 个现场"; fi
+release_manual
+
+echo "== L-37 recover 动手前必须复核目录身份（S-32 自审）=="
+manual_hold
+tid="$(ledger_txn_begin install a_b)"
+f="$TXND/$tid.txn"
+LEDGER_DIR_ID="1:1"                                       # 模拟"持锁期间目录被换"
+ledger_recover stack >/dev/null; rc=$?
+if [[ $rc -eq 5 ]]; then pass "L-37 目录身份不符 → recover=5"; else fail "L-37 recover=$rc（期望 5）"; fi
+if [[ -e "$f" ]]; then pass "L-37 身份不符时不动现场"; else fail "L-37 身份不符仍删了现场"; fi
+[[ -s "$AUDIT" ]] && grep -q 'ledger dir-swapped' "$AUDIT" && pass "L-37 审计 dir-swapped 已落盘" || fail "L-37 缺 dir-swapped 审计"
+rm -f -- "$f" 2>/dev/null
+release_manual
+
 finish_case "ledger"

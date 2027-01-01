@@ -137,6 +137,29 @@ ledger_txn_file_ok() { # <file>：名字合规 + 普通文件、非链接、600�
     ledger_attr_ok "$1" 600
 }
 
+_ledger_txn_head_id() { # <file> → stdout：现场文件里 TXN_FILE 的 id（读不到就是空）
+    local line1=""
+    IFS= read -r line1 < "$1" 2>/dev/null || true
+    line1="${line1#TXN_FILE|}"
+    printf '%s' "${line1%%|*}"
+}
+
+# 现场文件的"可删性"判据统一在这一个地方（S-32 自审追加）：
+# 只有同时证明 ① 目录身份未变（`_ledger_dir_ok`，路径没有指向别人）、② 属性合规
+# （`ledger_txn_file_ok`）、③ 文件内 TXN_FILE 的 id == 本次事务 id（"这份文件是我写的"），
+# 才允许 `rm`。任一条拿不到 → **不删**，只审计。`rm` 失败同样不得静默。
+_ledger_txn_cleanup() { # <file> <txn_id> <rm-tag> <keep-tag>；0 已删或本来就没有 / 1 保留待恢复
+    local f="$1" id="$2" rmtag="$3" keeptag="$4"
+    [[ -e "$f" ]] || return 0
+    if _ledger_dir_ok && ledger_txn_file_ok "$f" && [[ "$(_ledger_txn_head_id "$f")" == "$id" ]]; then
+        rm -f -- "$f" && return 0
+        _ledger_audit "$rmtag"
+        return 1
+    fi
+    _ledger_audit "$keeptag"
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # 字段校验（§4.2）
 # ---------------------------------------------------------------------------
@@ -605,7 +628,7 @@ ledger_run_ext() { "$@" 8>&- 9>&-; }
 # ---------------------------------------------------------------------------
 ledger_txn_begin() { # <op> <res_id> → stdout <txn_id>；0 / 5
     _ledger_require_lock || return 5
-    local op="$1" res="$2" id f n
+    local op="$1" res="$2" id f n ambiguous=0
     [[ "$op" =~ ^(install|uninstall|adopt)$ ]] || { _ledger_audit "txn-op"; return 5; }
     _ledger_ok_res_id "$res" || { _ledger_audit "txn-res"; return 5; }
     ledger_load || return 5
@@ -623,12 +646,18 @@ ledger_txn_begin() { # <op> <res_id> → stdout <txn_id>；0 / 5
     # 先落现场文件，再落账本：反过来会留下"账本有意图、现场缺失"的窗口。
     # 必须"创建即 600"：umask 只在这个子 shell 内生效（不外泄成全局副作用），
     # 因为事后 chmod 不可靠——MSYS/Windows 上 chmod 改不了既有文件的读位（S-28 / A-6）。
+    # `set -C`（noclobber）让创建带 O_EXCL 语义：同名文件已存在就失败，绝不截断、不跟链接写穿
+    # （否则"先检查不存在、再 `>` 创建"之间的窗口会把别人的文件清空，S-32 自审追加）。
     f="$LEDGER_TXN_DIR/$id.txn"
-    if ! { ( umask 077; printf 'TXN_FILE|%s|%s|%s|open|%s\n' "$id" "$op" "$res" "$(_ledger_now)" > "$f" ); } 2>/dev/null; then
-        rm -f -- "$f"; _ledger_audit "txn-file"; return 5
+    if ! { ( set -C; umask 077; printf 'TXN_FILE|%s|%s|%s|open|%s\n' "$id" "$op" "$res" "$(_ledger_now)" > "$f" ); } 2>/dev/null; then
+        _ledger_audit "txn-file"
+        _ledger_txn_cleanup "$f" "$id" "txn-cleanup-rm" "txn-cleanup-skip"
+        return 5
     fi
     if ! chmod 600 "$f" 2>/dev/null || ! ledger_txn_file_ok "$f"; then
-        rm -f -- "$f"; _ledger_audit "txn-file-attr"; return 5
+        _ledger_audit "txn-file-attr"
+        _ledger_txn_cleanup "$f" "$id" "txn-cleanup-rm" "txn-cleanup-skip"
+        return 5
     fi
 
     n=$_L_N_TXN
@@ -636,8 +665,17 @@ ledger_txn_begin() { # <op> <res_id> → stdout <txn_id>；0 / 5
     _L_TXN_STATE[$n]="open"; _L_TXN_START[$n]="$(_ledger_now)"; _L_TXN_UPD[$n]="${_L_TXN_START[$n]}"
     _L_N_TXN=$((n + 1))
     if ! _ledger_write; then
+        # 先记下歧义结论再 discard：discard 在歧义时只清内存、不回读（S-31 / S-12）
+        ambiguous="${LEDGER_WRITE_AMBIGUOUS:-0}"
         _ledger_discard
-        rm -f -- "$f"
+        if [[ "$ambiguous" == "1" ]]; then
+            # 写盘结果不可确认 ⇒ "事务目录/现场文件是不是我写的那份"同样不可确认。
+            # 此时**禁止按路径删除**：路径可能已被换掉，删下去删的是别人的文件（S-32 / P1-B）。
+            _ledger_audit "txn-ambiguous-keep"
+            return 5
+        fi
+        # 非歧义失败：删除前必须重新证明"目录身份一致 + 现场就是本事务这一份"，否则保留待恢复
+        _ledger_txn_cleanup "$f" "$id" "txn-cleanup-rm" "txn-cleanup-skip"
         return 5
     fi
     printf '%s\n' "$id"
@@ -658,18 +696,11 @@ ledger_txn_end() { # <txn_id> <done|aborted>；0 / 1 / 5
     f="$LEDGER_TXN_DIR/$id.txn"
     local left=0
     if [[ "$how" == "done" ]]; then
-        # 成功收尾：现场文件已无信息价值，删掉；未通过 ledger_txn_file_ok 的不动
-        if [[ -e "$f" ]] && ledger_txn_file_ok "$f"; then
-            # 删不掉不能报 0（S-31 / S-11）：这个 txn_id 已经写进账本，recover 的孤儿清理
-            # 只删"账本里没有的现场"，所以残留不会被后续任何一轮自动收走——必须让调用方看见。
-            if ! rm -f -- "$f"; then
-                _ledger_audit "txn-file-rm"
-                left=1
-            fi
-        elif [[ -e "$f" ]]; then
-            _ledger_audit "txn-file-unsafe"
-            left=1
-        fi
+        # 成功收尾：现场文件已无信息价值，可以删——但"能删"必须是证明出来的，不是"路径上有东西"：
+        # 目录身份 + 属性 + 文件内 id 三者同时成立才动手（`_ledger_txn_cleanup`，S-32 自审追加）。
+        # 删不掉/证明不了都不能报 0（S-31 / S-11）：这个 txn_id 已经写进账本，recover 的孤儿清理
+        # 只删"账本里没有的现场"，所以残留不会被后续任何一轮自动收走——必须让调用方看见。
+        _ledger_txn_cleanup "$f" "$id" "txn-file-rm" "txn-file-unsafe" || left=1
     else
         _ledger_audit "txn-aborted"        # 失败现场保留，供人工与 verify 取证
     fi
@@ -863,9 +894,13 @@ ledger_foreign_refs() { # <res_id> <owner> → 0 有他方引用（逐行打印�
 # ---------------------------------------------------------------------------
 ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 不可用
     _ledger_require_lock || return 5
-    local owner="$1" i id idx f base errs=0 dels=0 tid pend
+    local owner="$1" i id idx f base errs=0 dels=0 tid pend txn_rc=0
     ledger_load || return 5
     _ledger_paths
+
+    # 删除/重命名全都发生在 $P1_STATE 与 ownership/ 之内：动手之前先确认"还是持锁时那一个目录"。
+    # 拿不到判据就不许往下走（fail-closed）——否则下面的 rm 可能落在别人换上的目录里（S-32 自审追加）。
+    if ! _ledger_dir_ok; then _ledger_audit "dir-swapped"; return 5; fi
 
     # ① 无主现场：必须"文件内 TXN_FILE 的 id == 文件名"才删，不凭像不像（§4.3）
     if [[ -d "$LEDGER_TXN_DIR" ]]; then
@@ -877,19 +912,18 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 �
                 # 账本里已有该事务：open → 交第 ② 段；done → 这是"收尾时删不掉"留下的残留，
                 # 可以安全清掉（内容已无价值，账本才是权威），否则它会永久占位——因为孤儿清理只认"账本里没有的 id"
                 # （S-31 / S-11）。aborted 的现场**不动**：§4.3 要求保留给人工取证。
+                # 仍要内容自证："名字叫这个 id"不足为凭（S-32 自审追加）。
                 if [[ "${_L_TXN_STATE[$idx]}" == "done" ]]; then
-                    if rm -f -- "$f"; then
+                    if _ledger_txn_cleanup "$f" "$id" "txn-orphan-rm" "txn-orphan-mismatch"; then
                         _ledger_audit "txn-stale-done"
                     else
-                        _ledger_audit "txn-orphan-rm"
                         dels=$((dels + 1))
                     fi
                 fi
                 continue
             fi
-            local head_id="" line1=""
-            IFS= read -r line1 < "$f" 2>/dev/null || true
-            head_id="${line1#TXN_FILE|}"; head_id="${head_id%%|*}"
+            local head_id=""
+            head_id="$(_ledger_txn_head_id "$f")"
             if [[ -n "$head_id" && "$head_id" == "$id" ]]; then
                 # 删除失败不能静默：残留现场会让下一次 recover 看到同一份文件，
                 # 必须审计并计入"待处理"，不许当成清理干净（S-30 / S-13、T-17）
@@ -923,8 +957,14 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 �
             esac
         done
         if [[ $pend -eq 0 ]]; then
-            # 收尾失败（现场删不掉/属性不合规）不是"账本不可用"，而是"残留待处理" → 计入 rc=1（S-31 / S-11）
-            ledger_txn_end "$tid" done >/dev/null || dels=$((dels + 1))
+            # 收尾返回码必须区分（S-32 / P1-A）：`1` 只是"残留待处理"，
+            # `5` 是"账本不可用/写盘失败"——把它降级成 1 等于把安全边界失败说成可继续恢复。
+            ledger_txn_end "$tid" done >/dev/null; txn_rc=$?
+            case "$txn_rc" in
+                0) : ;;
+                1) dels=$((dels + 1)) ;;
+                *) _ledger_audit "txn-end-fatal"; return 5 ;;
+            esac
             continue
         fi
         # 探测只为 PREPARING/CREATED 服务；只含 DELETING 的事务不需要钩子，也不许因缺钩子挡住报告
@@ -955,7 +995,12 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 �
             _ledger_audit "deleting-pending"
             continue
         fi
-        ledger_txn_end "$tid" done >/dev/null || dels=$((dels + 1))
+        ledger_txn_end "$tid" done >/dev/null; txn_rc=$?
+        case "$txn_rc" in
+            0) : ;;
+            1) dels=$((dels + 1)) ;;
+            *) _ledger_audit "txn-end-fatal"; return 5 ;;
+        esac
     done
 
     # ③ ERROR 行汇总（不自动推进，交人工）+ 待 C 批重试的 DELETING 行（同样不推进）
