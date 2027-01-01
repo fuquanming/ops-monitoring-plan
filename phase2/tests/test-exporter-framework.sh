@@ -1124,6 +1124,10 @@ if mkfifo "$WORK/.fifo-probe.$$" 2>/dev/null; then
     else
         fail "N-T17 不符（rc=$n17_rc）：$(printf '%s' "$n17_out" | tail -3 | tr '\n' ' ')"
     fi
+    # FIFO 必须在断言后删掉：Linux 上它留在工作区里，出口的 keep_evidence 会因
+    # 「特殊文件」拒绝复制（evidence_complete 报 reason=special-file），把整组的
+    # 退出码顶成 30 —— 于是 A19/A20/A23 这类证据保留用例连带失败（2027-01-01 实测）。
+    rm -f -- "$R17/secrets/node_exporter.env" 2>/dev/null || true
 else
     skip "N-T17 FIFO 形态（本机 mkfifo 不可用；Linux 实机必须真跑）"
 fi
