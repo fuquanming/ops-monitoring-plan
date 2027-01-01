@@ -45,13 +45,49 @@ _node_unit_is_ours() {   # 类型 + 非链接 + 0:0 + 标记
     grep -qx '# managed-by=phase2-exporter-node_exporter' "$f" 2>/dev/null
 }
 
-# D-20：进程凭据钉死 —— 三行齐备且取值正确，附加组为空
+# D-20：进程凭据钉死 —— 三条指令各只出现一次、取值正确、无 drop-in 覆盖。
+#
+# A-19（唯一性）：`grep -qx` 只证明「这一行存在」。systemd 对同名指令的合并规则不统一 ——
+#   `User=`/`Group=` 是标量（后出现的覆盖先出现的），`SupplementaryGroups=` 是列表（重复赋值
+#   **累加**）。于是「空值行 + 补一行 `SupplementaryGroups=docker`」能让服务真带着该组运行，
+#   而只看「存在即通过」的旧判定会判合规。这是 D-20 唯一能被「一行增量」击穿的点。
+#
+# A-20（drop-in）：`<unit>.d/*.conf` 由 systemd 在主 unit 之后合并，含凭据指令即可绕过三行钉死，
+#   而主 unit 一个字节都不用改。本模块从不创建 drop-in，故出现即判异常。
+#   边界：drop-in 里的 `ExecStart=` 不改凭据，不在本判定面（二进制与参数完整性属 M3-4 供应链）。
+_node_cred_dropin_hits() {   # 打印含凭据指令的 drop-in 文件；0 = 无
+    local d="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service.d" f hits=""
+    [[ -d "$d" && ! -L "$d" ]] || return 1
+    for f in "$d"/*.conf; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        grep -qE '^[[:space:]]*(User|Group|SupplementaryGroups)=' "$f" 2>/dev/null && hits="$hits $f"
+    done
+    [[ -n "$hits" ]] || return 1
+    printf '%s\n' "${hits# }"
+}
+
 _node_unit_pins_ok() {
-    local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
-    [[ -f "$f" && ! -L "$f" ]] || return 1
-    grep -qx "User=$SERVICE_USER" "$f" 2>/dev/null || return 1
-    grep -qx "Group=$SERVICE_GROUP" "$f" 2>/dev/null || return 1
-    grep -qx 'SupplementaryGroups=$' "$f" 2>/dev/null
+    local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service" n_u n_g n_s drops
+    _NODE_PINS_WHY=""
+    [[ -f "$f" && ! -L "$f" ]] || { _NODE_PINS_WHY="unit 不是普通文件"; return 1; }
+    grep -qx "User=$SERVICE_USER" "$f" 2>/dev/null \
+        || { _NODE_PINS_WHY="缺少 User=$SERVICE_USER"; return 1; }
+    grep -qx "Group=$SERVICE_GROUP" "$f" 2>/dev/null \
+        || { _NODE_PINS_WHY="缺少 Group=$SERVICE_GROUP"; return 1; }
+    grep -qx 'SupplementaryGroups=$' "$f" 2>/dev/null \
+        || { _NODE_PINS_WHY="缺少空值 SupplementaryGroups="; return 1; }
+    n_u="$(grep -cE '^[[:space:]]*User=' "$f" 2>/dev/null || true)"
+    n_g="$(grep -cE '^[[:space:]]*Group=' "$f" 2>/dev/null || true)"
+    n_s="$(grep -cE '^[[:space:]]*SupplementaryGroups=' "$f" 2>/dev/null || true)"
+    if [[ "$n_u" != "1" || "$n_g" != "1" || "$n_s" != "1" ]]; then
+        _NODE_PINS_WHY="凭据指令重复定义（User=$n_u Group=$n_g SupplementaryGroups=$n_s；systemd 按后者覆盖或累加合并）"
+        return 1
+    fi
+    if drops="$(_node_cred_dropin_hits)"; then
+        _NODE_PINS_WHY="drop-in 覆盖凭据指令：$drops"
+        return 1
+    fi
+    return 0
 }
 
 _node_config_is_ours() {

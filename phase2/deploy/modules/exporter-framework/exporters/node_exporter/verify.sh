@@ -32,7 +32,7 @@ module_security_extra() {
         || { warn "安全审计：unit 权限不是 644（$(linux_fs_mode "$unit" 2>/dev/null || echo '?')）"; rc=1; }
     # config 600 已由 security.sh:11-15 覆盖，不重复断言
     _node_unit_pins_ok \
-        || { warn "安全审计：unit 未钉死 User=/Group=/SupplementaryGroups=（D-20）"; rc=1; }
+        || { warn "安全审计：unit 未钉死 User=/Group=/SupplementaryGroups=（D-20）${_NODE_PINS_WHY:+ ｜ $_NODE_PINS_WHY}"; rc=1; }
     # A-16：安装守卫只判安装那一刻。$CONFIG_FILE 就在 $P1_SECRETS 内，配置 600 只保护
     # 文件内容、不保护目录项；安装后被改成组/其他可写即可被删后重建，故 verify 复用
     # 同一纯判定函数复检，避免两处口径漂移。目录不存在不算漂移（本模块不要求它必须存在）。

@@ -2,7 +2,7 @@
 # M2 Exporter Framework：基于 M1 用例改写的模块行为测试
 # 覆盖：list / 离线安装 / verify / 非受管锚点 fail-closed / redis_up=0 拒绝 /
 #       失败自动回滚 / uninstall / M2 模块 Manifest 白名单。
-# 说明：M3-2 F 段覆盖 N-T1…N-T61（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
+# 说明：M3-2 F 段覆盖 N-T1…N-T64（编号沿用外部审计稿建议；N-T48/N-T49/N-T50 按设计稿 §10.3 裁定未建），
 #       加上既有平台用例；实测 136 PASS + 12 SKIP（修订 13：N-T52/N-T57 因本机 ln -s 退化为复制而 SKIP，归 Linux 实机）。
 #       覆盖安装/verify/失败回滚/卸载/模块 Manifest 白名单/账户身份/目录三态。只在临时 fixture 写入。
 set -uo pipefail
@@ -707,14 +707,14 @@ else
 fi
 
 # ===========================================================================
-# F 段：M3-2 node_exporter 模块（N-T1…N-T61，对应实施设计 §6）
+# F 段：M3-2 node_exporter 模块（N-T1…N-T64，对应实施设计 §6）
 #   夹具规则（与 D/E 段一致）：
 #   - 每个用例独立「安装根 + 桩状态」，互不共享 active_/user_ 标记；
 #   - node 用例只写覆盖表（stat 桩对 %u:%g 恒 0:0，%a 走真实 stat，MSYS 上 chmod 不可靠）；
 #   - 所有断言都带编号，失败信息里给出实际输出尾部，避免只报「不符」。
 # ===========================================================================
 echo
-echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T61） =="
+echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T64） =="
 
 NODE_DIR="$PHASE2_ROOT/modules/exporter-framework/exporters/node_exporter"
 N_BIN="$WORK/fake-node-exporter"
@@ -1511,10 +1511,54 @@ fi
 rm -f -- "$S60/groups_node_exporter"
 printf '%s\n' "100" > "$S60/gid_node_exporter"
 n_run "$R60" "$S60" '' verify node_exporter --root "$R60"
-if [[ $N_RC -ne 0 ]] && n_has "主组不符" && n_has "安全审计未通过"; then
+# 反向断言「不存在附加组」：证明这一轮 groups_ok 是**通过**的，失败只可能来自 account_ok。
+# 若只断言「主组不符」，将来桩行为变化导致两个函数都报错时，测试意图会被掩盖。
+if [[ $N_RC -ne 0 ]] && n_has "主组不符" && n_has "安全审计未通过" && ! n_has "存在附加组"; then
     pass "N-T61 装后账户主组被改 → verify 报「主组不符」（groups_ok 单独挡不住，account_ok 兜住）"
 else
     fail "N-T61 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T62 / N-T63 / N-T64：凭据钉死的三个绕过面（A-19 / A-20）----------
+# A-19：`grep -qx` 只证「这一行在」。`SupplementaryGroups=` 属列表型指令（重复赋值累加），
+#   `User=` 属标量（后者覆盖前者）—— 各补一行就能击穿 D-20，而主 unit 的期望行仍然存在。
+n62_unit_append() {  # <root> <要追加的行>
+    printf '%s\n' "$2" >> "$1/etc/systemd/node_exporter.service"
+}
+R62="$(n_root t62)"; S62="$(n_state t62)"; n_over "$S62" "$R62"
+n_run "$R62" "$S62" '' install node_exporter --root "$R62" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n62_rc_i=$N_RC
+n62_unit_append "$R62" 'SupplementaryGroups=docker'
+n_run "$R62" "$S62" '' verify node_exporter --root "$R62"
+if [[ $n62_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "未钉死" && n_has "重复定义"; then
+    pass "N-T62 装后追加一行 SupplementaryGroups=docker → verify 报「重复定义」失败（A-19）"
+else
+    fail "N-T62 不符（install=$n62_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+R63="$(n_root t63)"; S63="$(n_state t63)"; n_over "$S63" "$R63"
+n_run "$R63" "$S63" '' install node_exporter --root "$R63" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n63_rc_i=$N_RC
+n62_unit_append "$R63" 'User=root'
+n_run "$R63" "$S63" '' verify node_exporter --root "$R63"
+if [[ $n63_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "重复定义" && n_has "User=2"; then
+    pass "N-T63 装后追加一行 User=root → verify 报「重复定义（User=2）」失败（A-19：标量后者覆盖前者）"
+else
+    fail "N-T63 不符（install=$n63_rc_i verify=$N_RC）：$(n_tail)"
+fi
+
+# A-20：drop-in 是标准覆盖机制，主 unit 一字不改也能换掉 User/Group/SupplementaryGroups。
+R64="$(n_root t64)"; S64="$(n_state t64)"; n_over "$S64" "$R64"
+n_run "$R64" "$S64" '' install node_exporter --root "$R64" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n64_rc_i=$N_RC
+mkdir -p "$R64/systemd-anchor/node_exporter.service.d"
+printf '[Service]\nSupplementaryGroups=docker\n' \
+    > "$R64/systemd-anchor/node_exporter.service.d/10-extra.conf"
+n_run "$R64" "$S64" '' verify node_exporter --root "$R64"
+if [[ $n64_rc_i -eq 0 && $N_RC -ne 0 ]] && n_has "未钉死" && n_has "drop-in 覆盖凭据指令"; then
+    pass "N-T64 放置含 SupplementaryGroups 的 drop-in → verify 报「drop-in 覆盖凭据指令」失败（A-20）"
+else
+    fail "N-T64 不符（install=$n64_rc_i verify=$N_RC）：$(n_tail)"
 fi
 
 # ---------- N-T42：LISTEN_ADDR 非回环 → load_module 拒绝（D-16 不变量）----------

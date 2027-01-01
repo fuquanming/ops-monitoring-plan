@@ -82,7 +82,7 @@ run_group "online-install（自动探测在线安装/SHA256）" bash "$SCRIPT_DI
 run_group "manifest（混合/根目录/损坏/缺函数）" bash "$SCRIPT_DIR/test-manifest.sh"
 run_group "tar-safety（纯 Bash + GNU tar）" bash "$SCRIPT_DIR/test-tar-safety.sh"
 run_group "signals（INT/TERM/HUP 回滚）" bash "$SCRIPT_DIR/test-signals.sh"
-run_group "exporter-framework（N-T1…N-T61 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
+run_group "exporter-framework（N-T1…N-T64 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
 run_group "ledger（M3-3-A 账本层：R-103/109/110/115/118/119）" bash "$SCRIPT_DIR/test-ledger.sh"
 
