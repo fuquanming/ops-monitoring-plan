@@ -470,7 +470,9 @@ _posix_mode_effective() {
     d="$(mktemp -d "$TMP/modecheck.XXXXXX")" || return 1
     chmod 700 "$d" 2>/dev/null || { rmdir "$d" 2>/dev/null; return 1; }
     m="$(_probe_stat_mode "$d")"
-    rmdir "$d" 2>/dev/null || true
+    # 不为清理失败打掩护：删不掉就报出来（本函数只做"能不能读回 chmod"的判定，
+    # 不回传失败，但残留必须有声音，绝不 `|| true` 之后一言不发）
+    rmdir "$d" 2>/dev/null || printf '[告警] 模式探测目录回收失败，仍在：%s\n' "$d" >&2
     [[ "$m" == 700 ]]
 }
 PROBE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/.phase2-probe.XXXXXX" 2>/dev/null)" || PROBE_ROOT=''
