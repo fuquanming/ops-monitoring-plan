@@ -799,7 +799,7 @@ manual_hold
 dangle="$TXND/txn-20260101t000000z-911.txn"
 if ln -s "$WORK/no-such-target" "$dangle" 2>/dev/null; then
     _ledger_txn_cleanup "$dangle" "txn-20260101t000000z-911" "txn-dangle-rm" "txn-dangle-keep"; rc=$?
-    if [[ $rc -eq 1 ]]; then pass "L-38 悬空链接 → rc=1（不当成\"本来就没有\"）"; else fail "L-38 rc=$rc（期望 1）"; fi
+    if [[ $rc -eq 2 ]]; then pass "L-38 悬空链接 → 2（证明不了归属，拒删；不是 0=本来就没有，也不是 1=删失败）"; else fail "L-38 rc=$rc（期望 2）"; fi
     if [[ -L "$dangle" ]]; then pass "L-38 链接本身未被删/未被改写"; else fail "L-38 链接被删或被替换"; fi
     if grep -q 'ledger txn-dangle-keep' "$AUDIT" 2>/dev/null; then pass "L-38 审计 txn-dangle-keep 已落盘"; else fail "L-38 缺 txn-dangle-keep 审计（异常现场被静默略过）"; fi
     rm -f -- "$dangle"
@@ -848,10 +848,17 @@ release_manual
 echo "== L-41 测试固定 umask 022（S-34 / 修订05 §8.3）=="
 if [[ "$UMASK_AT_START" == "0022" ]]; then pass "L-41 建目录前 umask=0022（不依赖调用方环境）"; else fail "L-41 建目录前 umask=$UMASK_AT_START（期望 0022）"; fi
 if [[ $HAS_MODE -eq 1 ]]; then
-    # 真正要保的是"父目录链看到的模式"：§4.7 拒 775，必须 755
-    assert_eq 755 "$(stat -c '%a' "$ROOT/state" 2>/dev/null)" "L-41 测试 state 目录为 755（umask 002 下会是 775 而被父目录链拒绝）"
+    # 要保的不是"恰好 755"，而是"父目录链看到的那件事"：§4.7 只拒"组/他人可写"（775/777）。
+    # 700 也合规（harness 可能把工作区收紧到 700）；真正要抓的反例是 umask 002 建出的 775。
+    _l41bad=""
+    for _l41d in "$ROOT" "$ROOT/state"; do
+        _l41m="$(stat -c '%a' "$_l41d" 2>/dev/null)"
+        if [[ -z "$_l41m" ]]; then _l41bad="$_l41bad$_l41d:? "; continue; fi
+        (( 8#$_l41m & 8#022 )) && _l41bad="$_l41bad$_l41d:$_l41m "
+    done
+    if [[ -z "$_l41bad" ]]; then pass "L-41 工作区目录无组/他人写位（775 会让父目录链拒绝整轮）"; else fail "L-41 工作区目录可被组/他人写：$_l41bad"; fi
 else
-    skip "L-41 本机模式位不可判（MSYS），state 目录模式只能 Linux 实机判"
+    skip "L-41 本机模式位不可判（MSYS），工作区目录模式只能 Linux 实机判"
 fi
 
 finish_case "ledger"

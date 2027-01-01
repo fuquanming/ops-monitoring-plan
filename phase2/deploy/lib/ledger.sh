@@ -148,20 +148,26 @@ _ledger_txn_head_id() { # <file> → stdout：现场文件里 TXN_FILE 的 id（
 # 只有同时证明 ① 目录身份未变（`_ledger_dir_ok`，路径没有指向别人）、② 属性合规
 # （`ledger_txn_file_ok`）、③ 文件内 TXN_FILE 的 id == 本次事务 id（"这份文件是我写的"），
 # 才允许 `rm`。任一条拿不到 → **不删**，只审计。`rm` 失败同样不得静默。
-_ledger_txn_cleanup() { # <file> <txn_id> <rm-tag> <keep-tag>；0 已删或本来就没有 / 1 保留待恢复
+# 返回码区分"没收干净"和"本来就不是我们的"（S-34 自审，实机 L-13 暴露）：
+#   0 = 已删（或本来就没有）；1 = **该删但没删成**（目录身份不符 / `rm` 失败）→ 调用方计入待处理；
+#   2 = **证明不了是本事务现场**（属性不符、悬空链接、内容 id 不符）→ 只审计，**不计待处理**。
+# 两者混成 1 会让"一个永久无法归因的残留"把 `recover` 永久钉在 rc=1，等于另一种残留永久化。
+_ledger_txn_cleanup() { # <file> <txn_id> <rm-tag> <keep-tag>；0 已删 / 1 待恢复 / 2 不是本事务现场
     local f="$1" id="$2" rmtag="$3" keeptag="$4"
     # 存在性必须用 `-e || -L`：`-e` 对**悬空符号链接**为假，会把"目录项还在、但不是正常文件"
     # 误报成"本来就没有"，于是异常现场被静默略过（S-34 / 修订05 P2-02）。
     # 用 `-L` 认出来之后，链接交给下面的 `ledger_txn_file_ok`（要求 `-f && ! -L`）拒绝并审计，
     # 绝不会顺着链接删目标。
     [[ -e "$f" || -L "$f" ]] || return 0
-    if _ledger_dir_ok && ledger_txn_file_ok "$f" && [[ "$(_ledger_txn_head_id "$f")" == "$id" ]]; then
+    # 目录身份不符：本应能证明，但环境被换过 → 算"没收干净"，交调用方计入待处理
+    if ! _ledger_dir_ok; then _ledger_audit "$keeptag"; return 1; fi
+    if ledger_txn_file_ok "$f" && [[ "$(_ledger_txn_head_id "$f")" == "$id" ]]; then
         rm -f -- "$f" && return 0
         _ledger_audit "$rmtag"
         return 1
     fi
     _ledger_audit "$keeptag"
-    return 1
+    return 2
 }
 
 # ---------------------------------------------------------------------------
@@ -920,24 +926,26 @@ ledger_recover() { # <owner> → 0 / 1 有 ERROR 或待重试 DELETING 行 / 5 �
                 # （S-31 / S-11）。aborted 的现场**不动**：§4.3 要求保留给人工取证。
                 # 仍要内容自证："名字叫这个 id"不足为凭（S-32 自审追加）。
                 if [[ "${_L_TXN_STATE[$idx]}" == "done" ]]; then
-                    if _ledger_txn_cleanup "$f" "$id" "txn-orphan-rm" "txn-orphan-mismatch"; then
-                        _ledger_audit "txn-stale-done"
-                    else
-                        dels=$((dels + 1))
-                    fi
+                    _ledger_txn_cleanup "$f" "$id" "txn-orphan-rm" "txn-orphan-mismatch"; txn_rc=$?
+                    case "$txn_rc" in
+                        0) _ledger_audit "txn-stale-done" ;;
+                        1) dels=$((dels + 1)) ;;   # 该删没删成：待处理
+                        *) : ;;                    # 2：证明不了这份现场是本事务的，审计已落，不计待处理
+                    esac
                 fi
                 continue
             fi
             # 孤儿现场（账本里没有这个 id）的删除同样只走 `_ledger_txn_cleanup`（S-34 / P2-01）：
             # 入口那一次 `_ledger_dir_ok` 到现在已经隔了整个循环，删除前必须重新证明
             # ① 目录身份没变、② 属性合规、③ 文件内 TXN_FILE 的 id == 文件名。
-            # 任一条不成立 → 只审计、不删，并计入"待处理"（`dels`），不许报清理干净。
-            # keeptag 语义扩大为"无法证明这份现场是本事务写的"（含目录被换、内容 id 不符）。
-            if _ledger_txn_cleanup "$f" "$id" "txn-orphan-rm" "txn-orphan-mismatch"; then
-                _ledger_audit "txn-orphan"
-            else
-                dels=$((dels + 1))
-            fi
+            # `1`（该删没删成）计入"待处理"；`2`（证明不了归属，如内容 id 不符）只留审计——
+            # 它本来就不是我们的东西，把它算成待处理会让 `recover` 永远返回 1（S-34 自审）。
+            _ledger_txn_cleanup "$f" "$id" "txn-orphan-rm" "txn-orphan-mismatch"; txn_rc=$?
+            case "$txn_rc" in
+                0) _ledger_audit "txn-orphan" ;;
+                1) dels=$((dels + 1)) ;;
+                *) : ;;
+            esac
         done
     fi
 
