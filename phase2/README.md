@@ -23,9 +23,17 @@ sudo bash deploy/platform-ctl.sh exporter install redis [--auto|--online|--offli
 sudo bash deploy/platform-ctl.sh exporter verify redis
 sudo bash deploy/platform-ctl.sh exporter uninstall redis
 
+# node_exporter（主机指标；离线必须自带 SHA256）
+sudo bash deploy/platform-ctl.sh exporter install node_exporter --offline --bin <node_exporter> --bin-sha256 <sha256>
+sudo bash deploy/platform-ctl.sh exporter verify node_exporter
+sudo bash deploy/platform-ctl.sh exporter uninstall node_exporter
+
 # 兼容薄入口（转发到 platform-ctl.sh exporter）
 sudo bash deploy/install-exporter.sh install redis [--auto|--online|--offline] [--bin <离线二进制>]
+sudo bash deploy/install-exporter.sh install node_exporter [--offline] --bin <node_exporter> --bin-sha256 <sha256>
 ```
+
+**监听与采集边界（M3-2 起固定）**：所有 Exporter 一律只绑 `127.0.0.1`，不新增任何 Exporter 端口的 ufw 放行；跨机指标采集的唯一入口是本机 OpenResty `9443` + mTLS（客户端证书 + CN 路由绑定），`node_exporter` 的主机指标经 `/metrics/node` 代理到 `127.0.0.1:9100/metrics`。**本部署不会、也不应宣称"远程采集已打通"**——9443 路由与证书属 `gateway` 域（M3-7）。例外仅限阶段一既有口径：Docker 内部自监控 job 与阶段一遗留的直连 job（见 `docs/05-Prometheus采集与告警规范.md`）。
 
 **命令面（M3-1 起为五个域）**：参数顺序固定 `<域> <动作> [组件]`。
 
@@ -73,7 +81,7 @@ phase2/
 │   ├── install-exporter.sh          # 兼容薄包装
 │   ├── lib/{paths,lib,manifest,evidence}.sh
 │   ├── adapters/linux-systemd-openresty/{network.sh,archive.sh}
-│   └── modules/exporter-framework/{install-exporter.sh,lib/manifest-validation.sh,exporters/{common,redis}}
+│   └── modules/exporter-framework/{install-exporter.sh,lib/manifest-validation.sh,exporters/{common,redis,node_exporter}}
 └── tests/                           # 回归/隔离测试（不随 deploy 复制）
 ```
 

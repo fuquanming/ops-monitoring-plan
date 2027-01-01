@@ -2125,11 +2125,17 @@ for f in \
     modules/exporter-framework/exporters/redis/module.conf \
     modules/exporter-framework/exporters/redis/resources.conf \
     modules/exporter-framework/exporters/redis/redis_exporter.service.tpl \
-    modules/exporter-framework/exporters/redis/redis_exporter.env.tpl; do
+    modules/exporter-framework/exporters/redis/redis_exporter.env.tpl \
+    modules/exporter-framework/exporters/node_exporter/install.sh \
+    modules/exporter-framework/exporters/node_exporter/verify.sh \
+    modules/exporter-framework/exporters/node_exporter/module.conf \
+    modules/exporter-framework/exporters/node_exporter/resources.conf \
+    modules/exporter-framework/exporters/node_exporter/node_exporter.service.tpl \
+    modules/exporter-framework/exporters/node_exporter/node_exporter.env.tpl; do
     [[ -f "$REAL_DEPLOY/$f" ]] || r25_missing="$r25_missing $f"
 done
 if [[ -z "$r25_missing" ]]; then
-    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 7 + redis 模块 7）'
+    pass 'R-25 发布清单齐全（Core 7 + 入口 3 + 注册表 1 + Adapter 7 + redis 模块 7 + node_exporter 模块 6）'
 else
     fail "R-25 发布清单缺文件：$r25_missing"
 fi

@@ -552,6 +552,12 @@ cmd_install() {
     say "  [锁] 获取并发锁：$P1_RUN/.lock"
     p1_lock
     exporter_backup_init
+    # F-2：锁内最终守卫（可选契约）。die 时 INSTALL_IN_PROGRESS 仍为 0、
+    # manifest 与受管写入均未发生，无需回滚。
+    if declare -F module_pre_install_guard >/dev/null 2>&1; then
+        say "  [安装] 锁内最终守卫：module_pre_install_guard"
+        module_pre_install_guard
+    fi
     INSTALL_IN_PROGRESS=1
     trap rollback_on_exit EXIT
     say "  [安装] 进入写入阶段（任一步失败将自动回滚）"
@@ -622,6 +628,12 @@ cmd_uninstall() {
     say "  [日志] 证据文件：$P1_EVIDENCE_FILE"
     say "  [锁] 获取并发锁：$P1_RUN/.lock"
     p1_lock
+    # F-3：锁内最终守卫（可选契约）。die 时备份目录尚未创建、UNINSTALL_IN_PROGRESS
+    # 尚未生效 → 拒绝即零变更。
+    if declare -F module_pre_uninstall_guard >/dev/null 2>&1; then
+        say "  [卸载] 锁内最终守卫：module_pre_uninstall_guard"
+        module_pre_uninstall_guard
+    fi
 
     say "  [备份] 准备卸载前备份目录：$P1_BACKUPS"
     mkdir -p "$P1_BACKUPS" || die "创建备份目录失败：$P1_BACKUPS" "ls -ld $P1_ROOT"
@@ -737,7 +749,15 @@ cmd_uninstall() {
         skip "未找到 systemctl，跳过 daemon-reload"
     fi
 
-    if manifest_has "user|$SERVICE_USER|"; then
+    # F-1：内置 shared|keep 身份 —— 卸载既不删实体，也不移除 manifest 记录
+    local rc_allow_user=0
+    allowlist_has user "$SERVICE_USER" >/dev/null 2>&1 || rc_allow_user=$?
+    if [[ "$rc_allow_user" -eq 2 ]]; then
+        die "放行集类别非法：user" "检查 lib/allowlist.sh"
+    fi
+    if [[ "$rc_allow_user" -eq 0 ]]; then
+        skip "内置共享身份：不删除系统用户，也不移除 manifest 记录：$SERVICE_USER"
+    elif manifest_has "user|$SERVICE_USER|"; then
         local rc_user=0
         linux_identity_user_exists "$SERVICE_USER" || rc_user=$?
         case "$rc_user" in
@@ -763,7 +783,14 @@ cmd_uninstall() {
     else
         skip "manifest 未登记系统用户，跳过：$SERVICE_USER"
     fi
-    if manifest_has "group|$SERVICE_GROUP|"; then
+    local rc_allow_group=0
+    allowlist_has group "$SERVICE_GROUP" >/dev/null 2>&1 || rc_allow_group=$?
+    if [[ "$rc_allow_group" -eq 2 ]]; then
+        die "放行集类别非法：group" "检查 lib/allowlist.sh"
+    fi
+    if [[ "$rc_allow_group" -eq 0 ]]; then
+        skip "内置共享身份：不删除系统组，也不移除 manifest 记录：$SERVICE_GROUP"
+    elif manifest_has "group|$SERVICE_GROUP|"; then
         local rc_group=0
         linux_identity_group_exists "$SERVICE_GROUP" || rc_group=$?
         case "$rc_group" in

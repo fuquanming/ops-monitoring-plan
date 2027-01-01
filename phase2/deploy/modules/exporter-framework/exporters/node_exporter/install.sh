@@ -1,0 +1,317 @@
+# shellcheck shell=bash
+# Node Exporter 专属逻辑（无凭据；由 install-exporter.sh source 后调用）
+#   - 归属四要素（D-10）
+#   - 账户身份硬判定（D-12 / D-17 / D-19）
+#   - textfile 目录三态 + 安装回滚登记（D-03 / F-4）
+#   - 锁内安装守卫（F-2）与锁内卸载守卫（F-3）
+
+_NODE_ID_WHY=""
+
+# ---------- （1）归属四要素 ----------
+
+_node_owner_is() {  # <path> <期望 uid:gid>
+    local own
+    own="$(linux_fs_owner "$1" 2>/dev/null)" || return 1
+    [[ "$own" == "$2" ]]
+}
+
+_node_mode_is() {   # <path> <期望八进制，无前导 0>
+    local m
+    m="$(linux_fs_mode "$1" 2>/dev/null)" || return 1
+    [[ "$m" == "$2" ]]
+}
+
+_node_group_gid() { # 0 + stdout gid；解析失败 1
+    local g=""
+    g="$(getent group "$SERVICE_GROUP" 2>/dev/null | awk -F: 'NR==1{print $3}')" || return 1
+    [[ -n "$g" ]] || return 1
+    printf '%s\n' "$g"
+}
+
+_node_unit_is_ours() {   # 类型 + 非链接 + 0:0 + 标记
+    local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    _node_owner_is "$f" 0:0 || return 1
+    grep -qx '# managed-by=phase2-exporter-node_exporter' "$f" 2>/dev/null
+}
+
+# D-20：进程凭据钉死 —— 三行齐备且取值正确，附加组为空
+_node_unit_pins_ok() {
+    local f="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    grep -qx "User=$SERVICE_USER" "$f" 2>/dev/null || return 1
+    grep -qx "Group=$SERVICE_GROUP" "$f" 2>/dev/null || return 1
+    grep -qx 'SupplementaryGroups=$' "$f" 2>/dev/null
+}
+
+_node_config_is_ours() {
+    [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]] || return 1
+    _node_owner_is "$CONFIG_FILE" 0:0 || return 1
+    grep -qx 'NODE_EXPORTER_MANAGED_BY="phase2-exporter-node_exporter"' "$CONFIG_FILE" 2>/dev/null
+}
+
+_node_bin_is_ours() {
+    local f="$P1_RUNTIME/$EXPORTER_BIN"
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    _node_owner_is "$f" 0:0 || return 1
+    manifest_has "file|$f|"
+}
+
+_node_anchor_is_ours() {
+    local anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
+    linux_path_is_symlink "$anchor" || return 1
+    [[ "$(linux_path_readlink "$anchor" 2>/dev/null || true)" == "$P1_SYSTEMD_DIR/$SERVICE_NAME.service" ]]
+}
+
+# 0 = 每类现存产物都属于本模块（或不存在）；1 = 存在外来产物
+_node_foreign_hits() {
+    local unit="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
+    local anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
+    local bin="$P1_RUNTIME/$EXPORTER_BIN" hits=""
+    if [[ -e "$unit" || -L "$unit" ]]; then _node_unit_is_ours || hits="$hits unit"; fi
+    if [[ -e "$anchor" || -L "$anchor" ]]; then _node_anchor_is_ours || hits="$hits anchor"; fi
+    if [[ -e "$bin" || -L "$bin" ]]; then _node_bin_is_ours || hits="$hits binary"; fi
+    if [[ -e "$CONFIG_FILE" || -L "$CONFIG_FILE" ]]; then _node_config_is_ours || hits="$hits config"; fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        _node_unit_is_ours || hits="$hits active"
+    fi
+    [[ -z "$hits" ]] && return 0
+    say "  [拦截] 存在非本模块管理（或来源不明）的 node_exporter 产物：$hits"
+    return 1
+}
+
+_node_refuse_if_foreign() {
+    _node_foreign_hits && return 0
+    die "目标主机已存在非本模块管理的 node_exporter（来源很可能是 phase1 或其他工具）" \
+        "ls -ld $P1_SYSTEMD_DIR/$SERVICE_NAME.service $P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service $P1_RUNTIME/$EXPORTER_BIN $CONFIG_FILE" \
+        "M3-2 v1 不支持接管：改用干净主机，或先人工确认并清理上述产物"
+}
+
+# ---------- （2）账户身份硬判定 ----------
+
+# 三个判定各自在入口重置 _NODE_ID_WHY。无软放行：任一不符即中止（D-19）。
+_node_identity_account_ok() {
+    local line uid gid want_gid
+    _NODE_ID_WHY=""
+    line="$(getent passwd "$SERVICE_USER" 2>/dev/null)" || line=""
+    if [[ -z "$line" ]]; then _NODE_ID_WHY="无法读取账户记录（getent passwd 无输出）"; return 1; fi
+    uid="$(awk -F: 'NR==1{print $3}' <<< "$line")"
+    gid="$(awk -F: 'NR==1{print $4}' <<< "$line")"
+    [[ "$uid" =~ ^[0-9]+$ ]] || { _NODE_ID_WHY="UID 不可解析（$uid）"; return 1; }
+    [[ "$gid" =~ ^[0-9]+$ ]] || { _NODE_ID_WHY="GID 不可解析（$gid）"; return 1; }
+    [[ "$uid" -ne 0 ]] || { _NODE_ID_WHY="账户 UID=0（systemd 会以 root 运行）"; return 1; }
+    [[ "$gid" -ne 0 ]] || { _NODE_ID_WHY="账户主组 GID=0"; return 1; }
+    want_gid="$(_node_group_gid || true)"
+    [[ -n "$want_gid" ]] || { _NODE_ID_WHY="无法解析系统组 $SERVICE_GROUP 的 GID"; return 1; }
+    [[ "$want_gid" -ne 0 ]] || { _NODE_ID_WHY="系统组 $SERVICE_GROUP 的 GID=0"; return 1; }
+    # D-19：主组必须等于 $SERVICE_GROUP —— 自建与既有账户同一口径，不软放行。
+    [[ "$gid" == "$want_gid" ]] \
+        || { _NODE_ID_WHY="主组不符（$gid ≠ $want_gid）；执行 usermod -g $SERVICE_GROUP $SERVICE_USER 后重试"; return 1; }
+    return 0
+}
+
+_node_identity_shell_ok() {
+    local line sh
+    _NODE_ID_WHY=""
+    line="$(getent passwd "$SERVICE_USER" 2>/dev/null)" || line=""
+    [[ -n "$line" ]] || { _NODE_ID_WHY="无法读取账户记录"; return 1; }
+    sh="$(awk -F: 'NR==1{print $7}' <<< "$line")"
+    case "$sh" in
+        */nologin|*/false) return 0 ;;
+    esac
+    _NODE_ID_WHY="登录 shell 非 nologin/false（$sh）"; return 1
+}
+
+# D-17：附加组必须为空 —— id -G 恰一个 GID 且等于 passwd 主组。
+# 不以「GID≠0」代替「无特权」：docker/sudo/adm 等组 GID 非 0 但等价高权。
+_node_identity_groups_ok() {
+    local line want_gid out
+    local -a seen=()
+    _NODE_ID_WHY=""
+    line="$(getent passwd "$SERVICE_USER" 2>/dev/null)" || line=""
+    [[ -n "$line" ]] || { _NODE_ID_WHY="无法读取账户记录"; return 1; }
+    want_gid="$(awk -F: 'NR==1{print $4}' <<< "$line")"
+    out="$(id -G "$SERVICE_USER" 2>/dev/null)" || { _NODE_ID_WHY="无法读取附加组（id -G 失败）"; return 1; }
+    [[ -n "$out" ]] || { _NODE_ID_WHY="id -G 输出为空，不当作「无附加组」"; return 1; }
+    read -r -a seen <<< "$out"
+    if [[ "${#seen[@]}" -ne 1 || "${seen[0]}" != "$want_gid" ]]; then
+        _NODE_ID_WHY="存在附加组（id -G = $out，主组 $want_gid）；附加组必须为空，请用 gpasswd -d 移除后重试"
+        return 1
+    fi
+    return 0
+}
+
+# die 级：任一判定失败即中止（无软放行）
+_node_identity_guard() {
+    _NODE_ID_WHY=""
+    _node_identity_account_ok || die "服务账户身份不合规：$SERVICE_USER（$_NODE_ID_WHY）" \
+        "getent passwd $SERVICE_USER; getent group $SERVICE_GROUP" "改用非 root UID/GID 的账户，或人工修正后重试"
+    _node_identity_shell_ok || die "服务账户身份不合规：$SERVICE_USER（$_NODE_ID_WHY）" \
+        "getent passwd $SERVICE_USER" "执行 usermod -s /usr/sbin/nologin $SERVICE_USER 后重试"
+    _node_identity_groups_ok || die "服务账户身份不合规：$SERVICE_USER（$_NODE_ID_WHY）" \
+        "id -G $SERVICE_USER" "移出全部附加组（含 docker/sudo/adm）后重试"
+    say "  [校验] 服务账户身份合规：$SERVICE_USER（UID≠0、主组 $SERVICE_GROUP、shell=nologin、无附加组）"
+}
+
+# ---------- （3）textfile 目录三态 ----------
+
+# 已存在时的只读判定，供守卫与 verify 共用；只 die，不写入
+_node_check_textfile_dir_state() {
+    local d="$P1_TEXTFILE" gid
+    linux_path_is_symlink "$d" && die "textfile 路径是符号链接，拒绝处理：$d" "ls -ld $d" "改用实体目录后重试"
+    [[ -d "$d" ]] || die "textfile 路径存在但不是目录：$d" "ls -ld $d"
+    gid="$(_node_group_gid || true)"
+    if [[ -z "$gid" ]]; then
+        # 组尚不存在是锁内守卫的正常时序（守卫早于 exporter_ensure_user_group），
+        # 此时无法判定既有目录属主 ⇒ fail-closed 拒绝，但文案必须说「无法校验」而不是
+        # 「属性不符」，否则运维会照着文不对题的提示去改属主（实施期实测 A-5）。
+        die "既有 textfile 目录的属主无法校验：系统组 $SERVICE_GROUP 不存在或查询失败（$d）" \
+            "getent group $SERVICE_GROUP; echo rc=\$?" "先创建该组或移出既有 textfile 目录后重试（本模块不改写既有目录）"
+    fi
+    _node_owner_is "$d" "0:$gid" \
+        || die "textfile 目录属主不符（实际 $(linux_fs_owner "$d" 2>/dev/null || echo '?')，期望 0:$gid）" \
+               "stat -c '%u:%g %a' $d" "人工修正属主/权限后重试（本模块不改既有目录）"
+    _node_mode_is "$d" 755 \
+        || die "textfile 目录权限不符（实际 $(linux_fs_mode "$d" 2>/dev/null || echo '?')，期望 755）" \
+               "stat -c '%u:%g %a' $d" "人工修正后重试"
+    say "  [校验] textfile 目录合规：$d（0:$gid 755）"
+}
+
+_node_ensure_textfile_dir() {
+    local d="$P1_TEXTFILE" root_real gid
+    root_real="$(linux_path_realpath_existing "$P1_ROOT")" \
+        || die "安装根目录无法解析：$P1_ROOT" "ls -ld $P1_ROOT"
+    if [[ -e "$d" || -L "$d" ]]; then
+        # 叶子名固定为 textfile（paths.sh:30）；-e 语义不能换成 -m（path.sh:31 冻结）
+        [[ "$(linux_path_realpath_existing "$d" 2>/dev/null)" == "$root_real/textfile" ]] \
+            || die "textfile 目录解析越界：$d" "readlink -f $d"
+        _node_check_textfile_dir_state
+        return 0
+    fi
+    gid="$(_node_group_gid || true)"
+    [[ -n "$gid" ]] || die "无法解析系统组 gid：$SERVICE_GROUP" "getent group $SERVICE_GROUP"
+    say "  [配置] 创建 textfile 目录：$d（0:$gid 0755）"
+    mkdir -- "$d" || die "创建 textfile 目录失败：$d" "ls -ld $P1_ROOT"   # 不用 -p：父目录必须已存在
+    # F-4：mkdir 之后立刻登记到回滚清单。此后任一步失败，exporter_rollback 会 rmdir 这个空目录；
+    # 不能依赖 manifest 记录——manifest_add 恒返回 0（manifest.sh:21-29），且回滚是用备份覆盖 manifest。
+    MODULE_CREATED_DIRS+=("$d")
+    linux_fs_chmod 755 "$d" || die "设置 textfile 目录权限失败：$d（已登记回滚，将删除空目录）"
+    linux_fs_chown "0:$gid" "$d" || die "设置 textfile 目录属主失败：$d（已登记回滚，将删除空目录）"
+    _node_check_textfile_dir_state          # 创建后复核 owner/group/mode + 非链接
+    manifest_add dir "$d"
+}
+
+# ---------- （4）契约函数 ----------
+
+module_prompts() {
+    TEXTFILE_DIR="${P1_TEXTFILE}"
+    say "  [配置] Node Exporter 无凭据，无需交互输入"
+    say "  [配置] textfile 目录：$TEXTFILE_DIR（unit 追加 --collector.textfile.directory=$TEXTFILE_DIR）"
+    say "  [配置] 监听：${LISTEN_ADDR}:${LISTEN_PORT}（仅本机；远端采集由 9443 网关承担，见 D-16）"
+    _node_refuse_if_foreign
+    if [[ "${P1_DRY_RUN:-0}" != "1" && -n "${EXPORTER_OFFLINE_BIN:-}" && -z "${EXPORTER_BIN_SHA_EXPECTED:-}" ]]; then
+        die "离线安装必须提供 --bin-sha256（M3-2 供应链要求）" \
+            "sha256sum $EXPORTER_OFFLINE_BIN" "重跑并附 --bin-sha256 <sha256>"
+    fi
+    return 0
+}
+
+module_write_config() {
+    _node_identity_guard
+    _node_ensure_textfile_dir
+
+    if [[ ! -d "$P1_SECRETS" ]]; then
+        say "  [配置] 创建 secrets 目录：$P1_SECRETS"
+        mkdir -p "$P1_SECRETS" || die "创建 secrets 目录失败：$P1_SECRETS" "ls -ld $P1_ROOT"
+        linux_fs_chmod 700 "$P1_SECRETS" || die "设置 secrets 目录权限 700 失败：$P1_SECRETS" "ls -ld $P1_SECRETS"
+        say "  [配置] 已设置 secrets 目录权限 700：$P1_SECRETS"
+        SECRETS_DIR_CREATED=1
+    else
+        say "  [配置] 沿用已有 secrets 目录：$P1_SECRETS（不修改权限/属主）"
+        SECRETS_DIR_CREATED=0
+    fi
+
+    local tmp_cfg
+    say "  [配置] 渲染 Node Exporter 配置：$CONFIG_FILE（模板：$MODULE_DIR/$ENV_TEMPLATE）"
+    tmp_cfg="$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")" || die "创建临时配置失败：$CONFIG_FILE" "ls -ld $P1_SECRETS"
+    say "  [配置] 临时配置文件：$tmp_cfg（umask 077）"
+    if ! ( umask 077; module_render_config "$tmp_cfg" ); then
+        say "  [配置] 渲染失败，清理临时文件：$tmp_cfg"
+        rm -f "$tmp_cfg" 2>/dev/null || true
+        die "渲染 Node Exporter 配置失败：$CONFIG_FILE" "检查模板 $MODULE_DIR/$ENV_TEMPLATE"
+    fi
+    if ! linux_fs_chmod 600 "$tmp_cfg"; then
+        say "  [配置] 设置权限 600 失败，清理临时文件：$tmp_cfg"
+        rm -f "$tmp_cfg" 2>/dev/null || true
+        die "设置配置权限失败：$tmp_cfg"
+    fi
+    say "  [配置] 临时配置权限已设为 600，原子替换到：$CONFIG_FILE"
+    if ! mv -f "$tmp_cfg" "$CONFIG_FILE"; then
+        say "  [配置] 原子替换失败，清理临时文件：$tmp_cfg"
+        rm -f "$tmp_cfg" 2>/dev/null || true
+        die "写入配置失败：$CONFIG_FILE"
+    fi
+    manifest_add file "$CONFIG_FILE"
+    say "  [记录] manifest 登记文件：$CONFIG_FILE"
+    ok "已写入配置（600）：$CONFIG_FILE"
+}
+
+module_render_config() {
+    local out="$1"
+    say "  [渲染] 配置模板：$MODULE_DIR/$ENV_TEMPLATE → $out"
+    render_tpl "$MODULE_DIR/$ENV_TEMPLATE" "$out"
+}
+
+module_render_unit() {
+    local out="$1"
+    say "  [渲染] unit 模板：$MODULE_DIR/$UNIT_TEMPLATE → $out（User=$SERVICE_USER，监听 ${LISTEN_ADDR}:${LISTEN_PORT}）"
+    render_tpl "$MODULE_DIR/$UNIT_TEMPLATE" "$out" \
+        "EXPORTER_BIN=$P1_RUNTIME/$EXPORTER_BIN" \
+        "SERVICE_USER=$SERVICE_USER" \
+        "SERVICE_GROUP=$SERVICE_GROUP" \
+        "ENV_FILE=$CONFIG_FILE" \
+        "LISTEN_ADDR=$LISTEN_ADDR" \
+        "LISTEN_PORT=$LISTEN_PORT" \
+        "TEXTFILE_DIR=$TEXTFILE_DIR"
+}
+
+# D-07/F-2：锁内最终守卫（框架在 p1_lock 之后、任何受管写入之前调用）
+module_pre_install_guard() {
+    local rc=0
+    say "  [安装] 锁内最终守卫：复核产物归属、账户身份与 textfile 目录"
+    _node_refuse_if_foreign
+    # 账户此刻可能还不存在（由 exporter_ensure_user_group 创建），只在已存在时预检
+    linux_identity_user_exists "$SERVICE_USER" || rc=$?
+    case "$rc" in
+        0) _node_identity_guard ;;
+        1) say "  [校验] 系统用户尚不存在，将由框架创建（属性由 useradd 入参保证）" ;;
+        *) die "无法判定系统用户是否存在：$SERVICE_USER（查询返回 $rc）" "id $SERVICE_USER; echo rc=\$?" ;;
+    esac
+    if [[ -e "$P1_TEXTFILE" || -L "$P1_TEXTFILE" ]]; then
+        _node_check_textfile_dir_state
+    fi
+}
+
+# F-3：锁内最终守卫（卸载侧；只判归属，不判硬化位，D-14）
+module_pre_uninstall_guard() {
+    local unit="$P1_SYSTEMD_DIR/$SERVICE_NAME.service"
+    local anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
+    local bin="$P1_RUNTIME/$EXPORTER_BIN"
+    say "  [卸载] 复核即将停用/删除的产物仍属本模块（只判归属，不判权限位）"
+    if manifest_has "systemd-unit|$SERVICE_NAME.service|" && { [[ -e "$unit" ]] || [[ -L "$unit" ]]; }; then
+        _node_unit_is_ours || die "即将停用的 $unit 不含本模块标记，疑似被替换或来自 phase1，拒绝卸载" \
+            "grep -n 'managed-by' $unit" "确认来源后人工清理，或改用干净主机"
+    fi
+    if manifest_has "file|$unit|" && { [[ -e "$unit" ]] || [[ -L "$unit" ]]; }; then
+        _node_unit_is_ours || die "即将删除的 unit 不属于本模块：$unit" "ls -l $unit"
+    fi
+    if manifest_has "file|$bin|" && { [[ -e "$bin" ]] || [[ -L "$bin" ]]; }; then
+        _node_bin_is_ours || die "即将删除的二进制不属于本模块（属主或被替换）：$bin" "ls -l $bin"
+    fi
+    if manifest_has "file|$CONFIG_FILE|" && { [[ -e "$CONFIG_FILE" ]] || [[ -L "$CONFIG_FILE" ]]; }; then
+        _node_config_is_ours || die "即将删除的配置不属于本模块：$CONFIG_FILE" "ls -l $CONFIG_FILE"
+    fi
+    if manifest_has "symlink|$anchor|$unit"; then
+        _node_anchor_is_ours || die "锚点未指向本模块 unit，拒绝卸载：$anchor" "ls -l $anchor"
+    fi
+}

@@ -269,6 +269,15 @@ prepare_phase2_test_copy() {
         sed -i 's%^    elif \[\[ "\$(linux_path_readlink .*$%    elif false; then%' \
             "$copy/modules/exporter-framework/exporters/common/security.sh"
         patch_must_hit "$copy/modules/exporter-framework/exporters/common/security.sh" 'elif false; then'
+        # M3-2/节点模块：锚点归属判定。本机锚点是「unit 的普通文件副本」（见上条 systemd.sh 补丁），
+        #   _node_anchor_is_ours 的「是符号链接 + readlink 等值」两行在 MSYS 恒假 → 新装即被判
+        #   「外来锚点」拦下（install/verify/uninstall 全会 die）。真符号链接链的判定归 Linux 实机。
+        sed -i 's%^    linux_path_is_symlink "\$anchor" || return 1$%    if [[ ! -L "$anchor" \&\& -f "$anchor" ]]; then return 0; fi # MSYS-ANCHOR%' \
+            "$copy/modules/exporter-framework/exporters/node_exporter/install.sh"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/node_exporter/install.sh" '# MSYS-ANCHOR'
+        sed -i 's%^    \[\[ "\$(linux_path_readlink "\$anchor" 2>/dev/null || true)" == "\$P1_SYSTEMD_DIR/\$SERVICE_NAME.service" \]\]$%    : # MSYS-ANCHOR 普通文件锚点已在上一行返回%' \
+            "$copy/modules/exporter-framework/exporters/node_exporter/install.sh"
+        patch_must_hit "$copy/modules/exporter-framework/exporters/node_exporter/install.sh" ': # MSYS-ANCHOR 普通文件锚点已在上一行返回'
         # manifest-validation.sh：symlink 记录在 Windows fixture 下允许普通文件锚点
         sed -i 's#\[\[ -L "$path" \]\] || die "Manifest symlink 锚点不是符号链接：$path"#[[ -f "$path" || -L "$path" ]] || die "Manifest symlink 锚点不是符号链接：$path"#' \
             "$copy/modules/exporter-framework/lib/manifest-validation.sh"
@@ -454,18 +463,25 @@ case "$1" in
 esac'
 
     stub "$stub_dir/ss" '#!/usr/bin/env bash
-# 最小 ss 桩：服务 active 时显示 127.0.0.1:9121 监听
+# 最小 ss 桩：服务 active 时显示一个回环监听
+#   STUB_EXPORTER_UNIT（默认 active_redis_exporter）、STUB_LISTEN_PORT（默认 9121）
+#   默认值与改造前逐字一致，redis 用例零改动。
 state="${STUB_STATE:-/tmp/phase2-stub-state}"
-if ls "$state"/active_redis_exporter >/dev/null 2>&1; then
-  echo "LISTEN 0 128 127.0.0.1:9121 0.0.0.0:*"
+if ls "$state/${STUB_EXPORTER_UNIT:-active_redis_exporter}" >/dev/null 2>&1; then
+  echo "LISTEN 0 128 127.0.0.1:${STUB_LISTEN_PORT:-9121} 0.0.0.0:*"
 fi
 exit 0'
 
     stub "$stub_dir/curl" '#!/usr/bin/env bash
 # 最小 curl 桩：默认返回 200 / redis_up 1；可通过状态文件模拟故障
+#   STUB_METRICS_FILE 存在时，非 %{http_code} 调用直接 cat 该文件作为响应体
 state="${STUB_STATE:-/tmp/phase2-stub-state}"
 if [[ -f "$state/fail_curl" ]]; then
   if [[ "$*" == *"%{http_code}"* ]]; then echo -n "500"; else echo "curl: (22) simulated failure" >&2; exit 22; fi
+  exit 0
+fi
+if [[ "$*" != *"%{http_code}"* && -n "${STUB_METRICS_FILE:-}" && -f "${STUB_METRICS_FILE:-}" ]]; then
+  cat "$STUB_METRICS_FILE"
   exit 0
 fi
 if [[ -f "$state/redis_down" ]]; then
@@ -516,6 +532,30 @@ if [[ "$1" == "-c" && "$2" == "%U:%G" ]]; then
 fi
 exec /usr/bin/stat "$@"'
 
+    # M3-2（N-T38/N-T39）：chmod/chown 故障注入；未命中注入表时透传真实命令
+    stub "$stub_dir/chmod" '#!/usr/bin/env bash
+state="${STUB_STATE:-/tmp/phase2-stub-state}"
+for p in "$@"; do
+  case "$p" in -*) continue ;; esac
+  if [[ -f "$state/fail_chmod_paths" ]] && grep -Fxq -- "$p" "$state/fail_chmod_paths" 2>/dev/null; then
+    echo "chmod: simulated failure: $p" >&2
+    exit 1
+  fi
+done
+for c in /usr/bin/chmod /bin/chmod; do [[ -x "$c" ]] && exec "$c" "$@"; done
+echo "chmod 桩：未找到真实 chmod（PATH 异常）" >&2; exit 127'
+    stub "$stub_dir/chown" '#!/usr/bin/env bash
+state="${STUB_STATE:-/tmp/phase2-stub-state}"
+for p in "$@"; do
+  case "$p" in -*) continue ;; esac
+  if [[ -f "$state/fail_chown_paths" ]] && grep -Fxq -- "$p" "$state/fail_chown_paths" 2>/dev/null; then
+    echo "chown: simulated failure: $p" >&2
+    exit 1
+  fi
+done
+for c in /usr/bin/chown /bin/chown; do [[ -x "$c" ]] && exec "$c" "$@"; done
+echo "chown 桩：未找到真实 chown（PATH 异常）" >&2; exit 127'
+
     stub "$stub_dir/id" '#!/usr/bin/env bash
 # 测试用 id 桩：用状态文件记录 redis_exporter 用户是否存在
 #   -gn：输出单行主组名（状态文件 group_for_<user>，缺省 redis）。
@@ -526,6 +566,7 @@ for a in "$@"; do
   case "$a" in
     -gn) mode="gn" ;;
     -u) mode="u" ;;
+    -G) mode="G" ;;
     -*) ;;
     *) u="$a" ;;
   esac
@@ -535,17 +576,65 @@ if [[ "$mode" == "gn" ]]; then
   if [[ -f "$state/group_for_$u" ]]; then cat "$state/group_for_$u"; else echo "redis"; fi
   exit 0
 fi
+if [[ "$mode" == "G" ]]; then
+  # M3-2：-G 输出「主组 gid + 附加 gid」；用户不存在或 state/fail_id_G → exit 1
+  [[ -f "$state/fail_id_G" ]] && exit 1
+  [[ -f "$state/user_$u" ]] || exit 1
+  g="999"; [[ -f "$state/gid_$u" ]] && g="$(cat "$state/gid_$u")"
+  extra=""; [[ -f "$state/groups_$u" ]] && extra="$(cat "$state/groups_$u")"
+  if [[ -n "$extra" ]]; then printf "%s %s\n" "$g" "$extra"; else printf "%s\n" "$g"; fi
+  exit 0
+fi
 [[ -f "$state/user_$u" ]] && { echo "uid=999($u) gid=999($u)"; exit 0; } || exit 1'
 
     stub "$stub_dir/getent" '#!/usr/bin/env bash
-# 测试用 getent 桩：用状态文件记录 redis_exporter 组是否存在
-state="${STUB_STATE:-/tmp/phase2-stub-state}"; g="${@: -1}"
+# 测试用 getent 桩：按库名分派；未知库名回落到改造前的单参行为
+#   group  <g>：state/group_<g> 存在 → "<g>:x:<ggid>:"，ggid 缺省 999（state/ggid_<g> 可覆盖）
+#   passwd <u>：state/user_<u> 存在 → "u:x:<uid>:<gid>::<home>:<shell>"
+#               uid/gid/shell 缺省 999/999//usr/sbin/nologin，可由 uid_/gid_/shell_ 覆盖
+state="${STUB_STATE:-/tmp/phase2-stub-state}"; db="${1:-}"; g="${@: -1}"
+case "$db" in
+  group)
+    [[ -f "$state/group_$g" ]] || exit 2
+    gg="999"; [[ -f "$state/ggid_$g" ]] && gg="$(cat "$state/ggid_$g")"
+    echo "$g:x:$gg:"
+    exit 0
+    ;;
+  passwd)
+    [[ -f "$state/user_$g" ]] || exit 2
+    uid="999"; gid="999"; sh="/usr/sbin/nologin"
+    [[ -f "$state/uid_$g" ]] && uid="$(cat "$state/uid_$g")"
+    [[ -f "$state/gid_$g" ]] && gid="$(cat "$state/gid_$g")"
+    [[ -f "$state/shell_$g" ]] && sh="$(cat "$state/shell_$g")"
+    echo "$g:x:$uid:$gid::$g:$sh"
+    exit 0
+    ;;
+esac
 [[ -f "$state/group_$g" ]] && { echo "$g:x:999:"; exit 0; } || exit 2'
 
     stub "$stub_dir/groupadd" '#!/usr/bin/env bash
 state="${STUB_STATE:-/tmp/phase2-stub-state}"; g="${@: -1}"; touch "$state/group_$g"; exit 0'
     stub "$stub_dir/useradd" '#!/usr/bin/env bash
-state="${STUB_STATE:-/tmp/phase2-stub-state}"; u="${@: -1}"; touch "$state/user_$u"; exit 0'
+# M3-2：解析 --gid/--shell。--gid 收到的是**组名**（preflight.sh:152 传 $SERVICE_GROUP），
+# 必须解析成数字（ggid_<组名>，缺省 999）再写 gid_<u>，否则正常安装会被主组校验误判。
+state="${STUB_STATE:-/tmp/phase2-stub-state}"; u=""; grp=""; sh=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --gid) grp="${2:-}"; shift 2 ;;
+    --gid=*) grp="${1#--gid=}"; shift ;;
+    --shell) sh="${2:-}"; shift 2 ;;
+    --shell=*) sh="${1#--shell=}"; shift ;;
+    -*) shift ;;
+    *) u="$1"; shift ;;
+  esac
+done
+touch "$state/user_$u"
+if [[ -n "$grp" ]]; then
+  gg="999"; [[ -f "$state/ggid_$grp" ]] && gg="$(cat "$state/ggid_$grp")"
+  printf "%s\n" "$gg" > "$state/gid_$u"
+fi
+[[ -n "$sh" ]] && printf "%s\n" "$sh" > "$state/shell_$u"
+exit 0'
     stub "$stub_dir/userdel" '#!/usr/bin/env bash
 state="${STUB_STATE:-/tmp/phase2-stub-state}"; u="${@: -1}"; rm -f "$state/user_$u"; exit 0'
     stub "$stub_dir/groupdel" '#!/usr/bin/env bash

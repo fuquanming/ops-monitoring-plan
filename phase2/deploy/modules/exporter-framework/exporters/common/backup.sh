@@ -8,6 +8,7 @@ exporter_backup_init() {
     BK_EXPORTER="$(mktemp -d "$P1_BACKUPS/exporter-${MODULE_ID}-$(date +%Y%m%d-%H%M%S).XXXXXX")" || die "创建 Exporter 备份目录失败" "ls -ld $P1_BACKUPS"
     say "  [备份] 备份目录：$BK_EXPORTER"
     BIN_EXISTED=0; CONFIG_EXISTED=0; UNIT_EXISTED=0; SYMLINK_EXISTED=0; ANCHOR_TYPE="none"; MANIFEST_EXISTED=0; SERVICE_WAS_ACTIVE=0; SERVICE_WAS_ENABLED=0
+    MODULE_CREATED_DIRS=()
     local anchor="$P1_SYSTEMD_UNIT_DIR/$SERVICE_NAME.service"
     local bk_link_target=""
 
@@ -171,6 +172,21 @@ exporter_rollback() {
         else
             say "  [回滚] secrets 目录非空或删除失败，保留：$P1_SECRETS"
         fi
+    fi
+    # F-4：模块新建目录的安装回滚（仅 rmdir 空目录；非空即保留并记入 errs）
+    if declare -p MODULE_CREATED_DIRS >/dev/null 2>&1 && [[ "${#MODULE_CREATED_DIRS[@]}" -gt 0 ]]; then
+        say "  [回滚] 删除本次安装新建的模块目录（仅空目录，逆序）：${#MODULE_CREATED_DIRS[@]} 个"
+        local i=0 mdir=""
+        for (( i=${#MODULE_CREATED_DIRS[@]}-1; i>=0; i-- )); do
+            mdir="${MODULE_CREATED_DIRS[i]}"
+            [[ -n "$mdir" ]] || continue
+            if rmdir -- "$mdir" 2>/dev/null; then
+                say "  [回滚] 已删除本次新建的空目录：$mdir"
+            else
+                say "  [回滚] 目录非空或删除失败，保留：$mdir"
+                errs="$errs rmdir-module-dir"
+            fi
+        done
     fi
     # 回滚路径禁止 die（会中断后续回滚动作）：三态判定，查不出时保留账号
     # 并把该事件记入 errs，由调用方按「回滚存在失败项」处理。

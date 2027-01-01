@@ -32,7 +32,7 @@ usage() {
   platform-ctl.sh --help
 
 当前模块：
-  exporter    Exporter Framework（当前含 redis 组件）
+  exporter    Exporter Framework（当前含 redis、node_exporter 组件）
   monitor     监控中心（未实现，reserved）
   gateway     采集网关（未实现，reserved）
   config      声明配置引擎（未实现，reserved）
@@ -40,6 +40,7 @@ usage() {
 
 当前组件（exporter）：
   redis
+  node_exporter
 
 当前组件（monitor）：
   stack

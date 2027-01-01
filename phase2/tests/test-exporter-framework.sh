@@ -46,6 +46,13 @@ run_installer() {
     printf '%b' "$input" | P1_SYSTEMD_UNIT_DIR="$root/systemd-anchor" P1_TMP_DIR="$root/tmp" bash "$ENTRYPOINT" install redis --root "$root" --bin "$bin" 2>&1
 }
 
+# 探测目录可能还不存在；symlink_supported 在「目录不存在」时写探针失败 → 恒返回 1，
+# 会把「平台支持但目录没建」误判成不支持（Linux 上表现为假 SKIP）。先建目录再探测。
+n_symlink_ok() {
+    mkdir -p "$WORK/support-link"
+    symlink_supported "$WORK/support-link"
+}
+
 echo "== list =="
 out="$(bash "$ENTRYPOINT" list --root "$ROOT" 2>&1)"; rc=$?
 if [[ $rc -eq 0 && "$out" == *"redis"* && "$out" == *"redis_exporter"* && "$out" == *"未安装"* ]]; then
@@ -639,7 +646,7 @@ else
 fi
 rm -f -- "$E_REDIS_DIR/resources.conf"
 mkdir -p -- "$WORK/support-link"
-if symlink_supported "$WORK/support-link"; then
+if n_symlink_ok; then
     printf 'x\n' > "$WORK/support-link/resources.conf.real"
     ln -s "$WORK/support-link/resources.conf.real" "$E_REDIS_DIR/resources.conf"
     e_run "$E2" '' uninstall redis --root "$E2"
@@ -684,7 +691,7 @@ fi
 MVPROBE_EOF
 chmod +x "$MVPROBE" 2>/dev/null || true
 mkdir -p -- "$E2/runtime"
-if symlink_supported "$WORK/support-link"; then
+if n_symlink_ok; then
     ln -s /etc/hostname "$E2/runtime/link-out"
     d16_ctl="$(bash "$MVPROBE" "$PHASE2_ROOT" "$E2" file "$E2/runtime/redis_exporter" '' 2>&1 | sed -n 's/^RC=//p' | head -1)"
     d16_out="$(bash "$MVPROBE" "$PHASE2_ROOT" "$E2" file "$E2/runtime/link-out" '' 2>&1 | sed -n 's/^RC=//p' | head -1)"
@@ -695,6 +702,633 @@ if symlink_supported "$WORK/support-link"; then
     fi
 else
     skip "D-16 严格模式下的根外符号链接（本机不支持符号链接，探测目录 $WORK/support-link；Linux 实机必须真跑）"
+fi
+
+# ===========================================================================
+# F 段：M3-2 node_exporter 模块（N-T1…N-T43，对应实施设计 §6）
+#   夹具规则（与 D/E 段一致）：
+#   - 每个用例独立「安装根 + 桩状态」，互不共享 active_/user_ 标记；
+#   - node 用例只写覆盖表（stat 桩对 %u:%g 恒 0:0，%a 走真实 stat，MSYS 上 chmod 不可靠）；
+#   - 所有断言都带编号，失败信息里给出实际输出尾部，避免只报「不符」。
+# ===========================================================================
+echo
+echo "== M3-2 node_exporter 模块（F 段：N-T1…N-T43） =="
+
+NODE_DIR="$PHASE2_ROOT/modules/exporter-framework/exporters/node_exporter"
+N_BIN="$WORK/fake-node-exporter"
+printf '#!/bin/sh\necho fake node_exporter\n' > "$N_BIN"
+chmod +x "$N_BIN" 2>/dev/null || true
+N_SHA="$(sha256sum "$N_BIN" | awk '{print $1}')"
+N_METRICS="$WORK/node-metrics-ok.txt"
+N_METRICS_OLD="$WORK/node-metrics-old.txt"
+
+# 指标响应体：真实 node_exporter 1.8.x 的标签顺序是 goversion 在 version 之前，
+# 必须照抄这个顺序，否则 verify 的版本正则缺陷会被假绿掩盖（本段 N-T5 反向覆盖）。
+n_metrics_write() {  # <文件> <version>
+    cat > "$1" <<MEOF
+# HELP node_exporter_build_info A metric with a constant '1' value labeled by version.
+# TYPE node_exporter_build_info gauge
+node_exporter_build_info{branch="HEAD",goarch="amd64",goos="linux",goversion="go1.22.5",revision="abcdef0",tags="unknown",version="$2"} 1
+# HELP node_scrape_collector_success node_exporter: Whether a collector succeeded.
+node_scrape_collector_success{collector="cpu"} 1
+node_scrape_collector_success{collector="textfile"} 1
+MEOF
+}
+n_metrics_write "$N_METRICS" "1.8.2"
+n_metrics_write "$N_METRICS_OLD" "1.7.0"
+N_STUB_METRICS="$N_METRICS"
+N_OUT=""
+N_RC=0
+
+n_state() {  # <标签> → 新建独立桩状态目录
+    local s="$WORK/n-state-$1"
+    rm -rf -- "$s"
+    mkdir -p -- "$s"
+    printf '%s\n' "$s"
+}
+n_root() {   # <标签> → 新建隔离安装根（只需锚点目录与 tmp，其余由安装器创建）
+    local r="$WORK/n-root-$1"
+    rm -rf -- "$r"
+    mkdir -p -- "$r/systemd-anchor" "$r/tmp"
+    printf '%s\n' "$r"
+}
+# 覆盖表：四个受管产物的属主/权限（textfile 属主是 0:<组 gid>，桩默认 gid=999）
+n_over() {   # <state> <root>
+    local s="$1" r="$2"
+    printf '%s=0:0\n%s=0:0\n%s=0:0\n%s=0:999\n' \
+        "$r/runtime/node_exporter" "$r/secrets/node_exporter.env" \
+        "$r/etc/systemd/node_exporter.service" "$r/textfile" >> "$s/owner_overrides"
+    printf '%s=755\n%s=600\n%s=644\n%s=755\n' \
+        "$r/runtime/node_exporter" "$r/secrets/node_exporter.env" \
+        "$r/etc/systemd/node_exporter.service" "$r/textfile" >> "$s/mode_overrides"
+}
+# 改写覆盖表里某条路径的值（stat 桩取 first match，所以必须替换而不是追加）
+n_ov_set() { # <state> <表名> <绝对路径> <值>
+    local f="$1/$2" t="$1/.$2.tmp"
+    [[ -n "$3" ]] || return 1
+    [[ -f "$f" ]] || return 1
+    grep -Fv -- "$3=" "$f" > "$t" 2>/dev/null || true
+    printf '%s=%s\n' "$3" "$4" >> "$t"
+    mv -f -- "$t" "$f"
+}
+n_run() {    # <root> <state> <标准输入> <入口参数...>
+    local r="$1" s="$2" input="$3"
+    shift 3
+    N_OUT="$( printf '%b' "$input" | env \
+        P1_SYSTEMD_UNIT_DIR="$r/systemd-anchor" P1_TMP_DIR="$r/tmp" \
+        STUB_STATE="$s" STUB_EXPORTER_UNIT=active_node_exporter STUB_LISTEN_PORT=9100 \
+        STUB_METRICS_FILE="$N_STUB_METRICS" \
+        bash "$ENTRYPOINT" "$@" 2>&1 )"
+    N_RC=$?
+}
+n_has() { [[ "$N_OUT" == *"$1"* ]]; }
+n_tail() { printf '%s' "$N_OUT" | tail -4 | tr '\n' ' '; }
+
+# 归属类用例的两道门（实施设计 §6「归属类断言的两道门」）：
+#   preflight.sh:49-55 的 managed 门只看 manifest，未登记就 die「拒绝覆盖」，
+#   比模块守卫（install.sh:83-88）更早；要断言模块守卫，必须先把该模块预置成「已管理」。
+n_manifest_managed() {  # <root>：预置「已管理」清单
+    local r="$1"
+    mkdir -p "$r/state"
+    printf 'dir|%s|\nfile|%s/state/manifest.list|\nsystemd-unit|node_exporter.service|\nfile|%s/etc/systemd/node_exporter.service|\nsymlink|%s/systemd-anchor/node_exporter.service|%s/etc/systemd/node_exporter.service\n' \
+        "$r" "$r" "$r" "$r" "$r" > "$r/state/manifest.list"
+    chmod 600 "$r/state/manifest.list" 2>/dev/null || true
+}
+# 造一份「属于本模块」的 unit（归属标记 + D-20 三行钉死），
+# 用于把模块守卫的命中面收敛到本用例真正要测的那一类产物。
+n_write_ours_unit() {  # <root>
+    local f="$1/etc/systemd/node_exporter.service"
+    mkdir -p "$1/etc/systemd"
+    printf '# managed-by=phase2-exporter-node_exporter\n[Service]\nUser=node_exporter\nGroup=node_exporter\nSupplementaryGroups=\n' > "$f"
+    chmod 644 "$f" 2>/dev/null || true
+}
+
+# ---------- N-T1：list 可见 + dry-run 计划 ----------
+R1="$(n_root t1)"; S1="$(n_state t1)"
+n1_list="$(env P1_SYSTEMD_UNIT_DIR="$R1/systemd-anchor" P1_TMP_DIR="$R1/tmp" STUB_STATE="$S1" \
+    bash "$ENTRYPOINT" list --root "$R1" 2>&1)"; n1_rc=$?
+n_run "$R1" "$S1" '' install node_exporter --root "$R1" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA" --dry-run
+if [[ $n1_rc -eq 0 && "$n1_list" == *"node_exporter"* && "$n1_list" == *"9100"* ]] \
+    && [[ $N_RC -eq 0 ]] && n_has "--collector.textfile.directory" && n_has "127.0.0.1:9100" \
+    && [[ ! -e "$R1/runtime/node_exporter" && ! -e "$R1/textfile" ]]; then
+    pass "N-T1 list 含 node_exporter/9100；dry-run 计划含 --collector.textfile.directory 且零写入"
+else
+    fail "N-T1 不符（list rc=$n1_rc，dry-run rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T2：内置名字只允许 shared|keep（改 adopt|exact → 直接拒绝）----------
+N_RES_MOD="$WORK/n-res-mod"
+rm -rf -- "$N_RES_MOD"; mkdir -p -- "$N_RES_MOD"
+cp -- "$NODE_DIR/module.conf" "$NODE_DIR/resources.conf" "$N_RES_MOD/"
+sed -i 's/^ndx_user|user|node_exporter|-|shared|keep|ndx_anchor$/ndx_user|user|node_exporter|-|adopt|exact|ndx_anchor/' \
+    "$N_RES_MOD/resources.conf"
+n2_out="$(bash "$RESPROBE" "$PHASE2_SRC" "$RES_ROOT" "$RES_UNIT" "$N_RES_MOD" node_exporter 2>&1)"
+n2_rc="$(printf '%s\n' "$n2_out" | sed -n 's/^RC=//p' | head -1)"
+if [[ "$n2_rc" == "1" && "$n2_out" == *"内置名字"* && "$n2_out" == *"shared|keep"* ]]; then
+    pass "N-T2 ndx_user 改 adopt|exact → rc=1 且文案指明「内置名字 node_exporter 只能以 shared|keep 声明」"
+else
+    fail "N-T2 期望 rc=1 且含内置名字文案，实际 rc=$n2_rc：$(printf '%s' "$n2_out" | tr '\n' ' ')"
+fi
+
+# ---------- N-T3：离线缺 --bin-sha256 ----------
+R3="$(n_root t3)"; S3="$(n_state t3)"
+n_run "$R3" "$S3" '' install node_exporter --root "$R3" --offline --bin "$N_BIN"
+n3_rc_real=$N_RC; n3_out_real="$N_OUT"
+n_run "$R3" "$S3" '' install node_exporter --root "$R3" --offline --bin "$N_BIN" --dry-run
+n3_rc_dry=$N_RC
+if [[ $n3_rc_real -ne 0 && "$n3_out_real" == *"离线安装必须提供 --bin-sha256"* \
+    && $n3_rc_dry -eq 0 && ! -e "$R3/runtime/node_exporter" ]]; then
+    pass "N-T3 离线缺 --bin-sha256：非 dry-run die、dry-run 放行且零写入"
+else
+    fail "N-T3 不符（真实 rc=$n3_rc_real，dry-run rc=$n3_rc_dry）：$(printf '%s' "$n3_out_real" | tail -3 | tr '\n' ' ')"
+fi
+
+# ---------- N-T4：全生命周期 + 内置身份保留（F-1）----------
+R4="$(n_root t4)"; S4="$(n_state t4)"; n_over "$S4" "$R4"
+n_run "$R4" "$S4" '' install node_exporter --root "$R4" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n4_rc_i=$N_RC
+n4_unit="$(cat "$R4/etc/systemd/node_exporter.service" 2>/dev/null)"
+n4_man="$(cat "$R4/state/manifest.list" 2>/dev/null)"
+n_run "$R4" "$S4" '' verify node_exporter --root "$R4"
+n4_rc_v=$N_RC; n4_out_v="$N_OUT"
+n_run "$R4" "$S4" '' uninstall node_exporter --root "$R4"
+n4_rc_u=$N_RC; n4_out_u="$N_OUT"
+n4_bad=""
+[[ $n4_rc_i -eq 0 ]] || n4_bad="$n4_bad install=$n4_rc_i"
+[[ "$n4_unit" == *"--collector.textfile.directory=$R4/textfile"* ]] || n4_bad="$n4_bad unit-collector"
+[[ "$n4_unit" == *"SupplementaryGroups="* ]] || n4_bad="$n4_bad unit-pins"
+[[ "$n4_man" == *"file|$R4/runtime/node_exporter|"* ]] || n4_bad="$n4_bad manifest-bin"
+[[ "$n4_man" == *"user|node_exporter|"* ]] || n4_bad="$n4_bad manifest-user"
+[[ "$n4_man" == *"symlink|$R4/systemd-anchor/node_exporter.service|"* ]] || n4_bad="$n4_bad manifest-anchor"
+[[ "$n4_man" == *"systemd-unit|node_exporter.service|"* ]] || n4_bad="$n4_bad manifest-unit"
+[[ $n4_rc_v -eq 0 && "$n4_out_v" == *"version=1.8.2"* && "$n4_out_v" == *"textfile collector OK"* ]] || n4_bad="$n4_bad verify=$n4_rc_v"
+[[ $n4_rc_u -eq 0 ]] || n4_bad="$n4_bad uninstall=$n4_rc_u"
+[[ ! -f "$R4/runtime/node_exporter" && ! -f "$R4/secrets/node_exporter.env" \
+    && ! -f "$R4/etc/systemd/node_exporter.service" && ! -e "$R4/systemd-anchor/node_exporter.service" ]] || n4_bad="$n4_bad 残留文件"
+[[ -d "$R4/textfile" ]] || n4_bad="$n4_bad textfile-被删"
+[[ -f "$S4/user_node_exporter" && -f "$S4/group_node_exporter" ]] || n4_bad="$n4_bad 身份被删"
+n4_man_u="$(cat "$R4/state/manifest.list" 2>/dev/null)"
+[[ "$n4_man_u" == *"user|node_exporter|"* && "$n4_man_u" == *"group|node_exporter|"* ]] || n4_bad="$n4_bad 身份记录被移除"
+[[ "$n4_man_u" == *"dir|$R4/textfile|"* ]] || n4_bad="$n4_bad textfile记录被移除"
+if [[ -z "$n4_bad" ]]; then
+    pass "N-T4 全生命周期：安装/verify/卸载均通过；内置身份未删、textfile(shared|keep) 与身份记录保留"
+else
+    fail "N-T4 不符：$n4_bad（verify 尾部：$(printf '%s' "$n4_out_v" | tail -2 | tr '\n' ' ')）"
+fi
+if [[ "$n4_out_u" == *"内置共享身份：不删除系统用户"* || "$n4_out_u" == *"内置共享身份：不删除系统组"* ]]; then
+    pass "N-T4b 卸载走 F-1「内置共享身份」分支（不调 userdel/groupdel）"
+else
+    fail "N-T4b 卸载未走内置共享身份分支：$(printf '%s' "$n4_out_u" | tail -3 | tr '\n' ' ')"
+fi
+
+# 后续 verify 负向用例共用的「已装好」根（只装一次，避免重复安装）
+R_OK="$(n_root ok)"; S_OK="$(n_state ok)"; n_over "$S_OK" "$R_OK"
+n_run "$R_OK" "$S_OK" '' install node_exporter --root "$R_OK" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]]; then
+    fail "F 段前置：已装根安装失败（后续 verify 用例不可信）：$(n_tail)"
+fi
+
+# ---------- N-T5：指标版本与声明不一致 ----------
+N_STUB_METRICS="$N_METRICS_OLD"
+n_run "$R_OK" "$S_OK" '' verify node_exporter --root "$R_OK"
+n5_rc=$N_RC; n5_out="$N_OUT"
+N_STUB_METRICS="$N_METRICS"
+if [[ $n5_rc -ne 0 && "$n5_out" == *"二进制版本与模块声明不一致"* && "$n5_out" == *"实际=1.7.0"* ]]; then
+    pass "N-T5 指标 version=1.7.0 → verify die（版本取自 version= 标签，未被 goversion= 抢占）"
+else
+    fail "N-T5 期望 die 且实际=1.7.0，实际 rc=$n5_rc：$(printf '%s' "$n5_out" | tail -3 | tr '\n' ' ')"
+fi
+
+# ---------- N-T6：redis 全生命周期回归（框架改动前后逐条一致）----------
+R6="$WORK/n-root-t6"; rm -rf -- "$R6"
+mkdir -p "$R6/state" "$R6/runtime" "$R6/secrets" "$R6/etc/systemd" "$R6/systemd-anchor" "$R6/tmp" "$R6/backups" "$R6/logs" "$R6/run"
+init_root_manifest "$R6"
+S6="$(n_state t6)"
+n6_out_i="$( printf '1\n16379\nsecretpass\n' | env P1_SYSTEMD_UNIT_DIR="$R6/systemd-anchor" P1_TMP_DIR="$R6/tmp" STUB_STATE="$S6" bash "$ENTRYPOINT" install redis --root "$R6" --bin "$FAKE_BIN" 2>&1 )"; n6_rc_i=$?
+n6_out_v="$( env P1_SYSTEMD_UNIT_DIR="$R6/systemd-anchor" P1_TMP_DIR="$R6/tmp" STUB_STATE="$S6" bash "$ENTRYPOINT" verify redis --root "$R6" 2>&1 )"; n6_rc_v=$?
+n6_out_u="$( env P1_SYSTEMD_UNIT_DIR="$R6/systemd-anchor" P1_TMP_DIR="$R6/tmp" STUB_STATE="$S6" bash "$ENTRYPOINT" uninstall redis --root "$R6" 2>&1 )"; n6_rc_u=$?
+if [[ $n6_rc_i -eq 0 && $n6_rc_v -eq 0 && "$n6_out_v" == *"redis_up=1"* && $n6_rc_u -eq 0 ]] \
+    && [[ "$n6_out_u" != *"本次安装新建的模块目录"* ]]; then
+    pass "N-T6 redis 回归：安装/verify/卸载全绿，且回滚路径未出现 F-4 目录清单（MODULE_CREATED_DIRS 未定义）"
+else
+    fail "N-T6 redis 回归失败（i=$n6_rc_i v=$n6_rc_v u=$n6_rc_u）：$(printf '%s' "$n6_out_v" | tail -3 | tr '\n' ' ')"
+fi
+
+# ---------- N-T7：预置无标记 unit → 拒绝且零写入 ----------
+# 已预置「已管理」清单 ⇒ 越过 preflight 的 managed 门，专测模块自己的归属守卫（§6 两道门）。
+R7="$(n_root t7)"; S7="$(n_state t7)"; n_over "$S7" "$R7"
+n_manifest_managed "$R7"
+mkdir -p "$R7/etc/systemd"
+printf '# foreign unit from phase1\n' > "$R7/etc/systemd/node_exporter.service"
+n7_before="$(cat "$R7/etc/systemd/node_exporter.service")"
+n_run "$R7" "$S7" '' install node_exporter --root "$R7" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "非本模块管理" && n_has "unit" && [[ ! -f "$R7/runtime/node_exporter" ]] \
+    && [[ "$(cat "$R7/etc/systemd/node_exporter.service")" == "$n7_before" ]]; then
+    pass "N-T7 预置无标记 unit → install die、受管资源零写入、原 unit 未被改写"
+else
+    fail "N-T7 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T8：标记 config + 外来 binary → 拒绝 ----------
+# unit 造成本模块形态并登记，让命中面只剩 binary（否则 unit 先被命中，测不到 binary 分支）。
+R8="$(n_root t8)"; S8="$(n_state t8)"; n_over "$S8" "$R8"
+n_manifest_managed "$R8"
+n_write_ours_unit "$R8"
+mkdir -p "$R8/secrets" "$R8/runtime"
+printf 'NODE_EXPORTER_MANAGED_BY="phase2-exporter-node_exporter"\n' > "$R8/secrets/node_exporter.env"
+printf '#!/bin/sh\necho foreign\n' > "$R8/runtime/node_exporter"
+n_run "$R8" "$S8" '' install node_exporter --root "$R8" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "非本模块管理" && n_has "binary" \
+    && [[ "$(cat "$R8/runtime/node_exporter")" == *foreign* ]]; then
+    pass "N-T8 标记 config + 外来 binary（无 manifest 记录）→ install die 且不改写外来二进制"
+else
+    fail "N-T8 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T9：标记 config + 错误 anchor → 拒绝 ----------
+# 本机无符号链接，锚点用「同名目录」制造「存在但不是本模块链接」的形态（真符号链接归 Linux 实机）。
+# 该形态未登记 manifest ⇒ 命中 preflight 的 fail-closed 早停（preflight.sh:59-67），不是模块守卫。
+R9="$(n_root t9)"; S9="$(n_state t9)"; n_over "$S9" "$R9"
+mkdir -p "$R9/secrets" "$R9/systemd-anchor/node_exporter.service"
+printf 'NODE_EXPORTER_MANAGED_BY="phase2-exporter-node_exporter"\n' > "$R9/secrets/node_exporter.env"
+n_run "$R9" "$S9" '' install node_exporter --root "$R9" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "拒绝覆盖" && [[ ! -f "$R9/runtime/node_exporter" ]] \
+    && [[ -d "$R9/systemd-anchor/node_exporter.service" ]]; then
+    pass "N-T9 标记 config + 锚点形态非本模块链接（未登记）→ preflight 拒绝覆盖、零写入、锚点未被改写"
+else
+    fail "N-T9 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T10 / N-T11 / N-T27 / N-T41：重入与调用顺序（同一夹具复用）----------
+R10="$(n_root t10)"; S10="$(n_state t10)"; n_over "$S10" "$R10"
+n_run "$R10" "$S10" '' install node_exporter --root "$R10" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n10_out_first="$N_OUT"; n10_rc_first=$N_RC
+n10_man_first="$(cat "$R10/state/manifest.list" 2>/dev/null)"
+
+n11_guard="$(printf '%s\n' "$n10_out_first" | grep -n '锁内最终守卫：module_pre_install_guard' | head -1 | cut -d: -f1)"
+n11_bin="$(printf '%s\n' "$n10_out_first" | grep -n '已复制二进制到：' | head -1 | cut -d: -f1)"
+n11_man="$(printf '%s\n' "$n10_out_first" | grep -n 'manifest 登记文件：' | head -1 | cut -d: -f1)"
+if [[ -n "$n11_guard" && -n "$n11_bin" && -n "$n11_man" ]] \
+    && (( n11_guard < n11_bin && n11_bin < n11_man )); then
+    pass "N-T11 顺序：module_pre_install_guard($n11_guard) → 安装二进制($n11_bin) → manifest 登记($n11_man)"
+else
+    fail "N-T11 调用顺序不符：guard=${n11_guard:-无} bin=${n11_bin:-无} manifest=${n11_man:-无}"
+fi
+
+# 二次安装（幂等路径）在无符号链接平台会被 preflight 的锚点门先拦下
+# （副本锚点是普通文件，preflight.sh:94-96 fail-closed），属平台限制不属实现缺陷，
+# 与「已安装重装」用例（本文件 §A 段）同一口径：跳过，归 Linux 实机。
+if n_symlink_ok; then
+    n_run "$R10" "$S10" '' install node_exporter --root "$R10" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    n10_out_second="$N_OUT"; n10_rc_second=$N_RC
+    n10_man_second="$(cat "$R10/state/manifest.list" 2>/dev/null)"
+    if [[ $n10_rc_first -eq 0 && $n10_rc_second -eq 0 && "$n10_out_second" == *"跳过重复安装"* ]] \
+        && [[ "$n10_man_first" == "$n10_man_second" ]]; then
+        pass "N-T10 全部产物合规时重入放行：第二次 rc=0 且「跳过重复安装」、manifest 未被重复登记"
+    else
+        fail "N-T10 不符（first=$n10_rc_first second=$n10_rc_second）：$(printf '%s' "$n10_out_second" | tail -4 | tr '\n' ' ')"
+    fi
+
+    if [[ "$n10_out_second" == *"跳过重复安装"* ]] && [[ "$n10_out_second" != *"锁内最终守卫"* ]] \
+        && [[ "$n10_out_second" != *"执行：systemctl restart"* ]] \
+        && [[ "$n10_out_second" != *"manifest 登记文件："* ]]; then
+        pass "N-T27 幂等路径：未调用锁内守卫、未重跑 restart、未重复 manifest_add"
+    else
+        fail "N-T27 幂等路径仍执行了写入动作：$(printf '%s' "$n10_out_second" | tail -4 | tr '\n' ' ')"
+    fi
+
+    if [[ "$n10_out_second" == *"跳过重复安装"* ]] && [[ "$n10_out_second" != *"[锁] 获取并发锁"* ]]; then
+        pass "N-T41 幂等成功路径未获取并发锁（flock 未被调用，best-effort 声明可观测）"
+    else
+        fail "N-T41 幂等路径出现取锁记录：$(printf '%s' "$n10_out_second" | tail -4 | tr '\n' ' ')"
+    fi
+else
+    skip "N-T10/N-T27/N-T41 幂等重入（本机无符号链接：二次安装被锚点门拦下，Linux 实机必须真跑）"
+fi
+
+# ---------- N-T12：textfile 路径是符号链接 ----------
+if n_symlink_ok; then
+    R12="$(n_root t12)"; S12="$(n_state t12)"; n_over "$S12" "$R12"
+    mkdir -p "$WORK/t12-target"
+    ln -s "$WORK/t12-target" "$R12/textfile"
+    n_run "$R12" "$S12" '' install node_exporter --root "$R12" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    if [[ $N_RC -ne 0 ]] && n_has "textfile 路径是符号链接" && [[ -L "$R12/textfile" ]]; then
+        pass "N-T12 textfile 为符号链接 → die，且未改写链接（chmod/chown 不会作用到链接目标）"
+    else
+        fail "N-T12 不符（rc=$N_RC）：$(n_tail)"
+    fi
+else
+    skip "N-T12 textfile 符号链接形态（本机 ln -s 退化为复制，无法构造；Linux 实机必须真跑）"
+fi
+
+# ---------- N-T13：textfile 属主/权限不符 → install 与 verify 均 die ----------
+R13="$(n_root t13)"; S13="$(n_state t13)"; n_over "$S13" "$R13"
+mkdir -p "$R13/textfile"
+n_ov_set "$S13" mode_overrides "$R13/textfile" 700
+n_run "$R13" "$S13" '' install node_exporter --root "$R13" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n13_rc_i=$N_RC; n13_out_i="$N_OUT"
+n_run "$R_OK" "$S_OK" '' verify node_exporter --root "$R_OK"
+n13_rc_v_pre=$N_RC
+n_ov_set "$S_OK" mode_overrides "$R_OK/textfile" 700
+n_run "$R_OK" "$S_OK" '' verify node_exporter --root "$R_OK"
+n13_rc_v=$N_RC; n13_out_v="$N_OUT"
+n_ov_set "$S_OK" mode_overrides "$R_OK/textfile" 755
+# install 侧：锁内守卫早于 exporter_ensure_user_group（install.sh:284-286 调 _node_check_textfile_dir_state），
+# 组尚未创建 ⇒ 无法判定既有目录属主 ⇒ fail-closed 拒绝（文案为「属主无法校验」，实施期实测 A-5）。
+# verify 侧：组已存在 ⇒ 走真正的「目录权限不符」分支。
+if [[ $n13_rc_i -ne 0 && "$n13_out_i" == *"既有 textfile 目录的属主无法校验"* && -d "$R13/textfile" ]] \
+    && [[ $n13_rc_v_pre -eq 0 && $n13_rc_v -ne 0 && "$n13_out_v" == *"textfile 目录权限不符"* ]]; then
+    pass "N-T13 textfile 权限 700 → install（组未建，fail-closed 无法校验）与 verify（权限不符）均 die，既有目录不被改写"
+else
+    fail "N-T13 不符（install=$n13_rc_i verify前置=$n13_rc_v_pre verify=$n13_rc_v）：$(printf '%s' "$n13_out_i" | tail -2 | tr '\n' ' ')"
+fi
+
+# ---------- N-T14：不写覆盖表 → 安装必须失败（防「默认值掩盖」）----------
+R14="$(n_root t14)"; S14="$(n_state t14)"
+n_run "$R14" "$S14" '' install node_exporter --root "$R14" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "textfile 目录属主不符" && [[ ! -d "$R14/textfile" ]]; then
+    pass "N-T14 未写覆盖表时安装如期失败（属主 0:0 ≠ 期望 0:999）并回滚 textfile 目录"
+else
+    fail "N-T14 未写覆盖表仍安装成功（覆盖表被默认值掩盖；rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T15：resources.conf 无 systemd-unit 行 + 可解析出 7 条 ----------
+n15_bad="$(grep -nE '^[^#]*\|systemd-unit\|' "$NODE_DIR/resources.conf" 2>/dev/null || true)"
+n15_out="$(bash "$RESPROBE" "$PHASE2_SRC" "$RES_ROOT" "$RES_UNIT" "$NODE_DIR" node_exporter 2>&1)"
+n15_rc="$(printf '%s\n' "$n15_out" | sed -n 's/^RC=//p' | head -1)"
+n15_cnt="$(printf '%s\n' "$n15_out" | sed -n 's/^COUNT=//p' | head -1)"
+if [[ -z "$n15_bad" && "$n15_rc" == "0" && "$n15_cnt" == "7" ]]; then
+    pass "N-T15 resources.conf 无 systemd-unit 行（内置名 shared|keep 冲突），直调解析 rc=0、7 条"
+else
+    fail "N-T15 不符：systemd-unit 行=[$n15_bad] rc=$n15_rc COUNT=$n15_cnt"
+fi
+
+# ---------- N-T16：CONFIG_FILE 是目录 ----------
+# 未登记 manifest 的同路径产物 ⇒ 先命中 preflight 的 fail-closed 早停（preflight.sh:59-67），
+# 不到模块守卫；断言口径按设计 §6「两道门」为「拒绝覆盖」。
+R16="$(n_root t16)"; S16="$(n_state t16)"; n_over "$S16" "$R16"
+mkdir -p "$R16/secrets/node_exporter.env"
+n_run "$R16" "$S16" '' install node_exporter --root "$R16" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "拒绝覆盖" && n_has "node_exporter.env" && [[ -d "$R16/secrets/node_exporter.env" ]]; then
+    pass "N-T16 CONFIG_FILE 是目录 → preflight die（同路径产物不是普通文件按外来处理），目录未被改写"
+else
+    fail "N-T16 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T17：CONFIG_FILE 是 FIFO ----------
+if mkfifo "$WORK/.fifo-probe.$$" 2>/dev/null; then
+    rm -f "$WORK/.fifo-probe.$$"
+    R17="$(n_root t17)"; S17="$(n_state t17)"; n_over "$S17" "$R17"
+    mkdir -p "$R17/secrets"
+    mkfifo "$R17/secrets/node_exporter.env"
+    if command -v timeout >/dev/null 2>&1; then
+        n17_out="$( printf '' | timeout 120 env P1_SYSTEMD_UNIT_DIR="$R17/systemd-anchor" P1_TMP_DIR="$R17/tmp" \
+            STUB_STATE="$S17" STUB_EXPORTER_UNIT=active_node_exporter STUB_LISTEN_PORT=9100 \
+            bash "$ENTRYPOINT" install node_exporter --root "$R17" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA" 2>&1 )"
+        n17_rc=$?
+    else
+        n_run "$R17" "$S17" '' install node_exporter --root "$R17" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+        n17_out="$N_OUT"; n17_rc=$N_RC
+    fi
+    if [[ $n17_rc -ne 0 && $n17_rc -ne 124 && "$n17_out" == *"拒绝覆盖"* ]] \
+        && [[ -p "$R17/secrets/node_exporter.env" ]]; then
+        pass "N-T17 CONFIG_FILE 是 FIFO → preflight die 且不阻塞读（FIFO 未被打开/替换）"
+    else
+        fail "N-T17 不符（rc=$n17_rc）：$(printf '%s' "$n17_out" | tail -3 | tr '\n' ' ')"
+    fi
+else
+    skip "N-T17 FIFO 形态（本机 mkfifo 不可用；Linux 实机必须真跑）"
+fi
+
+# ---------- N-T18：标记 config 但属主 65534:65534 ----------
+# 预置「已管理」+ 本模块 unit，使命中面收敛到 config（否则 unit 先被 preflight 拦下）。
+R18="$(n_root t18)"; S18="$(n_state t18)"; n_over "$S18" "$R18"
+n_manifest_managed "$R18"
+n_write_ours_unit "$R18"
+mkdir -p "$R18/secrets"
+printf 'NODE_EXPORTER_MANAGED_BY="phase2-exporter-node_exporter"\n' > "$R18/secrets/node_exporter.env"
+n_ov_set "$S18" owner_overrides "$R18/secrets/node_exporter.env" 65534:65534
+n_run "$R18" "$S18" '' install node_exporter --root "$R18" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "非本模块管理" && n_has "config"; then
+    pass "N-T18 标记 config 但属主 65534:65534 → install die（标记不足以证明归属）"
+else
+    fail "N-T18 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T19：linux_fs_owner 查询失败（stat exit 2）不得当作合规 ----------
+R19="$(n_root t19)"; S19="$(n_state t19)"; n_over "$S19" "$R19"
+n_manifest_managed "$R19"
+n_write_ours_unit "$R19"
+mkdir -p "$R19/secrets"
+printf 'NODE_EXPORTER_MANAGED_BY="phase2-exporter-node_exporter"\n' > "$R19/secrets/node_exporter.env"
+printf '%s\n' "$R19/secrets/node_exporter.env" > "$S19/stat_fail_paths"
+n_run "$R19" "$S19" '' install node_exporter --root "$R19" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "非本模块管理" && n_has "config"; then
+    pass "N-T19 stat 失败（rc=2）时归属判定为假 → install die，不把查询失败当合规"
+else
+    fail "N-T19 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T20 / N-T21 / N-T43：unit / 二进制权限与 D-20 三行钉死 ----------
+n_ov_set "$S_OK" mode_overrides "$R_OK/etc/systemd/node_exporter.service" 664
+n_run "$R_OK" "$S_OK" '' verify node_exporter --root "$R_OK"
+n20_rc=$N_RC; n20_out="$N_OUT"
+n_ov_set "$S_OK" mode_overrides "$R_OK/etc/systemd/node_exporter.service" 644
+if [[ $n20_rc -ne 0 && "$n20_out" == *"unit 权限不是 644"* ]]; then
+    pass "N-T20 装后 unit 改 664 → verify 经 module_security_extra 失败"
+else
+    fail "N-T20 不符（rc=$n20_rc）：$(printf '%s' "$n20_out" | tail -3 | tr '\n' ' ')"
+fi
+
+n_ov_set "$S_OK" mode_overrides "$R_OK/runtime/node_exporter" 777
+n_run "$R_OK" "$S_OK" '' verify node_exporter --root "$R_OK"
+n21_rc=$N_RC; n21_out="$N_OUT"
+n_ov_set "$S_OK" mode_overrides "$R_OK/runtime/node_exporter" 755
+if [[ $n21_rc -ne 0 && "$n21_out" == *"二进制权限不是 755"* ]]; then
+    pass "N-T21 装后 bin 改 777 → verify 经 module_security_extra 失败"
+else
+    fail "N-T21 不符（rc=$n21_rc）：$(printf '%s' "$n21_out" | tail -3 | tr '\n' ' ')"
+fi
+
+cp -- "$R_OK/etc/systemd/node_exporter.service" "$WORK/n43-unit.bak"
+grep -v '^SupplementaryGroups=$' "$WORK/n43-unit.bak" > "$R_OK/etc/systemd/node_exporter.service"
+n_run "$R_OK" "$S_OK" '' verify node_exporter --root "$R_OK"
+n43_rc_v=$N_RC; n43_out_v="$N_OUT"
+if [[ $n43_rc_v -ne 0 && "$n43_out_v" == *"未钉死 User=/Group=/SupplementaryGroups="* ]]; then
+    pass "N-T43 删掉 SupplementaryGroups= 行 → verify 经 _node_unit_pins_ok 失败（D-20）"
+else
+    fail "N-T43 verify 侧不符（rc=$n43_rc_v）：$(printf '%s' "$n43_out_v" | tail -2 | tr '\n' ' ')"
+fi
+# install 侧走幂等回落（第二次安装），与 N-T10/N-T34 同样受锚点门限制 → 归 Linux 实机。
+if n_symlink_ok; then
+    n_run "$R_OK" "$S_OK" '' install node_exporter --root "$R_OK" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    n43_rc_i=$N_RC; n43_out_i="$N_OUT"
+    if [[ $n43_rc_i -eq 0 && "$n43_out_i" == *"幂等条件不满足：安全审计或组件校验未通过"* ]] \
+        && grep -qx 'SupplementaryGroups=$' "$R_OK/etc/systemd/node_exporter.service"; then
+        pass "N-T43 install 回落完整安装并重渲染回三行钉死（幂等判定不复用被改坏的 unit）"
+    else
+        fail "N-T43 install 侧不符（rc=$n43_rc_i）：$(printf '%s' "$n43_out_i" | tail -2 | tr '\n' ' ')"
+    fi
+else
+    skip "N-T43 install 回落腿（本机无符号链接：第二次安装被锚点门拦下，Linux 实机必须真跑）"
+    cp -- "$WORK/n43-unit.bak" "$R_OK/etc/systemd/node_exporter.service"
+fi
+
+# ---------- N-T22：既有账户 shell=/bin/bash ----------
+R22="$(n_root t22)"; S22="$(n_state t22)"; n_over "$S22" "$R22"
+: > "$S22/group_node_exporter"; : > "$S22/user_node_exporter"
+printf '999\n' > "$S22/ggid_node_exporter"; printf '999\n' > "$S22/gid_node_exporter"
+printf '1001\n' > "$S22/uid_node_exporter"; printf '/bin/bash\n' > "$S22/shell_node_exporter"
+n_run "$R22" "$S22" '' install node_exporter --root "$R22" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]] && n_has "登录 shell 非 nologin/false" && [[ ! -f "$S22/active_node_exporter" ]]; then
+    pass "N-T22 既有账户 shell=/bin/bash → 守卫 die，服务未启动（无 active 标记）"
+else
+    fail "N-T22 不符（rc=$N_RC）：$(n_tail)"
+fi
+
+# ---------- N-T23 / N-T24：既有账户主组 ≠ SERVICE_GROUP（D-19 硬拒）----------
+R23="$(n_root t23)"; S23="$(n_state t23)"; n_over "$S23" "$R23"
+mkdir -p "$R23/state"
+printf 'dir|%s|\ngroup|node_exporter|\nuser|node_exporter|\n' "$R23" > "$R23/state/manifest.list"
+chmod 600 "$R23/state/manifest.list" 2>/dev/null || true
+: > "$S23/group_node_exporter"; : > "$S23/user_node_exporter"
+printf '999\n' > "$S23/ggid_node_exporter"
+printf '100\n' > "$S23/gid_node_exporter"; printf '1001\n' > "$S23/uid_node_exporter"
+n_run "$R23" "$S23" '' install node_exporter --root "$R23" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n23_rc=$N_RC; n23_out="$N_OUT"
+if [[ $n23_rc -ne 0 && "$n23_out" == *"主组不符（100 ≠ 999）"* && ! -f "$R23/runtime/node_exporter" ]]; then
+    pass "N-T23 manifest 已登记 user 且主组 100≠999 → die（自建账户同一口径），零写入"
+else
+    fail "N-T23 不符（rc=$n23_rc）：$(n_tail)"
+fi
+
+R24="$(n_root t24)"; S24="$(n_state t24)"; n_over "$S24" "$R24"
+: > "$S24/group_node_exporter"; : > "$S24/user_node_exporter"
+printf '999\n' > "$S24/ggid_node_exporter"
+printf '100\n' > "$S24/gid_node_exporter"; printf '1001\n' > "$S24/uid_node_exporter"
+n_run "$R24" "$S24" '' install node_exporter --root "$R24" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+n24_rc=$N_RC; n24_out="$N_OUT"
+if [[ $n24_rc -ne 0 && "$n24_out" == *"主组不符"* && "$n24_out" == *"usermod -g node_exporter node_exporter"* ]]; then
+    pass "N-T24 非本模块创建的既有账户主组不符 → die（原「仅 warn」已废除），提示含 usermod -g"
+else
+    fail "N-T24 不符（rc=$n24_rc）：$(n_tail)"
+fi
+
+# ---------- N-T25 / N-T26 / N-T34：卸载与重入侧的归属守卫 ----------
+R_MUT="$(n_root mut)"; S_MUT="$(n_state mut)"; n_over "$S_MUT" "$R_MUT"
+n_run "$R_MUT" "$S_MUT" '' install node_exporter --root "$R_MUT" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+if [[ $N_RC -ne 0 ]]; then
+    fail "F 段前置：卸载侧夹具安装失败（N-T25/N-T26/N-T34 不可信）：$(n_tail)"
+fi
+
+cp -- "$R_MUT/etc/systemd/node_exporter.service" "$WORK/n25-unit.bak"
+printf '# unit replaced by someone else\n' > "$R_MUT/etc/systemd/node_exporter.service"
+n_run "$R_MUT" "$S_MUT" '' uninstall node_exporter --root "$R_MUT"
+n25_rc=$N_RC; n25_out="$N_OUT"
+if [[ $n25_rc -ne 0 && "$n25_out" == *"module_pre_uninstall_guard"* && "$n25_out" == *"不含本模块标记"* ]] \
+    && [[ -f "$S_MUT/enabled_node_exporter" || -f "$S_MUT/active_node_exporter" ]]; then
+    pass "N-T25 卸载前 unit 被替换 → module_pre_uninstall_guard die，systemctl disable 未执行"
+else
+    fail "N-T25 不符（rc=$n25_rc）：$(printf '%s' "$n25_out" | tail -3 | tr '\n' ' ')"
+fi
+
+# N-T34 走「已安装 → 幂等审计失败 → 回落完整安装 → 模块守卫 die」路径，
+# 其入口同样是 preflight 的锚点门（本机锚点是普通文件副本）⇒ 无符号链接平台不可达，
+# 与 N-T10 同一口径跳过，归 Linux 实机。
+if n_symlink_ok; then
+    n_run "$R_MUT" "$S_MUT" '' install node_exporter --root "$R_MUT" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    n34_rc=$N_RC; n34_out="$N_OUT"
+    if [[ $n34_rc -ne 0 && "$n34_out" == *"幂等条件不满足"* && "$n34_out" == *"非本模块管理"* ]]; then
+        pass "N-T34 幂等路径 security audit 失败 → 回落完整安装 → 守卫 die（不把外来 unit 当自己的）"
+    else
+        fail "N-T34 不符（rc=$n34_rc）：$(printf '%s' "$n34_out" | tail -3 | tr '\n' ' ')"
+    fi
+else
+    skip "N-T34 幂等回落（本机无符号链接：第二次安装被锚点门拦下，Linux 实机必须真跑）"
+fi
+cp -- "$WORK/n25-unit.bak" "$R_MUT/etc/systemd/node_exporter.service"
+
+if n_symlink_ok; then
+    ln -sfn "$WORK/n25-unit.bak" "$R_MUT/systemd-anchor/node_exporter.service"
+    n_run "$R_MUT" "$S_MUT" '' uninstall node_exporter --root "$R_MUT"
+    n26_rc=$N_RC; n26_out="$N_OUT"
+    if [[ $n26_rc -ne 0 && "$n26_out" == *"锚点未指向本模块 unit"* ]]; then
+        pass "N-T26 卸载前锚点改指他处 → module_pre_uninstall_guard die"
+    else
+        fail "N-T26 不符（rc=$n26_rc）：$(printf '%s' "$n26_out" | tail -3 | tr '\n' ' ')"
+    fi
+else
+    skip "N-T26 锚点改指他处（本机无符号链接：锚点为普通文件副本，readlink 等值判定归 Linux 实机）"
+fi
+
+# ---------- N-T28：redis 卸载回归（无 module_pre_uninstall_guard → F-3 跳过）----------
+if [[ "$n6_out_u" != *"module_pre_uninstall_guard"* && $n6_rc_u -eq 0 ]]; then
+    pass "N-T28 redis 卸载回归：无 module_pre_uninstall_guard，F-3 跳过且卸载 rc=0"
+else
+    fail "N-T28 redis 卸载出现了 F-3 守卫或失败（rc=$n6_rc_u）"
+fi
+
+# ---------- N-T29…N-T37：账户身份硬拒绝矩阵 ----------
+# 公共夹具：组存在（ggid=999）、用户存在（uid=1001、主组 999、shell=nologin）
+n_id_state() {  # <标签> → 预置合规身份的桩状态
+    local s; s="$(n_state "$1")"
+    : > "$s/group_node_exporter"; : > "$s/user_node_exporter"
+    printf '999\n' > "$s/ggid_node_exporter"
+    printf '999\n' > "$s/gid_node_exporter"; printf '1001\n' > "$s/uid_node_exporter"
+    printf '%s\n' "$s"
+}
+n_id_case() {   # <编号> <标签> <额外预置函数体> <期望片段>
+    local id="$1" tag="$2" extra="$3" want="$4"
+    local r s
+    r="$(n_root "$tag")"; s="$(n_id_state "$tag")"; n_over "$s" "$r"
+    eval "$extra"
+    n_run "$r" "$s" '' install node_exporter --root "$r" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    if [[ $N_RC -ne 0 ]] && n_has "$want" && [[ ! -f "$s/active_node_exporter" ]]; then
+        pass "$id $5"
+    else
+        fail "$id 不符（rc=$N_RC，期望片段「$want」）：$(n_tail)"
+    fi
+}
+n_id_case "N-T29" t29 'printf "0\n" > "$s/uid_node_exporter"' "账户 UID=0" "uid=0 → 守卫 die，服务未启动"
+n_id_case "N-T30" t30 'printf "0\n" > "$s/gid_node_exporter"' "账户主组 GID=0" "gid=0 → 守卫 die"
+n_id_case "N-T31" t31 'printf "0\n" > "$s/ggid_node_exporter"' "的 GID=0" "组本身 GID=0 → 守卫 die"
+n_id_case "N-T32" t32 'printf "0\n" > "$s/groups_node_exporter"' "存在附加组" "附加组 0 → 守卫 die"
+n_id_case "N-T33" t33 'printf "999 27\n" > "$s/groups_node_exporter"' "附加组必须为空" "附加组 27（非 0）→ 守卫 die（D-17）"
+n_id_case "N-T35" t35 ': > "$s/fail_id_G"' "id -G 失败" "id -G 失败 → 守卫 die，不把空输出当「无附加组」"
+n_id_case "N-T36" t36 'printf "999 998\n" > "$s/groups_node_exporter"' "附加组必须为空" "附加组 docker(998) → 守卫 die"
+n_id_case "N-T37" t37 'printf "999 998 27\n" > "$s/groups_node_exporter"' "附加组必须为空" "多附加组（adm/sudo 等）→ 守卫 die"
+
+# ---------- N-T38 / N-T39 / N-T40：安装回滚面（F-4）----------
+n_rb_case() {   # <编号> <标签> <注入> <说明>
+    local id="$1" tag="$2" inject="$3" desc="$4"
+    local r s
+    r="$(n_root "$tag")"; s="$(n_state "$tag")"; n_over "$s" "$r"
+    eval "$inject"
+    n_run "$r" "$s" '' install node_exporter --root "$r" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
+    if [[ $N_RC -ne 0 ]] && [[ ! -d "$r/textfile" ]] && n_has "已回滚到安装前状态"; then
+        pass "$id $desc → 安装失败且回滚后 textfile 目录不存在（F-4 只 rmdir 空目录）"
+    else
+        fail "$id 不符（rc=$N_RC，textfile 存在=$([[ -d "$r/textfile" ]] && echo 是 || echo 否)）：$(n_tail)"
+    fi
+}
+n_rb_case "N-T38" t38 'printf "%s\n" "$r/textfile" > "$s/fail_chmod_paths"' "textfile chmod 失败"
+n_rb_case "N-T39" t39 'printf "%s\n" "$r/textfile" > "$s/fail_chown_paths"' "textfile chown 失败"
+n_rb_case "N-T40" t40 'n_ov_set "$s" mode_overrides "$r/textfile" 700' "创建后复核失败（mode=700）"
+
+# ---------- N-T42：LISTEN_ADDR 非回环 → load_module 拒绝（D-16 不变量）----------
+cp -- "$NODE_DIR/module.conf" "$WORK/n42-module.conf.bak"
+sed -i 's/^LISTEN_ADDR="127.0.0.1".*$/LISTEN_ADDR="0.0.0.0"/' "$NODE_DIR/module.conf"
+R42="$(n_root t42)"; S42="$(n_state t42)"
+n_run "$R42" "$S42" '' verify node_exporter --root "$R42"
+n42_rc=$N_RC; n42_out="$N_OUT"
+cp -- "$WORK/n42-module.conf.bak" "$NODE_DIR/module.conf"
+if [[ $n42_rc -ne 0 && "$n42_out" == *"仅允许监听 127.0.0.1"* ]]; then
+    pass "N-T42 module.conf 把 LISTEN_ADDR 改成 0.0.0.0 → load_module die（D-16 不变量锁定）"
+else
+    fail "N-T42 不符（rc=$n42_rc）：$(printf '%s' "$n42_out" | tail -3 | tr '\n' ' ')"
+fi
+if ! cmp -s "$WORK/n42-module.conf.bak" "$NODE_DIR/module.conf"; then
+    fail "N-T42 夹具还原失败：module.conf 与备份不一致"
 fi
 
 finish_case "03-exporter-framework"
