@@ -436,7 +436,7 @@ _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失�
         if [[ -n "$foreign" ]]; then
             printf '[失败] 资源仍被其他模块引用，零删除：%s；引用=%s\n' "$res_id" "$foreign" >&2
             return 4
-        }
+        fi
         case "$type" in
             dir)
                 ident="${_L_IDENT[$ledger_i]}"
