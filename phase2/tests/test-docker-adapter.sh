@@ -609,4 +609,95 @@ expect_rc 2 "D-34 docker ps 输出混入无制表符的诊断行 → 2（判不�
     compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
 rm -f -- "$STUB_STATE/ps_noise"
 
+echo "== D-35 compose 版本行前面有 WARNING（审计 B37-05）=="
+docker_stub_reset
+printf '%s\n%s\n' \
+    "WARNING: Error loading config file: /root/.docker/config.json: permission denied" \
+    "Docker Compose version v2.24.0" > "$STUB_STATE/compose_version"
+expect_rc 0 "D-35 版本行前面排着 WARNING → 仍判 v2（0），不误拒" compose_version_ok
+printf '%s\n%s\n' "Docker Compose version v2.24.0" "WARNING: something" > "$STUB_STATE/compose_version"
+expect_rc 0 "D-35 版本行后面跟着 WARNING → 0" compose_version_ok
+printf '%s\n%s\n' "WARNING: x" "docker-compose version 1.29.2, build unknown" > "$STUB_STATE/compose_version"
+expect_rc 1 "D-35 WARNING 之后是 v1 → 1（硬门槛不打折）" compose_version_ok
+printf '%s\n' "WARNING: only noise, no version line" > "$STUB_STATE/compose_version"
+expect_rc 1 "D-35 只有 WARNING、找不到版本行 → 1（不猜）" compose_version_ok
+docker_stub_reset
+
+echo "== D-36 镜像 ref 允许 registry 端口（审计 B37-04）=="
+REG_REF="registry.example.com:5000/team/image@sha256:$(docker_stub_hex 'digest:reg')"
+REG_DIG="${REG_REF#*@}"
+docker_stub_reset
+docker_stub_add_image "$REG_REF" "sha256:$(docker_stub_hex 'id:reg')" "$REG_DIG"
+expect_out 0 "D-36 带端口的 registry ref 能解析到本地镜像（不再被形状判死）" _docker_probe image "$REG_REF"
+expect_rc 0 "D-36 带端口的 registry ref 可 ensure（digest 相同）" docker_res_ensure_image "$REG_REF" "$REG_DIG"
+expect_call "pull" no "D-36 本地已有该 digest 时零拉取"
+BAD_REF="registry.example.com/te:am/image@sha256:$(docker_stub_hex 'digest:bad')"
+expect_rc 1 "D-36 冒号出现在路径段（非 host 段）→ 1，仍按畸形 ref 拒" \
+    docker_res_ensure_image "$BAD_REF" "${BAD_REF#*@}"
+
+echo "== D-37 缺标签时空列不左移（审计 B37-08）=="
+docker_stub_reset
+stack_ct_ok "" "$GEN" "$ROOT_HASH"
+expect_out 0 "D-37 归属视图可读出" _compose_project_labels_tsv
+ROW1="$(printf '%s\n' "$LAST_OUT" | head -n 1)"
+_compose_fields "$ROW1"
+assert_eq "7" "$COMPOSE_NF" "D-37 owner 缺失时仍是 7 列（tab 没有被合并）"
+assert_eq "" "${COMPOSE_FIELDS[4]}" "D-37 第 5 列（owner）是空串，没有被 generation 顶上来"
+assert_eq "$GEN" "${COMPOSE_FIELDS[5]}" "D-37 第 6 列仍是 generation"
+assert_eq "$ROOT_HASH" "${COMPOSE_FIELDS[6]}" "D-37 第 7 列仍是 root（没有左移）"
+expect_rc 1 "D-37 结论不变（缺 owner → 1），但依据的是对的那一列" \
+    compose_probe_project "$COMPOSE_PROJECT" "$IDENT" "-"
+docker_stub_reset
+printf '%s\n%s\n' \
+    '{"Health":"","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    '{"Health":"","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_out 0 "D-37 无健康检查（Health 空）的行可解析" compose_ps
+PS_ROW="$(printf '%s\n' "$LAST_OUT" | head -n 1)"
+_compose_fields "$PS_ROW"
+assert_eq "4" "$COMPOSE_NF" "D-37 health 为空时最后一列仍是空串（生命周期视图列不左移）"
+assert_eq "" "${COMPOSE_FIELDS[3]}" "D-37 第 4 列（health）为空，没有被 ID 顶上来"
+
+echo "== D-38 数组形态 JSON 的拆分边界（审计 B37-07）=="
+CID_A="$(docker_stub_hex 'cid:ja')"
+CID_B="$(docker_stub_hex 'cid:jb')"
+docker_stub_reset
+printf '%s\n' "{\"Command\":\"echo }\",\"Health\":\"healthy\",\"ID\":\"$CID_A\",\"Name\":\"p2-prometheus\",\"Service\":\"prometheus\",\"State\":\"running\"}" \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-38 字符串里带 } 的完整对象照常解析（不因数字符误判成坏行）" compose_ps
+printf '%s\n' "[{\"Command\":\"a},{b\",\"Health\":\"healthy\",\"ID\":\"$CID_A\",\"Name\":\"p2-prometheus\",\"Service\":\"prometheus\",\"State\":\"running\"},{\"Command\":\"c\",\"Health\":\"healthy\",\"ID\":\"$CID_B\",\"Name\":\"p2-grafana\",\"Service\":\"grafana\",\"State\":\"running\"}]" \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-38 按 },{ 拆分切进了字符串内部（有字符串被截断）→ 2，不把半截图当容器" compose_ps
+
+echo "== D-39 身份解析不受 CWD 文件名影响（审计 B37-01/02）=="
+GLOBDIR="$WORK/globdir"
+mkdir -p "$GLOBDIR"
+: > "$GLOBDIR/owner=evil"
+: > "$GLOBDIR/prometheus"
+GLOB_RC=0
+( cd "$GLOBDIR" && _compose_ident_fields "project=$COMPOSE_PROJECT;owner=*;generation=$GEN;root=$ROOT_HASH;services=$STACK_SERVICES" >/dev/null 2>&1 ) || GLOB_RC=$?
+assert_eq "2" "$GLOB_RC" "D-39 摘要里的 * 不会被展开成 owner=evil（形状不合 → 2）"
+GLOB_RC=0
+( cd "$GLOBDIR" && _compose_services_ok "prometheus" "*" >/dev/null 2>&1 ) || GLOB_RC=$?
+assert_eq "1" "$GLOB_RC" "D-39 服务清单里的 * 不会命中 CWD 里的同名文件（判 1，不判相等）"
+GLOB_RC=0
+( cd "$GLOBDIR" && _compose_services_ok "prometheus grafana" "grafana,prometheus" >/dev/null 2>&1 ) || GLOB_RC=$?
+assert_eq "0" "$GLOB_RC" "D-39 顺序不同的同一集合仍判相等（0）"
+
+echo "== D-40 镜像身份 = 内容 digest（审计 B37-03 的契约）=="
+REF3="prom/prometheus@sha256:$(docker_stub_hex 'digest:prom')"
+DIG3="${REF3#*@}"
+docker_stub_reset
+docker_stub_add_image "$REF3" "sha256:$(docker_stub_hex 'id:prom')" \
+    "mirror.example.com:5000/prom/prometheus@$DIG3"
+expect_rc 0 "D-40 同 digest、不同仓库的 RepoDigest 视为同一份内容（内容寻址契约）" \
+    docker_res_ensure_image "$REF3" "$DIG3"
+expect_call "pull" no "D-40 命中内容身份即零拉取"
+docker_stub_reset
+docker_stub_add_image "$REF3" "sha256:$(docker_stub_hex 'id:prom')" \
+    "prom/prometheus@sha256:$(docker_stub_hex 'digest:other')"
+printf '%s\n' "$DIG3" > "$STUB_STATE/pull_digest"
+expect_rc 0 "D-40 仓库相同、digest 不同 → 必须重拉后 0（§4.4）" docker_res_ensure_image "$REF3" "$DIG3"
+expect_call "pull" yes "D-40 digest 不同时确实重拉，不沿用同名镜像"
+
 finish_case "docker-adapter"

@@ -98,6 +98,18 @@ fmt_arg() {
     done
     return 1
 }
+# 按制表符切分并**保留空字段**（真实 `docker ps --format` 在标签缺失时输出空字符串，
+# 用 `IFS=$'\t' read` 会把连续 tab 合并、让后面的列整排左移 —— 夹具自己不能犯这个错，
+# 否则"空标签"用例测的是夹具的 bug 而不是被测代码的）
+split_tabs() {
+    local rest="${1:-}"
+    TFIELDS=()
+    while [[ "$rest" == *$'\t'* ]]; do
+        TFIELDS+=("${rest%%$'\t'*}")
+        rest="${rest#*$'\t'}"
+    done
+    TFIELDS+=("$rest")
+}
 hexid() {
     # 纯 bash 派生 64 位 hex（不 fork）：桩每次调用都要算 ID，子进程会成为计时噪音
     local seed="${1:-x}" out="" i c h=2166136261
@@ -259,7 +271,12 @@ case "$cmd1" in
     # 往 stdout 打一行诊断文本（模拟 docker 把 WARNING 混进标准输出）：探测必须判"无法判定"
     [[ -f "$state/ps_noise" ]] && echo "WARNING: Error loading config file: /root/.docker/config.json"
     # 每行：cid\tname\tstate\tsvc\tproject\towner\tgen\troot\thealth
-    while IFS=$'\t' read -r cid cname cstate csvc cproj cowner cgen croot chealth; do
+    while IFS= read -r ctline; do
+        [[ -n "${ctline//[[:space:]]/}" ]] || continue
+        split_tabs "$ctline"
+        cid="${TFIELDS[0]}" cname="${TFIELDS[1]}" cstate="${TFIELDS[2]}" csvc="${TFIELDS[3]}"
+        cproj="${TFIELDS[4]}" cowner="${TFIELDS[5]}" cgen="${TFIELDS[6]}"
+        croot="${TFIELDS[7]}" chealth="${TFIELDS[8]}"
         [[ -n "$cid" ]] || continue
         [[ -n "$want" && "$cproj" != "$want" ]] && continue
         if [[ -z "$fmt" ]]; then

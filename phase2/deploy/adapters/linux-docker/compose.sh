@@ -84,19 +84,28 @@ _compose_run() {
 # ---------------------------------------------------------------------------
 
 # 0 命令存在且版本合规 / 1 否（`compose_ok` 不探 daemon：daemon 由每次实际调用暴露）
+# 审计 `B37-05`：不再只看合并输出的**首行**——`WARNING: ...` 排在版本行前面时，首行匹配
+# 必然失败，合法的 v2 会被误判成 `compose-v1-rejected`。改为"逐行找第一个吻合行"，
+# 找不到才拒，拒的时候把最后一行非空文本放进诊断（便于区分 v1 与其它错误）。
 compose_version_ok() {
-    local rc=0 out=""
+    local rc=0 out="" line="" last="" hit=0
     _compose_avail || { printf 'compose-v1-rejected：缺少 docker 命令\n' >&2; return 1; }
     _compose_capture docker compose version || rc=$?
-    out="${COMPOSE_LAST_OUT%%$'\n'*}"
+    out="$COMPOSE_LAST_OUT"
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        last="$line"
+        if [[ "$line" =~ $COMPOSE_MIN_RE ]]; then hit=1; break; fi
+    done <<< "$out"
     if (( rc != 0 )); then
-        printf 'compose-v1-rejected：docker compose version 执行失败（rc=%s）：%s\n' "$rc" "$out" >&2
+        printf 'compose-v1-rejected：docker compose version 执行失败（rc=%s）：%s\n' "$rc" "$last" >&2
         return 1
     fi
-    if [[ ! "$out" =~ $COMPOSE_MIN_RE ]]; then
-        printf 'compose-v1-rejected：版本输出不合门槛（需 ^Docker Compose version v2\\.）：%s\n' "$out" >&2
+    (( hit == 1 )) || {
+        printf 'compose-v1-rejected：版本输出不合门槛（需 ^Docker Compose version v2\\.）：%s\n' "$last" >&2
         return 1
-    fi
+    }
     return 0
 }
 
@@ -146,6 +155,37 @@ COMPOSE_STATE_RE='^(running|exited|created|restarting|paused|dead|removing)$'
 COMPOSE_HEALTH_RE='^(healthy|unhealthy|starting|health: starting|)$'
 COMPOSE_NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 COMPOSE_ID_RE='^[0-9a-f]{12,64}$'
+# 标签值形状（无空白：`<no value>`/诊断文本一律落空 → 由调用方判"缺标签"）
+COMPOSE_LABEL_RE='^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$'
+
+# 按制表符切分并**保留空字段**（审计 `B37-08`：`IFS=$'\t' read` 里 tab 属 IFS 空白类，
+# 连续 tab 会被合并、空字段直接消失；`{{.Label}}` 缺失时整行左移，owner 空值会顶到
+# root 的位置，判据从此看错列）。这里用参数展开自己切，空字段原样保留。
+# 输出：COMPOSE_FIELDS[]（下标 0 起）+ COMPOSE_NF（列数）
+_compose_fields() { # <line>
+    local rest="${1:-}"
+    COMPOSE_FIELDS=()
+    while [[ "$rest" == *$'\t'* ]]; do
+        COMPOSE_FIELDS+=("${rest%%$'\t'*}")
+        rest="${rest#*$'\t'}"
+    done
+    COMPOSE_FIELDS+=("$rest")
+    COMPOSE_NF="${#COMPOSE_FIELDS[@]}"
+}
+
+# 一行里的花括号是否平衡（数组形态按 `},{` 拆分时，字符串内容里的 `},{` 会把对象切开；
+# 切开后每半段必有一个字符串被截断 → 判"不可判定"，而不是把半截图当成一个容器）
+# 审计 `B37-07`：先剥掉全部 JSON 字符串再数括号。字符串里的 `}`（如 `"Command":"echo }"`）
+# 不是结构，直接数字符会把它误判成坏行；剥完还剩引号，才是"有个字符串被切断了"。
+_compose_braces_balanced() { # <line>
+    local s="${1:-}" t=""
+    local nopen=0 nclose=0
+    while [[ "$s" =~ \"[^\"]*\" ]]; do s="${s/"${BASH_REMATCH[0]}"/}"; done
+    [[ "$s" != *'"'* ]] || return 1
+    t="${s//\{/}"; nopen=$(( ${#s} - ${#t} ))
+    t="${s//\}/}"; nclose=$(( ${#s} - ${#t} ))
+    (( nopen == nclose && nopen > 0 ))
+}
 
 # 从一行 JSON 里取字符串字段值（compose ps 的 JSON 是扁平的，值为字符串）
 _compose_json_str() {
@@ -171,8 +211,15 @@ _compose_ps_tsv() {
     raw="${raw//\},\{/$'}\n{'}"
     while IFS= read -r line; do
         [[ -n "${line//[[:space:]]/}" ]] || continue
+        # 审计 `B37-06`：stderr 合并进来后 `WARNING: ...` 也在这里。**只有以 `{` 开头的行**
+        # 才是 JSON 对象，其余一律跳过——把它当"解析失败"会让一个正常项目因为一句告警
+        # 判成 UNREACHABLE，而把它当对象又会让"判不了"变成"外来"。
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ "$line" == '{'* ]] || continue
         # 转义引号 = 这一行里有需要转义的字符串内容，扁平正则无法安全定位字段边界
         [[ "$line" == *'\"'* ]] && return 2
+        # 审计 `B37-07`：括号不平衡说明这一行不是完整的对象（多为 `},{` 切在了字符串内部）
+        _compose_braces_balanced "$line" || return 2
         emit=$((emit + 1))
         svc="$(_compose_json_str "$line" Service || true)"
         name="$(_compose_json_str "$line" Name || true)"
@@ -194,12 +241,16 @@ _compose_ps_tsv() {
 
 # 0 + 每行 `<Service>\t<Name>\t<State>\t<Health>` / 1 无容器 / 2 无法判定
 compose_ps() {
-    local rc=0 lines="" svc name state health cid
+    local rc=0 lines="" line=""
     lines="$(_compose_ps_tsv)" || rc=$?
     (( rc == 0 )) || return "$rc"
-    while IFS=$'\t' read -r svc name state health cid; do
-        [[ -n "$svc" || -n "$name" ]] || continue
-        printf '%s\t%s\t%s\t%s\n' "$svc" "$name" "$state" "$health"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        _compose_fields "$line"
+        (( COMPOSE_NF == 5 )) || return 2      # 列数不对 = 格式变了，判"无法判定"
+        [[ -n "${COMPOSE_FIELDS[0]}${COMPOSE_FIELDS[1]}" ]] || continue
+        printf '%s\t%s\t%s\t%s\n' "${COMPOSE_FIELDS[0]}" "${COMPOSE_FIELDS[1]}" \
+            "${COMPOSE_FIELDS[2]}" "${COMPOSE_FIELDS[3]}"
     done <<< "$lines"
     return 0
 }
@@ -224,12 +275,22 @@ _compose_project_labels_tsv() {
     while IFS= read -r line; do
         line="${line%$'\r'}"
         [[ -n "${line//[[:space:]]/}" ]] || continue
-        # 自审（S-37 ②）：每行第一列必须是容器 ID。没有这一条时，daemon 打到 stdout 的
-        # 诊断行会被当成"一个服务名为空的容器"，把"判不了"（2）错判成"外来"（1）——
+        # 自审（S-37 ②）：每行必须是 7 列且首列是容器 ID。没有这一条时，daemon 打到 stdout
+        # 的诊断行会被当成"一个服务名为空的容器"，把"判不了"（2）错判成"外来"（1）——
         # 两者都转人工，但把噪音说成"他方资源"会误导处置方向。
-        cid="${line%%$'\t'*}"
-        [[ "$cid" == "$line" ]] && return 2      # 没有制表符 = 不是本模板的输出
+        # 审计 `B37-08`：列数用保留空字段的切分来数，`IFS=$'\t' read` 会把连续 tab 合并，
+        # 缺标签行的列数看起来"正常"但内容已经左移。
+        _compose_fields "$line"
+        (( COMPOSE_NF == 7 )) || return 2
+        cid="${COMPOSE_FIELDS[0]}"
         [[ "$cid" =~ $COMPOSE_ID_RE ]] || return 2
+        # 逐列形状自证（空值合法：表示该标签不存在，由 `compose_probe_project` 判 FOREIGN）
+        [[ -z "${COMPOSE_FIELDS[1]}" || "${COMPOSE_FIELDS[1]}" =~ $COMPOSE_NAME_RE ]] || return 2
+        [[ -z "${COMPOSE_FIELDS[2]}" || "${COMPOSE_FIELDS[2]}" =~ $COMPOSE_STATE_RE ]] || return 2
+        [[ -z "${COMPOSE_FIELDS[3]}" || "${COMPOSE_FIELDS[3]}" =~ $COMPOSE_NAME_RE ]] || return 2
+        [[ -z "${COMPOSE_FIELDS[4]}" || "${COMPOSE_FIELDS[4]}" =~ $COMPOSE_LABEL_RE ]] || return 2
+        [[ -z "${COMPOSE_FIELDS[5]}" || "${COMPOSE_FIELDS[5]}" =~ $COMPOSE_LABEL_RE ]] || return 2
+        [[ -z "${COMPOSE_FIELDS[6]}" || "${COMPOSE_FIELDS[6]}" =~ $COMPOSE_LABEL_RE ]] || return 2
         printf '%s\n' "$line"
     done <<< "$out"
     return 0
@@ -237,12 +298,15 @@ _compose_project_labels_tsv() {
 
 # 0 + 本项目全部容器 `<id> <name> <state> <service>`（空格分隔）/ 1 明确为空 / 2 无法判定
 compose_containers_by_project() {
-    local rc=0 lines="" cid name state svc owner gen root
+    local rc=0 lines="" line=""
     lines="$(_compose_project_labels_tsv)" || rc=$?
     (( rc == 0 )) || return "$rc"
-    while IFS=$'\t' read -r cid name state svc owner gen root; do
-        [[ -n "$cid" ]] || continue
-        printf '%s %s %s %s\n' "$cid" "$name" "$state" "$svc"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        _compose_fields "$line"
+        (( COMPOSE_NF == 7 )) || return 2
+        printf '%s %s %s %s\n' "${COMPOSE_FIELDS[0]}" "${COMPOSE_FIELDS[1]}" \
+            "${COMPOSE_FIELDS[2]}" "${COMPOSE_FIELDS[3]}"
     done <<< "$lines"
     return 0
 }
@@ -268,13 +332,19 @@ compose_stable_identity() { # <project> <owner> <generation> <root> [services...
 }
 
 # 解析摘要：0 + 5 行（project/owner/generation/root/services）；2 摘要不可信（缺字段、
-# 未知字段、重复键、空值）。**格式坏 ≠ 外来资源**：格式坏只能判"无法判定"。
+# 未知字段、重复键、空值、字段形状不合）。**格式坏 ≠ 外来资源**：格式坏只能判"无法判定"。
+#
+# 审计 `B37-01`：原来用 `local IFS=';'` + `for part in $ident`。未引用的展开在分词之后
+# **还会做 pathname expansion** —— 账本被篡改成 `owner=*` 时，当前工作目录里的文件名会
+# 变成身份字段（`owner=evil`，于是 owner 判成 evil）。这里改用 `read -r -a`：只按 IFS 切分，
+# 不做通配展开；再逐字段核对形状，宁可判"判不了"也不让环境参与身份判定。
 _compose_ident_fields() {
     local ident="${1:-}" part="" k="" v="" p="" o="" g="" r="" s="" n=0
     local -A seen=()
+    local -a parts=()
     [[ -n "$ident" && "$ident" != "-" ]] || return 2
-    local IFS=';'
-    for part in $ident; do
+    IFS=';' read -r -a parts <<< "$ident"
+    for part in "${parts[@]}"; do
         [[ "$part" == *=* ]] || return 2
         k="${part%%=*}"
         v="${part#*=}"
@@ -292,24 +362,44 @@ _compose_ident_fields() {
         n=$(( n + 1 ))
     done
     (( n == 5 )) || return 2
+    # 形状自证：与 `compose_stable_identity` 生成时用的字符集保持一致。
+    # 不合形状的摘要说明账本内容被改坏，任何"比对失败"都不代表资源是外来的。
+    [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || return 2
+    [[ "$o" =~ $COMPOSE_LABEL_RE ]] || return 2
+    [[ "$g" =~ $COMPOSE_LABEL_RE ]] || return 2
+    [[ "$r" =~ $COMPOSE_LABEL_RE ]] || return 2
+    [[ "$s" =~ ^[A-Za-z0-9][A-Za-z0-9._,.-]*$ ]] || return 2
     printf '%s\n%s\n%s\n%s\n%s\n' "$p" "$o" "$g" "$r" "$s"
     return 0
 }
 
 # 服务集合是否相等（顺序无关）：<空格分隔> <逗号分隔>
-_compose_services_ok() {
-    local a="${1:-}" b="${2//,/ }" w="" n=0 m=0
-    [[ -n "${a// /}" && -n "${b// /}" ]] || return 1
-    for w in $a; do n=$(( n + 1 )); [[ " $b " == *" $w "* ]] || return 1; done
-    for w in $b; do m=$(( m + 1 )); [[ " $a " == *" $w "* ]] || return 1; done
-    (( n == m ))
+# 审计 `B37-02`：原来两边都用未引用的 `for w in $a` 展开 —— 服务名里出现 `*`（账本被改坏、
+# 或调用方传进通配符）时会命中当前目录的文件名。改为数组 + 逐项相等比较，与 CWD 无关。
+_compose_svc_in() { # <值> <候选...>
+    local w="${1:-}" x=""
+    shift
+    for x in "$@"; do [[ "$x" == "$w" ]] && return 0; done
+    return 1
+}
+
+_compose_services_ok() { # <空格分隔> <逗号分隔>
+    local a="${1:-}" b="${2:-}" w=""
+    local -a la=() lb=()
+    [[ -n "${a//[[:space:]]/}" && -n "${b//[[:space:],]/}" ]] || return 1
+    IFS=' ' read -r -a la <<< "${a//,/ }"
+    IFS=',' read -r -a lb <<< "$b"
+    (( ${#la[@]} > 0 && ${#la[@]} == ${#lb[@]} )) || return 1
+    for w in "${la[@]}"; do _compose_svc_in "$w" "${lb[@]}" || return 1; done
+    for w in "${lb[@]}"; do _compose_svc_in "$w" "${la[@]}" || return 1; done
+    return 0
 }
 
 # 0 全部服务 healthy / 1 超时或参数不合法（并在 stderr 输出各服务最后一态）
 # 数量契约（审计 B-R7）：容器数必须**恰好**等于 <n> 且逐一 healthy。
 # 只比 `healthy >= n` 会让"多跑了一个容器"被当成正常（多余容器恰恰是半套/残留的信号）。
 compose_wait_healthy() { # <n> <timeout_seconds>
-    local n="${1:-}" tmo="${2:-}" last_rc=0 lines="" healthy=0 cnt=0 svc name state health cid
+    local n="${1:-}" tmo="${2:-}" last_rc=0 lines="" healthy=0 cnt=0 row=""
     local deadline=0
     if [[ ! "$n" =~ ^[0-9]+$ ]] || (( n < 1 )); then
         printf 'compose_wait_healthy：服务数必须是正整数：%s\n' "$n" >&2
@@ -325,9 +415,15 @@ compose_wait_healthy() { # <n> <timeout_seconds>
         cnt=0
         if lines="$(_compose_ps_tsv)"; then
             last_rc=0
-            while IFS=$'\t' read -r svc name state health cid; do
+            # 审计 `B37-08`：`IFS=$'\t' read` 会把连续 tab 当空白合并，health 为空（无健康检查
+            # 的服务）时列会左移。这里统一用 `_compose_fields` 保空字段切分，列数不对判"没看好"。
+            while IFS= read -r row; do
+                [[ -n "$row" ]] || continue
+                _compose_fields "$row"
+                (( COMPOSE_NF == 5 )) || break
                 cnt=$(( cnt + 1 ))
-                [[ "$state" == "running" && "$health" == "healthy" ]] && healthy=$(( healthy + 1 ))
+                [[ "${COMPOSE_FIELDS[2]}" == "running" && "${COMPOSE_FIELDS[3]}" == "healthy" ]] \
+                    && healthy=$(( healthy + 1 ))
             done <<< "$lines"
             (( cnt == n && healthy == n )) && return 0
         else
@@ -339,8 +435,12 @@ compose_wait_healthy() { # <n> <timeout_seconds>
     printf 'compose_wait_healthy：%ss 内未达成 %s 个 healthy（最后观测 容器=%s healthy=%s）\n' \
         "$tmo" "$n" "$cnt" "$healthy" >&2
     if [[ -n "$lines" ]]; then
-        while IFS=$'\t' read -r svc name state health cid; do
-            printf '  服务=%s 容器=%s 状态=%s 健康=%s\n' "${svc:-?}" "${name:-?}" "${state:-?}" "${health:-?}" >&2
+        while IFS= read -r row; do
+            [[ -n "$row" ]] || continue
+            _compose_fields "$row"
+            (( COMPOSE_NF == 5 )) || continue
+            printf '  服务=%s 容器=%s 状态=%s 健康=%s\n' "${COMPOSE_FIELDS[0]:-?}" \
+                "${COMPOSE_FIELDS[1]:-?}" "${COMPOSE_FIELDS[2]:-?}" "${COMPOSE_FIELDS[3]:-?}" >&2
         done <<< "$lines"
     else
         printf '  观测失败：compose ps 不可用（rc=%s）\n' "$last_rc" >&2
@@ -378,10 +478,11 @@ compose_wait_healthy() { # <n> <timeout_seconds>
 # ---------------------------------------------------------------------------
 compose_probe_project() { # <project_name> <identity> <session>
     local name="${1:-}" ident="${2:--}" sess="${3:--}" rc=0
-    local svc_list="${STACK_SERVICES:-}" rows="" seen=" " want=""
+    local svc_list="${STACK_SERVICES:-}" rows="" row="" seen=" " want=""
     local cid="" c_name="" c_state="" c_svc="" c_owner="" c_gen="" c_root=""
     local want_p="" want_o="" want_g="" want_r="" want_svcs="" fields=""
     local cnt=0 expect_cnt=0
+    local -a svcs=()
     : "$sess"                    # 见上方说明：契约上 compose-project 无 session 判据
     compose_project_ok || return 2
     _compose_avail || return 2
@@ -399,13 +500,27 @@ compose_probe_project() { # <project_name> <identity> <session>
     # 要防的"另一个代际共用同一项目名"。
     [[ "$want_g" == "phase2" ]] || return 1
     _compose_services_ok "$svc_list" "$want_svcs" || return 1
+    # 审计 `B37-02`：服务清单改用数组遍历（原 `for want in $svc_list` 会被通配展开）
+    IFS=' ' read -r -a svcs <<< "$svc_list"
     rows="$(_compose_project_labels_tsv)" || rc=$?
     (( rc == 0 )) || return 2      # 无容器 / 探测失败：都归 UNREACHABLE（A-12）
-    while IFS=$'\t' read -r cid c_name c_state c_svc c_owner c_gen c_root; do
+    # 审计 `B37-08`：归属视图的列为空（缺标签）时，`IFS=$'\t' read` 会把后面的列左移，
+    # 于是 owner 空值被读成 generation。这里同样用保空字段的切分，列数必须正好 7 列。
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        _compose_fields "$row"
+        (( COMPOSE_NF == 7 )) || return 2
+        cid="${COMPOSE_FIELDS[0]}"
+        c_name="${COMPOSE_FIELDS[1]}"
+        c_state="${COMPOSE_FIELDS[2]}"
+        c_svc="${COMPOSE_FIELDS[3]}"
+        c_owner="${COMPOSE_FIELDS[4]}"
+        c_gen="${COMPOSE_FIELDS[5]}"
+        c_root="${COMPOSE_FIELDS[6]}"
         [[ -n "$cid" ]] || continue
         cnt=$(( cnt + 1 ))
         [[ -n "$c_svc" && "$c_svc" != "<no value>" ]] || return 1     # 取不到服务标签 = 证明不了归属
-        [[ " $svc_list " == *" $c_svc "* ]] || return 1                # 外来服务混进本项目名
+        _compose_svc_in "$c_svc" "${svcs[@]}" || return 1              # 外来服务混进本项目名
         [[ "$seen" != *" $c_svc "* ]] || return 1                      # 同服务两个容器 = 被扩过/有残留
         seen="$seen$c_svc "
         [[ "$c_state" == "running" ]] || return 1                      # exited/restarting = 半套
@@ -416,7 +531,7 @@ compose_probe_project() { # <project_name> <identity> <session>
         [[ -n "$c_root" && "$c_root" != "<no value>" ]] || return 1
         [[ "$c_root" == "$want_r" ]] || return 1                        # 部署根哈希不符（另一套部署）
     done <<< "$rows"
-    for want in $svc_list; do
+    for want in "${svcs[@]}"; do
         expect_cnt=$(( expect_cnt + 1 ))
         [[ "$seen" == *" $want "* ]] || return 1          # 缺任一服务 = 半套，不可接管
     done

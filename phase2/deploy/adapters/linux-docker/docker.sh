@@ -22,6 +22,12 @@
 
 DOCKER_LAST_OUT=""          # `_docker_capture` 的输出（含 stderr 合并），仅供本文件内使用
 DOCKER_ABSENT_RE='No such (network|image|container|object)'
+# 镜像 ref 形状：`<registry-host>[:port]/<path>@sha256:<64hex>`
+#   审计 `B37-04`：原来只允许 `[A-Za-z0-9._/-]`，把带端口的私有仓库
+#   （`registry.example.com:5000/team/image@sha256:...`）当成非法输入整条拒掉。
+#   冒号只在**第一段**（registry host）合法，路径段不许带冒号——既覆盖端口，
+#   又不让 `repo:tag` 之后的路径段混进怪东西；首字符仍禁 `-`（参数注入面）。
+DOCKER_IMAGE_REF_RE='^[A-Za-z0-9][A-Za-z0-9._:-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*@sha256:[0-9a-f]{64}$'
 
 # 外部命令唯一出口：ledger_run_ext 缺失时返回 70（调用方一律当失败处理，不会误解成"不存在"）
 _docker_ext() {
@@ -55,7 +61,7 @@ _docker_probe() {
     [[ -n "$n" ]] || return 2
     case "$t" in
         network) [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || return 2 ;;
-        image)   [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]] || return 2 ;;
+        image)   [[ "$n" =~ $DOCKER_IMAGE_REF_RE ]] || return 2 ;;
         *) return 2 ;;
     esac
     _docker_avail || return 2
@@ -218,9 +224,17 @@ docker_res_remove_network() {
     return 0
 }
 
-# RepoDigests 里是否存在**精确等于** `<repo>@<want>` 的条目：读 DOCKER_LAST_OUT 的每一行
+# RepoDigests 里是否存在**digest 精确等于** `want` 的条目：读 DOCKER_LAST_OUT 的每一行
 # 审计 `B-R6`：原来用 `grep -Fq <want>` 做子串命中，"包含该 digest 的别的东西"也会算成功；
 # 这里改为逐行拆 `@` 后**整段相等**，并要求 repo 段形状合规（排除 `<none>` 之类的噪音行）。
+#
+# 身份契约（审计 `B37-03`，**已明确**）：镜像身份 = **内容 digest**，仓库名不参与比较。
+#   理由：`sha256:` 是内容寻址的哈希，digest 相等即内容逐字节相等；仓库名只是"在哪买的"，
+#   同一个 digest 从镜像站/私有仓库拉下来仍是同一份镜像。`ref` 的仓库段已由
+#   `docker_res_ensure_image` 用 `docker image inspect -- <ref>` 证明"本地能按这个 ref 解析到"，
+#   两条合起来就是"声明的 ref 能解析到、且内容就是声明的 digest"。
+#   若将来要求"必须是同一个仓库地址"（例如防同名镜像替换），必须同时改本函数、§4.4 与本条注释，
+#   不能让代码里悄悄多一条判据。
 _docker_repodigest_has() {
     local want="${1:-}" line="" repo="" d=""
     while IFS= read -r line; do
@@ -239,7 +253,7 @@ _docker_repodigest_has() {
 # digest 不符必须重拉，不得沿用同名镜像（§4.4）；本函数永不做删除
 docker_res_ensure_image() {
     local ref="${1:-}" want="${2:-}" rc=0 digs="" id="" ref_dig=""
-    [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]] || { printf 'docker_res_ensure_image：ref 必须带 @sha256:，收到：%s\n' "$ref" >&2; return 1; }
+    [[ "$ref" =~ $DOCKER_IMAGE_REF_RE ]] || { printf 'docker_res_ensure_image：ref 必须带 @sha256:，收到：%s\n' "$ref" >&2; return 1; }
     [[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf 'docker_res_ensure_image：期望 digest 形状不合规：%s\n' "$want" >&2; return 1; }
     # 两个身份参数必须互证（审计 `B-R6`）：`ref` 里写的 digest 与 `want` 不一致时，
     # "拉谁"和"验谁"就是两回事，任何一支单看都能过——直接拒，不猜调用方想用哪个。
