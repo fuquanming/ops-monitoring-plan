@@ -253,11 +253,11 @@ echo STATUS_READ_ONLY=PASS
 # foreign REF 检查必须使用本轮 ledger_load 的内存快照。
 # 模拟旧 helper 的“读取失败却返回 1”，执行层仍必须识别外部引用并零删除。
 ledger_ref_add net_monitor external_consumer || { ledger_unlock; exit 93; }
-ledger_foreign_refs() { printf '%s\\n' '[桩] 模拟 foreign refs 查询失败' >&2; return 1; }
+ledger_foreign_refs() { printf '%s\n' '[桩] 模拟 foreign refs 查询失败' >&2; return 1; }
 rx_teardown "$MODULE" test_module; foreign_gate_rc=$?
 docker_res_exists network monitoring; foreign_network_rc=$?
 [[ "$foreign_gate_rc" -eq 4 && "$foreign_network_rc" -eq 0 ]] || {
-    printf '%s\\n' "FOREIGN_REF_GATE=FAIL rc=$foreign_gate_rc network_rc=$foreign_network_rc"
+    printf '%s\n' "FOREIGN_REF_GATE=FAIL rc=$foreign_gate_rc network_rc=$foreign_network_rc"
     ledger_unlock
     exit 94
 }
@@ -265,15 +265,15 @@ echo FOREIGN_REF_FAIL_CLOSED=PASS
 unset -f ledger_foreign_refs
 ledger_ref_remove net_monitor external_consumer || { ledger_unlock; exit 95; }
 
-printf '%s\\n' '== C-RX-07：keep 镜像身份漂移与 manual 目录替换均零删除 =='
+printf '%s\n' '== C-RX-07：keep 镜像身份漂移与 manual 目录替换均零删除 =='
 image_file="$(find "$STUB_STATE/images" -type f -print -quit)"
 [[ -n "$image_file" && -f "$image_file" ]] || { ledger_unlock; exit 96; }
 cp -- "$image_file" "$P1_ROOT/keep-image-id"
-printf '%s\\n' 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' > "$image_file"
+printf '%s\n' 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' > "$image_file"
 rx_teardown "$MODULE" test_module; keep_gate_rc=$?
 docker_res_exists network monitoring; keep_network_rc=$?
 [[ "$keep_gate_rc" -eq 4 && "$keep_network_rc" -eq 0 ]] || {
-    printf '%s\\n' "KEEP_IDENTITY_GATE=FAIL rc=$keep_gate_rc network_rc=$keep_network_rc"
+    printf '%s\n' "KEEP_IDENTITY_GATE=FAIL rc=$keep_gate_rc network_rc=$keep_network_rc"
     ledger_unlock
     exit 97
 }
@@ -286,7 +286,7 @@ mkdir -m 755 "$P1_ROOT/data/manual" || { ledger_unlock; exit 97; }
 rx_teardown "$MODULE" test_module; manual_gate_rc=$?
 docker_res_exists network monitoring; manual_network_rc=$?
 [[ "$manual_gate_rc" -eq 4 && "$manual_network_rc" -eq 0 ]] || {
-    printf '%s\\n' "MANUAL_IDENTITY_GATE=FAIL rc=$manual_gate_rc network_rc=$manual_network_rc"
+    printf '%s\n' "MANUAL_IDENTITY_GATE=FAIL rc=$manual_gate_rc network_rc=$manual_network_rc"
     ledger_unlock
     exit 98
 }
