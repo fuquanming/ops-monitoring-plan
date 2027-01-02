@@ -164,6 +164,10 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
                 printf '[失败] Docker 网络 IPAM 参数非法：subnet=%s gateway=%s；检查 prod.env\n' "$DOCKER_NETWORK_SUBNET" "$DOCKER_GW_IP" >&2
                 return 5
             }
+            root_hash="$(_rx_root_hash)" || {
+                printf '[失败] 无法计算 P1_ROOT 身份摘要，拒绝创建网络\n' >&2
+                return 5
+            }
             rc=0; docker_res_exists network "$name" || rc=$?
             if (( rc == 0 )); then
                 printf '[失败] 同名 Docker 网络已存在但账本无记录，拒绝接管：%s\n' "$name" >&2
@@ -174,7 +178,12 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
             fi
             ;;
         docker-image)
-            [[ "$name" == *@sha256:* ]] || { printf '[失败] 镜像必须使用 digest 引用：%s\n' "$name" >&2; return 5; }
+            [[ "$name" =~ @sha256:[0-9a-f]{64}$ ]] || { printf '[失败] 镜像必须使用完整 64 位 digest 引用：%s\n' "$name" >&2; return 5; }
+            rc=0; docker_res_exists image "$name" || rc=$?
+            (( rc == 0 || rc == 1 )) || {
+                printf '[失败] 镜像 daemon 状态无法判定（rc=%s），拒绝创建事务：%s\n' "$rc" "$name" >&2
+                return 1
+            }
             ;;
     esac
 
@@ -197,7 +206,6 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
             ident="$(_rx_dir_identity "$name")" || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 无法读取新目录身份：%s\n' "$name" >&2; return 3; }
             ;;
         docker-network)
-            root_hash="$(_rx_root_hash)" || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 无法计算 P1_ROOT 身份摘要\n' >&2; return 3; }
             if ! docker_res_create_network "$name" "$DOCKER_NETWORK_SUBNET" "$DOCKER_GW_IP" \
                 "io.monitoring.owner=$module_id" "io.monitoring.res=$res_id" \
                 "io.monitoring.session=$session" "io.monitoring.generation=phase2" \
@@ -246,19 +254,23 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
 }
 
 _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；keep/manual 只保留。
-    local n res_id i type name delete ident session txn_id rc=0 absent_rc=0 remove_rc=0
+    local n res_id i type name owner refs delete ident session txn_id rc=0 absent_rc=0 remove_rc=0
     for ((n = ${#RX_APPLIED_IDS[@]} - 1; n >= 0; n--)); do
         res_id="${RX_APPLIED_IDS[$n]}"
         ledger_load || { rc=1; continue; }
         i="$(_ledger_find_res "$res_id")" || { rc=1; continue; }
-        type="${_L_TYPE[$i]}"; name="${_L_NAME[$i]}"; delete="${_L_DELETE[$i]}"
+        type="${_L_TYPE[$i]}"; name="${_L_NAME[$i]}"; owner="${_L_OWNER[$i]}"
+        refs="${_L_REFS[$i]}"; delete="${_L_DELETE[$i]}"
         ident="${_L_IDENT[$i]}"; session="${_L_SESSION[$i]}"
         if [[ "$delete" == keep || "$delete" == manual ]]; then
             printf '[保留] 回滚不删除策略=%s 的资源：%s\n' "$delete" "$res_id"
             continue
         fi
         txn_id="$(ledger_txn_begin uninstall "$res_id")" || { rc=1; continue; }
-        if ! ledger_set_state "$res_id" DELETING; then rc=1; continue; fi
+        if ! ledger_put "$res_id" "$type" "$name" "$owner" "$refs" DELETING "$delete" "$ident" "$session" "$txn_id"; then
+            rc=1
+            continue
+        fi
         case "$type" in
             dir)
                 if [[ "$(_rx_dir_identity "$name" 2>/dev/null)" != "$ident" ]]; then rc=1; continue; fi
