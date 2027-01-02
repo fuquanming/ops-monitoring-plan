@@ -265,6 +265,21 @@ echo FOREIGN_REF_FAIL_CLOSED=PASS
 unset -f ledger_foreign_refs
 ledger_ref_remove net_monitor external_consumer || { ledger_unlock; exit 95; }
 
+printf '== C-RX-07：keep 镜像身份漂移与 manual 目录替换均零删除 ==\\n'
+image_file="$(find "$STUB_STATE/images" -type f -print -quit)"
+[[ -n "$image_file" && -f "$image_file" ]] || { ledger_unlock; exit 96; }
+cp -- "$image_file" "$WORK/keep-image-id"
+printf 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n' > "$image_file"
+rx_teardown "$MODULE" test_module; keep_gate_rc=$?
+docker_res_exists network monitoring; keep_network_rc=$?
+[[ "$keep_gate_rc" -eq 4 && "$keep_network_rc" -eq 0 ]] || {
+    printf 'KEEP_IDENTITY_GATE=FAIL rc=%s network_rc=%s\\n' "$keep_gate_rc" "$keep_network_rc"
+    ledger_unlock
+    exit 97
+}
+echo KEEP_IDENTITY_FAIL_CLOSED=PASS
+cp -- "$WORK/keep-image-id" "$image_file" || { ledger_unlock; exit 98; }
+
 # DELETE=manual 只是不删除，不代表可以跳过目录身份核验。
 mv "$P1_ROOT/data/manual" "$P1_ROOT/data/manual-original" || { ledger_unlock; exit 96; }
 mkdir -m 755 "$P1_ROOT/data/manual" || { ledger_unlock; exit 97; }
@@ -310,6 +325,7 @@ TEARDOWN_SCRIPT
     if [[ "$teardown_rc" -eq 0 \
         && "$teardown_output" == *"STATUS_READ_ONLY=PASS"* \
         && "$teardown_output" == *"FOREIGN_REF_FAIL_CLOSED=PASS"* \
+        && "$teardown_output" == *"KEEP_IDENTITY_FAIL_CLOSED=PASS"* \
         && "$teardown_output" == *"MANUAL_IDENTITY_FAIL_CLOSED=PASS"* \
         && "$teardown_output" == *"IMAGE_KEEP_STATE=ACTIVE"* \
         && "$teardown_output" == *"MANUAL_DIR_STATE=ACTIVE"* \
