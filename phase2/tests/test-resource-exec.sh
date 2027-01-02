@@ -116,9 +116,10 @@ if ! install_docker_stubs "$WORK/bin"; then
 else
     export PATH="$WORK/bin:$PATH"
     APPLY_PROBE="$WORK/resource-apply-probe.sh"
+    mkdir -m 755 "$ROOT/data"
     cat > "$MODULE/resources.conf" <<'EOF'
-dir_base|dir|$P1_ROOT/compose|-|create|exact|-
-dir_manual|dir|$P1_ROOT/data|-|create|manual|dir_base
+dir_base|dir|$P1_ROOT/data/compose|-|create|exact|-
+dir_manual|dir|$P1_ROOT/data/manual|-|create|manual|dir_base
 net_monitor|docker-network|monitoring|-|create|exact|dir_base
 img_one|docker-image|registry.example/team/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|-|ensure|keep|net_monitor
 img_two|docker-image|registry.example/team/two@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|-|ensure|keep|img_one
