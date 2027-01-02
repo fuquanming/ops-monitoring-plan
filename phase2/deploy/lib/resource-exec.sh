@@ -371,6 +371,7 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
 rx_rollback() { # <module_id>：Compose/selfcheck 阶段失败时，由调用方回滚本进程 rx_apply 创建的资源。
     local module_id="${1:-}"
     [[ -n "$module_id" ]] || { printf '[失败] rx_rollback 缺少 module_id\n' >&2; return 1; }
+    if [[ "${P1_DRY_RUN:-0}" == 1 ]]; then printf '[计划] dry-run：跳过资源回滚，不写账本/不调用 Adapter\n'; return 0; fi
     _ledger_require_lock || { printf '[失败] rx_rollback 要求调用方先持有 ledger_lock\n' >&2; return 5; }
     [[ -z "$RX_APPLIED_MODULE" || "$RX_APPLIED_MODULE" == "$module_id" ]] || {
         printf '[失败] rx_rollback 模块与本轮应用记录不一致：%s != %s\n' "$module_id" "$RX_APPLIED_MODULE" >&2
@@ -510,6 +511,11 @@ _rx_teardown_one() { # <row> <module_id>：单资源 DELETING→删除→后探�
 rx_teardown() { # <module_dir> <module_id>：全表闸门通过后按逆 AFTER 拓扑卸载 exact 资源。
     local module_dir="${1:-}" module_id="${2:-}" n i row rc=0
     [[ -n "$module_dir" && -n "$module_id" ]] || { printf '[失败] rx_teardown 缺少 module_dir/module_id\n' >&2; return 1; }
+    if [[ "${P1_DRY_RUN:-0}" == 1 ]]; then
+        printf '[计划] dry-run：不取账本锁、不删除资源、不写账本/manifest\n'
+        rx_plan "$module_dir" "$module_id"
+        return $?
+    fi
     _ledger_require_lock || { printf '[失败] rx_teardown 要求调用方先持有 ledger_lock\n' >&2; return 5; }
     resources_load "$module_dir" "$module_id" || return $?
     _rx_plan_order || return $?
@@ -568,6 +574,7 @@ rx_status() { # <module_dir> <module_id>：只读比较声明/账本/实际资�
 rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败只记 manifest-pending，不回滚资源。
     local module_dir="${1:-}" module_id="${2:-}" row_i res_id type name extra action delete after ledger_i rc=0
     [[ -n "$module_dir" && -n "$module_id" ]] || { printf '[失败] rx_manifest_sync 缺少 module_dir/module_id\n' >&2; return 1; }
+    if [[ "${P1_DRY_RUN:-0}" == 1 ]]; then printf '[计划] dry-run：不写 manifest，不修改资源/账本\n'; return 0; fi
     _ledger_require_lock || { printf '[失败] rx_manifest_sync 要求调用方先持有 ledger_lock\n' >&2; return 5; }
     declare -F manifest_add >/dev/null 2>&1 || { printf '[失败] manifest_add 未加载；请先 source lib/manifest.sh\n' >&2; return 5; }
     resources_load "$module_dir" "$module_id" || return $?
