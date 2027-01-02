@@ -389,7 +389,7 @@ _res_scan_file() {
             # M3-3 Docker 声明复用下方 manifest_validate_record 的既有字段校验。
             docker-image|docker-network) ;;
             *)
-                _res_row_fail "$n" "TYPE" "$TYPE" "本阶段只解析 file|dir|symlink|systemd-unit|user|group" "$conf"
+                _res_row_fail "$n" "TYPE" "$TYPE" "本阶段只解析 file|dir|symlink|systemd-unit|user|group|docker-image|docker-network" "$conf"
                 rc=1
                 break
                 ;;
