@@ -115,6 +115,10 @@ if ! install_docker_stubs "$WORK/bin"; then
     fail "C-RX-05 无法安装 Docker 桩"
 else
     export PATH="$WORK/bin:$PATH"
+    IMG_ONE_REF="registry.example/team/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    IMG_ONE_KEY="$(docker_stub_key "$IMG_ONE_REF")"
+    printf '%s\n' "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" > "$STUB_STATE/images/$IMG_ONE_KEY"
+    printf '%s\n' "$IMG_ONE_REF" > "$STUB_STATE/repodigests/$IMG_ONE_KEY"
     APPLY_PROBE="$WORK/resource-apply-probe.sh"
     mkdir -m 755 "$ROOT/data"
     cat > "$MODULE/resources.conf" <<'EOF'
@@ -128,9 +132,10 @@ EOF
 #!/usr/bin/env bash
 set -uo pipefail
 DEPLOY="$1" ROOT="$2" MODULE="$3"
-export P1_ROOT="$ROOT" P1_DRY_RUN=0 P1_AUDIT_LOG="$ROOT/audit.log"
+export P1_ROOT="$ROOT" P1_DRY_RUN=0
 export DOCKER_NETWORK_SUBNET=172.31.240.0/24 DOCKER_GW_IP=172.31.240.1
 source "$DEPLOY/lib/paths.sh" || exit 90
+P1_AUDIT_LOG="$ROOT/audit.log"
 source "$DEPLOY/lib/lib.sh" || exit 91
 source "$DEPLOY/lib/allowlist.sh" || exit 92
 source "$DEPLOY/modules/exporter-framework/lib/manifest-validation.sh" || exit 93
