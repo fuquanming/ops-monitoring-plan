@@ -29,7 +29,8 @@ jobs:
           uname -a
           sudo install -d -o root -g root -m 755 /workspace
           CHECKOUT_COPY="/workspace/ops-monitoring-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          cp -a "$GITHUB_WORKSPACE" "$CHECKOUT_COPY"
+          sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 755 "$CHECKOUT_COPY"
+          cp -a "$GITHUB_WORKSPACE/." "$CHECKOUT_COPY/"
           cd "$CHECKOUT_COPY/phase2"
           WORKROOT="$CHECKOUT_COPY/phase2/tests/.tmp"
           export PHASE2_TEST_WORKROOT="$WORKROOT"
