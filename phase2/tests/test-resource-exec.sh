@@ -137,6 +137,7 @@ source "$DEPLOY/lib/resources.sh" || exit 94
 source "$DEPLOY/lib/ledger.sh" || exit 95
 source "$DEPLOY/adapters/linux-docker/docker.sh" || exit 96
 source "$DEPLOY/lib/resource-exec.sh" || exit 97
+mkdir -m 700 -p "$P1_STATE" || exit 79
 ledger_lock || exit 80
 rx_apply "$MODULE" test_module A || { rc=$?; ledger_unlock; exit "$rc"; }
 rx_apply "$MODULE" test_module B || { rc=$?; ledger_unlock; exit "$rc"; }
