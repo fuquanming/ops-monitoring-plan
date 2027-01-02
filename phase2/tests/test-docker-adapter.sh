@@ -836,5 +836,43 @@ printf '%s\n' '[{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":
     > "$STUB_STATE/compose_ps"
 expect_rc 0 "D-46 单对象数组（无嵌套）→ 0（收紧没伤到最简单形态）" compose_ps
 
+echo "== D-47 多层嵌套与空白分隔的容忍度（审计 S41-09 的测试缺口）=="
+docker_stub_reset
+printf '%s\n' '[{"Extra":{"deep":{"deeper":[{"leaf":1},{"leaf":2}]}},"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_out 0 "D-47 三层嵌套 + 多层数组 → 0（收紧没把正常嵌套判坏）" compose_ps
+assert_eq "1" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-47 多层嵌套仍只切出 1 个对象"
+printf '%s\n' $'[\n\t{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}\r\n\t,\t\r\n\t{"Health":"healthy","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"}\n]' \
+    > "$STUB_STATE/compose_ps"
+expect_out 0 "D-48 对象之间用 Tab/CRLF/换行分隔 → 0（不因空白形态判 2）" compose_ps
+assert_eq "2" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-48 空白分隔仍切出 2 个对象"
+printf '%s\n' $'[{"Health":"healthy",\r\n"ID":"abcdef123456",\r\n"Name":"p2-x",\r\n"Service":"prometheus",\r\n"State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_out 0 "D-48b 对象**内部**带 CRLF 折行 → 0（只折叠不判坏）" compose_ps
+assert_eq "prometheus" "$(printf '%s\n' "$LAST_OUT" | cut -f1)" "D-48b 折行没把列挤错位（服务名仍是 prometheus）"
+assert_eq "4" "$(printf '%s\n' "$LAST_OUT" | awk -F'\t' '{print NF}')" "D-48b 折行后仍是 4 列 TSV（compose_ps 只外露 Service/Name/State/Health）"
+assert_eq "5" "$(_compose_ps_tsv | awk -F'\t' '{print NF}')" "D-48b 内层 TSV 仍是 5 列（ID 列没被折行吃掉）"
+printf '%s\n' '[{"Command":"a[,]{},:{\"x\":1}","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-50 数组形态里出现转义引号 → 2（保守拒绝，字符串边界不可信）" compose_ps
+printf '%s\n' '[{"Command":"a[,]{}","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-49 字符串里塞满括号和逗号 → 0（字符串内不参与结构判断）" compose_ps
+printf '%s\n' '[{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"},{"Health":"healthy","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"} trailing]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-49b 已切出对象后才发现坏结构 → 2（部分输出不得当成完整列表）" compose_ps
+printf '%s\n' '[{"Extra":[{"a":[{"b":[}]}]},"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-53 深层嵌套里的括号类型错配 → 2（栈不只在第一层管用）" compose_ps
+docker_stub_reset
+# 规模用例只测切分层：`_compose_ps_tsv` 每行要做 11 次命令替换，60 行就是 660 次 fork，
+# 在 MSYS 上要几十秒；"大数组不丢对象"这个风险点本身在切分器，不在逐行校验。
+BULK=''; BULK_OBJ='{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}'
+for _i in $(seq 1 60); do BULK+="$BULK_OBJ"; (( _i < 60 )) && BULK+=','; done
+expect_out 0 "D-52 60 个对象（约 6KB）的数组 → 0（规模上不报错）" _compose_split_array "$BULK"
+assert_eq "60" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-52 60 个对象一个不少（不丢、不合并）"
+printf '%s\n' "[$BULK_OBJ,$BULK_OBJ,$BULK_OBJ]" > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-52b 3 个对象的数组端到端 → 0" compose_ps
+
 finish_case "docker-adapter"
 
