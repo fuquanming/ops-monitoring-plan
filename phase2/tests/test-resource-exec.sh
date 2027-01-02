@@ -181,4 +181,91 @@ APPLY_SCRIPT
     fi
 fi
 
+printf '\n== C-RX-06：status 只读、teardown 保留 keep/manual ==\n'
+TEARDOWN_ROOT="$WORK/teardown-root"
+TEARDOWN_MODULE="$WORK/teardown-module"
+mkdir -m 755 -p "$TEARDOWN_ROOT/data" "$TEARDOWN_MODULE"
+cat > "$TEARDOWN_MODULE/module.conf" <<'MODULE_CONF'
+SERVICE_NAME="test_exporter"
+SERVICE_USER="test_exporter"
+SERVICE_GROUP="test_exporter"
+MODULE_CONF
+cat > "$TEARDOWN_MODULE/resources.conf" <<'EOF'
+dir_base|dir|$P1_ROOT/data/compose|-|create|exact|-
+dir_manual|dir|$P1_ROOT/data/manual|-|create|manual|dir_base
+net_monitor|docker-network|monitoring|-|create|exact|dir_base
+img_one|docker-image|registry.example/team/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|-|ensure|keep|net_monitor
+EOF
+STUB_STATE="$WORK/docker-state-teardown"
+export STUB_STATE
+if ! install_docker_stubs "$WORK/bin-teardown"; then
+    fail "C-RX-06 无法准备 teardown Docker 桩"
+else
+    export PATH="$WORK/bin-teardown:$PATH"
+    TEARDOWN_PROBE="$WORK/resource-teardown-probe.sh"
+    cat > "$TEARDOWN_PROBE" <<'TEARDOWN_SCRIPT'
+#!/usr/bin/env bash
+set -uo pipefail
+DEPLOY="$1" ROOT="$2" MODULE="$3"
+export P1_ROOT="$ROOT" P1_DRY_RUN=0
+export DOCKER_NETWORK_SUBNET=172.31.240.0/24 DOCKER_GW_IP=172.31.240.1
+source "$DEPLOY/lib/paths.sh" || exit 90
+P1_AUDIT_LOG="$ROOT/audit.log"
+source "$DEPLOY/lib/lib.sh" || exit 91
+source "$DEPLOY/lib/allowlist.sh" || exit 92
+source "$DEPLOY/modules/exporter-framework/lib/manifest-validation.sh" || exit 93
+source "$DEPLOY/lib/resources.sh" || exit 94
+source "$DEPLOY/lib/ledger.sh" || exit 95
+source "$DEPLOY/lib/manifest.sh" || exit 96
+source "$DEPLOY/adapters/linux-docker/docker.sh" || exit 97
+source "$DEPLOY/lib/resource-exec.sh" || exit 98
+mkdir -m 700 -p "$P1_STATE" || exit 79
+ledger_lock || exit 80
+rx_apply "$MODULE" test_module A || { rc=$?; ledger_unlock; exit "$rc"; }
+rx_apply "$MODULE" test_module B || { rc=$?; ledger_unlock; exit "$rc"; }
+rx_apply "$MODULE" test_module C || { rc=$?; ledger_unlock; exit "$rc"; }
+rx_apply_commit test_module || { ledger_unlock; exit 81; }
+rx_manifest_sync "$MODULE" test_module || { ledger_unlock; exit 82; }
+before_ledger="$(sha256sum "$LEDGER_FILE" | cut -d' ' -f1)"
+before_manifest="$(sha256sum "$P1_MANIFEST" | cut -d' ' -f1)"
+rx_status "$MODULE" test_module || { ledger_unlock; exit 83; }
+after_ledger="$(sha256sum "$LEDGER_FILE" | cut -d' ' -f1)"
+after_manifest="$(sha256sum "$P1_MANIFEST" | cut -d' ' -f1)"
+[[ "$before_ledger" == "$after_ledger" && "$before_manifest" == "$after_manifest" ]] || { ledger_unlock; exit 84; }
+echo STATUS_READ_ONLY=PASS
+rx_teardown "$MODULE" test_module || { rc=$?; ledger_unlock; exit "$rc"; }
+ledger_load || { ledger_unlock; exit 85; }
+i="$(_ledger_find_res img_one)" || { ledger_unlock; exit 86; }
+echo "IMAGE_KEEP_STATE=${_L_STATE[$i]}"
+i="$(_ledger_find_res dir_manual)" || { ledger_unlock; exit 87; }
+echo "MANUAL_DIR_STATE=${_L_STATE[$i]}"
+if _ledger_find_res net_monitor >/dev/null 2>&1; then echo NETWORK_ROW=present; else echo NETWORK_ROW=absent; fi
+if _ledger_find_res dir_base >/dev/null 2>&1; then echo BASE_DIR_ROW=present; else echo BASE_DIR_ROW=absent; fi
+open_count=0
+for ((i = 0; i < _L_N_TXN; i++)); do [[ "${_L_TXN_STATE[$i]}" == open ]] && open_count=$((open_count + 1)); done
+echo "OPEN_TXN_COUNT=$open_count"
+grep -qxF "docker-image|registry.example/team/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|-" "$P1_MANIFEST" || { ledger_unlock; exit 88; }
+grep -qxF "dir|$P1_ROOT/data/manual|-" "$P1_MANIFEST" || { ledger_unlock; exit 89; }
+if grep -qF 'docker-network|monitoring|' "$P1_MANIFEST"; then ledger_unlock; exit 90; fi
+docker_res_exists network monitoring; network_rc=$?
+[[ $network_rc -eq 1 && -d "$P1_ROOT/data/manual" && ! -e "$P1_ROOT/data/compose" ]] || { ledger_unlock; exit 91; }
+ledger_unlock || exit 92
+TEARDOWN_SCRIPT
+    chmod 700 "$TEARDOWN_PROBE"
+    teardown_output="$(bash "$TEARDOWN_PROBE" "$DEPLOY_COPY" "$TEARDOWN_ROOT" "$TEARDOWN_MODULE" 2>&1)"
+    teardown_rc=$?
+    printf '[执行] C-RX-06 status/teardown（退出码 %s）\n%s\n' "$teardown_rc" "$teardown_output"
+    if [[ "$teardown_rc" -eq 0 \
+        && "$teardown_output" == *"STATUS_READ_ONLY=PASS"* \
+        && "$teardown_output" == *"IMAGE_KEEP_STATE=ACTIVE"* \
+        && "$teardown_output" == *"MANUAL_DIR_STATE=ACTIVE"* \
+        && "$teardown_output" == *"NETWORK_ROW=absent"* \
+        && "$teardown_output" == *"BASE_DIR_ROW=absent"* \
+        && "$teardown_output" == *"OPEN_TXN_COUNT=0"* ]]; then
+        pass "C-RX-06 status 零写入；teardown 删除 exact 资源并保留 keep/manual 记录"
+    else
+        fail "C-RX-06 status/teardown 结果不符合契约（rc=$teardown_rc）：$teardown_output"
+    fi
+fi
+
 finish_case "resource-exec"
