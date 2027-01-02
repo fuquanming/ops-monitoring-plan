@@ -578,6 +578,11 @@ perm_case() {   # <allow|deny> <属主 uid> <权限串> <说明>
     if [[ "$got" == "$want" ]]; then pass "权限判定 $what"; else fail "权限判定 $what（期望 $want，实际 $got）"; fi
 }
 ME="${EUID:-}"
+# 测试中的「他人属主」必须与当前执行 UID 不同；不能写死 1001，
+# 因为 GitHub-hosted Ubuntu runner 通常正好以 UID 1001 运行。
+OTHER_UID=65534
+if [[ "$OTHER_UID" == "$ME" ]]; then OTHER_UID=1001; fi
+if [[ "$OTHER_UID" == "$ME" ]]; then OTHER_UID=1002; fi
 perm_case allow "$ME" 700  "S-11-A 自己 0700 放行"
 perm_case allow "$ME" 755  "S-11-A2 自己 0755 放行"
 perm_case allow "$ME" 750  "S-11-A3 自己 0750 放行"
@@ -588,9 +593,9 @@ perm_case deny  "$ME" 2760 "S-11-C3 自己 2760 判否（setgid + 组可写）"
 perm_case allow "$ME" 1755 "S-11-A4 自己 1755 放行（sticky 挡住他人改我的条目）"
 perm_case allow "$ME" 1777 "S-11-A5 自己 1777 放行（root 跑测试时 /tmp 的形态）"
 perm_case allow 0    1777 "S-12-A root 拥有 1777 放行"
-perm_case deny  1001 1777 "S-12-B 他人 1777 判否（sticky 不挡属主本人改名）"
-perm_case deny  1001 755  "S-12-C 他人 0755 判否"
-perm_case deny  1001 700  "S-12-C2 他人 0700 判否"
+perm_case deny  "$OTHER_UID" 1777 "S-12-B 他人 1777 判否（sticky 不挡属主本人改名）"
+perm_case deny  "$OTHER_UID" 755  "S-12-C 他人 0755 判否"
+perm_case deny  "$OTHER_UID" 700  "S-12-C2 他人 0700 判否"
 perm_case deny  ""   755  "属主为空判否（fail-closed）"
 perm_case deny  "$ME" 75   "权限串位数不足判否"
 perm_case deny  "$ME" 9999 "权限串非八进制判否"
@@ -614,7 +619,7 @@ anc_case() {    # <allow|deny> <属主 uid> <权限串> <说明>
 anc_case allow 0     755  "root 0755 祖先放行（/ 形态）"
 anc_case allow 0     1777 "root 1777 祖先放行（/tmp 形态）"
 anc_case deny  0     777  "root 0777 无 sticky 祖先判否（谁都能换条目）"
-anc_case deny  1001  755  "他人 0755 祖先判否（属主本人能换条目）"
+anc_case deny  "$OTHER_UID"  755  "他人 0755 祖先判否（属主本人能换条目）"
 anc_case allow "$ME" 700  "自己 0700 祖先放行"
 anc_case deny  "$ME" 770  "自己 0770 祖先判否（组可写）"
 anc_case deny  ""    755  "祖先属主为空判否（fail-closed）"
