@@ -856,7 +856,7 @@ fi
 # ---------- N-T4：全生命周期 + 内置身份保留（F-1）----------
 R4="$(n_root t4)"; S4="$(n_state t4)"; n_over "$S4" "$R4"
 n_run "$R4" "$S4" '' install node_exporter --root "$R4" --offline --bin "$N_BIN" --bin-sha256 "$N_SHA"
-n4_rc_i=$N_RC
+n4_rc_i=$N_RC; N4_DIAGNOSTIC_INSTALL="$N_OUT"
 n4_unit="$(cat "$R4/etc/systemd/node_exporter.service" 2>/dev/null)"
 n4_man="$(cat "$R4/state/manifest.list" 2>/dev/null)"
 n_run "$R4" "$S4" '' verify node_exporter --root "$R4"
@@ -883,7 +883,7 @@ n4_man_u="$(cat "$R4/state/manifest.list" 2>/dev/null)"
 if [[ -z "$n4_bad" ]]; then
     pass "N-T4 全生命周期：安装/verify/卸载均通过；内置身份未删、textfile(shared|keep) 与身份记录保留"
 else
-    fail "N-T4 不符：$n4_bad（verify 尾部：$(printf '%s' "$n4_out_v" | tail -2 | tr '\n' ' ')）"
+    fail "N-T4 不符：$n4_bad（install 完整输出：$(printf '%s' "$N4_DIAGNOSTIC_INSTALL" | tr '\n' ' ')；verify 尾部：$(printf '%s' "$n4_out_v" | tail -2 | tr '\n' ' ')）"
 fi
 if [[ "$n4_out_u" == *"内置共享身份：不删除系统用户"* || "$n4_out_u" == *"内置共享身份：不删除系统组"* ]]; then
     pass "N-T4b 卸载走 F-1「内置共享身份」分支（不调 userdel/groupdel）"
