@@ -302,7 +302,10 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
         else
             rc=$?
             printf '[失败] 阶段 %s 应用资源失败（rc=%s），开始逆序回滚本轮已创建资源\n' "$phase" "$rc" >&2
-            _rx_rollback_applied || printf '[告警] 逆序回滚未完成；账本/事务现场保留供人工核验\n' >&2
+            if _rx_rollback_applied; then
+                return "$rc"
+            fi
+            printf '[告警] 逆序回滚未完成；账本/事务现场保留供人工核验\n' >&2
             return 3
         fi
     done
