@@ -219,6 +219,14 @@ source "$DEPLOY/lib/ledger.sh" || exit 95
 source "$DEPLOY/lib/manifest.sh" || exit 96
 source "$DEPLOY/adapters/linux-docker/docker.sh" || exit 97
 source "$DEPLOY/lib/resource-exec.sh" || exit 98
+export P1_DRY_RUN=1
+rx_apply "$MODULE" test_module A || exit 78
+rx_teardown "$MODULE" test_module || exit 77
+rx_rollback test_module || exit 76
+rx_manifest_sync "$MODULE" test_module || exit 75
+[[ ! -e "$P1_STATE" && ! -e "$P1_MANIFEST" ]] || exit 74
+echo DRY_RUN_SIDE_EFFECTS=PASS
+export P1_DRY_RUN=0
 mkdir -m 700 -p "$P1_STATE" || exit 79
 ledger_lock || exit 80
 rx_apply "$MODULE" test_module A || { rc=$?; ledger_unlock; exit "$rc"; }
@@ -275,7 +283,8 @@ TEARDOWN_SCRIPT
         && "$teardown_output" == *"BASE_DIR_ROW=absent"* \
         && "$teardown_output" == *"OPEN_TXN_COUNT=0"* \
         && "$teardown_output" == *"OPEN_TXN_GUARD=PASS"* \
-        && "$teardown_output" == *"ZERO_DELETE_PREFLIGHT=PASS"* ]]; then
+        && "$teardown_output" == *"ZERO_DELETE_PREFLIGHT=PASS"* \
+        && "$teardown_output" == *"DRY_RUN_SIDE_EFFECTS=PASS"* ]]; then
         pass "C-RX-06 status 零写入；teardown 删除 exact 资源并保留 keep/manual 记录"
     else
         fail "C-RX-06 status/teardown 结果不符合契约（rc=$teardown_rc）：$teardown_output"
