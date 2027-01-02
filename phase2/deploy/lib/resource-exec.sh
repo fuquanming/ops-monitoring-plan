@@ -312,6 +312,23 @@ _rx_has_open_txn_for_module() { # <module_id>：声明资源仍有关联 open TX
     done
     return 0
 }
+_rx_check_module_ledger() { # <module_id>：拒绝未声明的模块账本行及关联 open TXN。
+    local module_id="$1" ledger_i row_i res_id type name extra action delete after declared
+    for ((ledger_i = 0; ledger_i < _L_N_RES; ledger_i++)); do
+        [[ "${_L_OWNER[$ledger_i]}" == "$module_id" ]] || continue
+        [[ "${_L_TYPE[$ledger_i]}" == compose-project ]] && continue
+        declared=0
+        for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
+            IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
+            [[ "$res_id" == "${_L_RES_ID[$ledger_i]}" ]] && declared=1
+        done
+        (( declared == 1 )) || {
+            printf '[失败] 账本存在未在 resources.conf 声明的模块资源：%s\n' "${_L_RES_ID[$ledger_i]}" >&2
+            return 1
+        }
+    done
+    _rx_has_open_txn_for_module "$module_id"
+}
 rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/镜像。
     local module_dir="${1:-}" module_id="${2:-}" phase="${3:-}" i row rc=0
     [[ "$phase" =~ ^(A|B|C)$ ]] || { printf '[失败] rx_apply 阶段必须是 A/B/C，实际=%s\n' "$phase" >&2; return 1; }
@@ -333,7 +350,7 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
     resources_load "$module_dir" "$module_id" || return $?
     _rx_plan_order || return $?
     ledger_load || return 5
-    _rx_has_open_txn_for_module "$module_id" || return 3
+    _rx_check_module_ledger "$module_id" || return 3
     for i in "${RX_ORDER[@]}"; do
         row="${RES_ROWS[$i]}"
         if _rx_apply_one "$row" "$phase" "$module_id"; then
@@ -364,22 +381,8 @@ rx_rollback() { # <module_id>：Compose/selfcheck 阶段失败时，由调用方
 
 _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失败则零删除。
     local module_id="$1" row_i ledger_i res_id type name extra action delete after ident session rc foreign children
-    local ledger_row_i declared
     ledger_load || return 5
-    _rx_has_open_txn_for_module "$module_id" || return 4
-    for ((ledger_row_i = 0; ledger_row_i < _L_N_RES; ledger_row_i++)); do
-        [[ "${_L_OWNER[$ledger_row_i]}" == "$module_id" ]] || continue
-        [[ "${_L_TYPE[$ledger_row_i]}" == compose-project ]] && continue
-        declared=0
-        for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
-            IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
-            [[ "$res_id" == "${_L_RES_ID[$ledger_row_i]}" ]] && declared=1
-        done
-        (( declared == 1 )) || {
-            printf '[失败] 账本存在未在 resources.conf 声明的模块资源，零删除：%s\n' "${_L_RES_ID[$ledger_row_i]}" >&2
-            return 4
-        }
-    done
+    _rx_check_module_ledger "$module_id" || return 4
     for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
         IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
         if ! ledger_i="$(_ledger_find_res "$res_id")"; then
@@ -569,7 +572,7 @@ rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败�
     declare -F manifest_add >/dev/null 2>&1 || { printf '[失败] manifest_add 未加载；请先 source lib/manifest.sh\n' >&2; return 5; }
     resources_load "$module_dir" "$module_id" || return $?
     ledger_load || return 5
-    _rx_has_open_txn_for_module "$module_id" || return 3
+    _rx_check_module_ledger "$module_id" || return 3
     for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
         IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
         ledger_i="$(_ledger_find_res "$res_id")" || continue
