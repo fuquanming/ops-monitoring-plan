@@ -797,16 +797,8 @@ ledger_set_state() { # <res_id> <state> [identity]；0 / 1 / 5
     return 0
 }
 
-ledger_drop() { # <res_id>；只在 PREPARING/ERROR 上允许（"风险已消除"的两种情形）
-    _ledger_require_lock || return 5
-    local res="$1" i j k n=0
-    ledger_load || return 5
-    i="$(_ledger_find_res "$res")" || { _ledger_audit "drop-missing"; return 1; }
-    case "${_L_STATE[$i]}" in
-        PREPARING|ERROR) : ;;
-        *) _ledger_audit "drop-refused"; return 1 ;;
-    esac
-
+_ledger_remove_row() { # <res_id> <row_index>：调用方已持锁、load 且完成授权判定
+    local res="$1" i="$2" j k n=0
     local -a a1=() a2=() a3=() a4=() a5=() a6=() a7=() a8=() a9=() a10=()
     for ((k = 0; k < _L_N_RES; k++)); do
         [[ $k -eq $i ]] && continue
@@ -838,6 +830,43 @@ ledger_drop() { # <res_id>；只在 PREPARING/ERROR 上允许（"风险已消除
 
     if ! _ledger_write; then _ledger_discard; return 5; fi
     return 0
+}
+
+ledger_drop() { # <res_id>；只在 PREPARING/ERROR 上允许（人工风险处置）
+    _ledger_require_lock || return 5
+    local res="$1" i
+    ledger_load || return 5
+    i="$(_ledger_find_res "$res")" || { _ledger_audit "drop-missing"; return 1; }
+    case "${_L_STATE[$i]}" in
+        PREPARING|ERROR) : ;;
+        *) _ledger_audit "drop-refused"; return 1 ;;
+    esac
+    _ledger_remove_row "$res" "$i"
+}
+
+ledger_drop_deleted() { # <res_id> <expected_type> <expected_name> <expected_identity> <expected_session>；只接受已确认删除的 DELETING
+    _ledger_require_lock || return 5
+    local res="$1" expected_type="$2" expected_name="$3"
+    local expected_identity="$4" expected_session="$5" i
+    [[ -n "$res" && -n "$expected_type" && -n "$expected_name" ]] || {
+        _ledger_audit "drop-deleted-args"; return 5;
+    }
+    [[ -n "$expected_identity" && "$expected_identity" != "-"         && -n "$expected_session" && "$expected_session" != "-" ]] || {
+        _ledger_audit "drop-deleted-snapshot-missing"; return 5;
+    }
+    ledger_load || return 5
+    i="$(_ledger_find_res "$res")" || { _ledger_audit "drop-deleted-missing"; return 1; }
+    [[ "${_L_STATE[$i]}" == "DELETING" ]] || {
+        _ledger_audit "drop-deleted-state"; return 1;
+    }
+    if [[ "${_L_TYPE[$i]}" != "$expected_type"         || "${_L_NAME[$i]}" != "$expected_name"         || "${_L_IDENT[$i]}" != "$expected_identity"         || "${_L_SESSION[$i]}" != "$expected_session" ]]; then
+        _ledger_audit "drop-deleted-snapshot"; return 1
+    fi
+    if _ledger_remove_row "$res" "$i"; then
+        _ledger_audit "drop-deleted" 0
+        return 0
+    fi
+    return 5
 }
 
 ledger_ref_add()    { _ledger_ref_mut add    "$1" "$2"; }
