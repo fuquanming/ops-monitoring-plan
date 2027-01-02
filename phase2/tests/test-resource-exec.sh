@@ -250,6 +250,43 @@ after_manifest="$(sha256sum "$P1_MANIFEST" | cut -d' ' -f1)"
 [[ "$before_ledger" == "$after_ledger" && "$before_manifest" == "$after_manifest" ]] || { ledger_unlock; exit 84; }
 echo STATUS_READ_ONLY=PASS
 
+# 在生产 CLI 的严格 errexit 模式下，daemon 不可达必须被分类为 UNREACHABLE，
+# 不能让 rx_status 内部的非零探测提前终止调用方 shell。
+STRICT_STATUS_PROBE="$ROOT/resource-status-strict-probe.sh"
+cat > "$STRICT_STATUS_PROBE" <<'STRICT_STATUS_SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+DEPLOY="$1" ROOT="$2" MODULE="$3"
+export P1_ROOT="$ROOT" P1_DRY_RUN=0
+source "$DEPLOY/lib/paths.sh"
+P1_AUDIT_LOG="$ROOT/audit.log"
+source "$DEPLOY/lib/lib.sh"
+source "$DEPLOY/lib/allowlist.sh"
+source "$DEPLOY/modules/exporter-framework/lib/manifest-validation.sh"
+source "$DEPLOY/lib/resources.sh"
+source "$DEPLOY/lib/ledger.sh"
+source "$DEPLOY/adapters/linux-docker/docker.sh"
+source "$DEPLOY/lib/resource-exec.sh"
+touch "$STUB_STATE/daemon_fail"
+if rx_status "$MODULE" test_module; then
+    status_rc=0
+else
+    status_rc=$?
+fi
+rm -f -- "$STUB_STATE/daemon_fail"
+[[ "$status_rc" -eq 1 ]]
+echo STRICT_STATUS_RETURNED=PASS
+STRICT_STATUS_SCRIPT
+chmod 700 "$STRICT_STATUS_PROBE"
+strict_status_output="$(bash "$STRICT_STATUS_PROBE" "$DEPLOY" "$ROOT" "$MODULE" 2>&1)"
+strict_status_rc=$?
+printf '[执行] C-RX-08 set -e 下 daemon 不可达状态分类（退出码 %s）\\n%s\\n' "$strict_status_rc" "$strict_status_output"
+if [[ "$strict_status_rc" -eq 0 && "$strict_status_output" == *"actual=UNREACHABLE_OR_DEFERRED"* && "$strict_status_output" == *"STRICT_STATUS_RETURNED=PASS"* ]]; then
+    pass "C-RX-08 set -e 下 rx_status 不被非零 Adapter 探测提前终止"
+else
+    fail "C-RX-08 set -e 下状态探测异常（rc=$strict_status_rc）：$strict_status_output"
+fi
+
 # foreign REF 检查必须使用本轮 ledger_load 的内存快照。
 # 模拟旧 helper 的“读取失败却返回 1”，执行层仍必须识别外部引用并零删除。
 ledger_ref_add net_monitor external_consumer || { ledger_unlock; exit 93; }
