@@ -158,6 +158,16 @@ COMPOSE_ID_RE='^[0-9a-f]{12,64}$'
 # 标签值形状（无空白：`<no value>`/诊断文本一律落空 → 由调用方判"缺标签"）
 COMPOSE_LABEL_RE='^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$'
 
+# 稳定身份五个字段的**唯一**规则：`compose_stable_identity`（生成）与
+# `_compose_ident_fields`（解析）必须用同一组常量。审计 `S38-02`：解析侧原先复用宽形状的
+# `COMPOSE_LABEL_RE`（多允许 `:`/`@`、长度 128），而生成侧只允许 `[A-Za-z0-9._-]` ——
+# "解析器接受生成器产不出的身份"本身不合理，且当时注释还写着"字符集保持一致"（不成立）。
+COMPOSE_ID_P_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'
+COMPOSE_ID_O_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+COMPOSE_ID_G_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
+COMPOSE_ID_R_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+COMPOSE_ID_S_RE='^[A-Za-z0-9][A-Za-z0-9._,.-]*$'
+
 # 按制表符切分并**保留空字段**（审计 `B37-08`：`IFS=$'\t' read` 里 tab 属 IFS 空白类，
 # 连续 tab 会被合并、空字段直接消失；`{{.Label}}` 缺失时整行左移，owner 空值会顶到
 # root 的位置，判据从此看错列）。这里用参数展开自己切，空字段原样保留。
@@ -197,9 +207,25 @@ _compose_json_str() {
     return 1
 }
 
+# 某个键在一行里出现几次（审计 `S38-01`③）：扁平正则只取**第一个**匹配，一行里出现两次
+# 说明这行不是一个对象（两个对象挤在一行、或同键写了两遍），继续"取第一个"就是猜。
+_compose_json_count() { # <line> <key>
+    local s="${1:-}" k="\"${2:-}\":" n=0
+    while [[ "$s" == *"$k"* ]]; do
+        s="${s#*"$k"}"
+        n=$(( n + 1 ))
+    done
+    printf '%s' "$n"
+}
+
 # 0 + 5 列 TSV / 1 明确无容器 / 2 无法判定（含项目名被覆盖、输出含转义引号、字段不合形状）
+# 三态纪律（审计 `S38-01` ①）：**"命令成功但输出看不懂" ≠ "没有容器"**。
+#   输出为空（含 `[]`/`[ ]`）→ 1（明确无容器）；
+#   有内容、但一个 JSON 对象都没解析出来（比如只有 `WARNING` / 别的诊断文本）→ **2**；
+#   原来最后一行是 `|| return 1`，于是"只打到 stdout 的一句告警"会被说成"栈是空的"，
+#   上层据此可以跳过恢复/把空栈当正常——方向错在 fail-open 一侧。
 _compose_ps_tsv() {
-    local rc=0 raw="" line="" svc="" name="" state="" health="" cid="" emit=0
+    local rc=0 raw="" line="" svc="" name="" state="" health="" cid="" emit=0 k=""
     _compose_run ps --all --format json || rc=$?
     (( rc == 0 )) || return 2
     raw="$COMPOSE_LAST_OUT"
@@ -208,6 +234,7 @@ _compose_ps_tsv() {
     raw="${raw#"${raw%%[![:space:]]*}"}"
     [[ "$raw" == \[* ]] && raw="${raw#\[}"
     [[ "$raw" == *\] ]] && raw="${raw%\]}"
+    [[ -n "${raw//[[:space:]]/}" ]] || return 1     # `[]` / `[ ]` = 空数组 = 明确无容器
     raw="${raw//\},\{/$'}\n{'}"
     while IFS= read -r line; do
         [[ -n "${line//[[:space:]]/}" ]] || continue
@@ -216,10 +243,19 @@ _compose_ps_tsv() {
         # 判成 UNREACHABLE，而把它当对象又会让"判不了"变成"外来"。
         line="${line#"${line%%[![:space:]]*}"}"
         [[ "$line" == '{'* ]] || continue
+        # 审计 `S38-01` ②：以 `{` 开头就**声称**是对象。右裁空白后不以 `}` 收尾，说明这行
+        # 被截断或后面还跟着别的东西（尾随垃圾），一律判"判不了"，不拿前半段当对象。
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ "$line" == *'}' ]] || return 2
         # 转义引号 = 这一行里有需要转义的字符串内容，扁平正则无法安全定位字段边界
         [[ "$line" == *'\"'* ]] && return 2
         # 审计 `B37-07`：括号不平衡说明这一行不是完整的对象（多为 `},{` 切在了字符串内部）
         _compose_braces_balanced "$line" || return 2
+        # 审计 `S38-01` ③：同一键出现两次（两个对象挤成一行、或同键写两遍）也是"不是对象"
+        for k in Service Name Names State Health ID; do
+            (( $(_compose_json_count "$line" "$k") <= 1 )) || return 2
+        done
+        (( $(_compose_json_count "$line" "State") == 1 )) || return 2   # State 是必填项，且只能一个
         emit=$((emit + 1))
         svc="$(_compose_json_str "$line" Service || true)"
         name="$(_compose_json_str "$line" Name || true)"
@@ -235,7 +271,7 @@ _compose_ps_tsv() {
         [[ -z "$cid" || "$cid" =~ $COMPOSE_ID_RE ]] || return 2
         printf '%s\t%s\t%s\t%s\t%s\n' "$svc" "$name" "$state" "$health" "$cid"
     done <<< "$raw"
-    (( emit > 0 )) || return 1
+    (( emit > 0 )) || return 2      # 有输出但一个对象都没有 = 判不了（不是"没有容器"）
     return 0
 }
 
@@ -323,11 +359,11 @@ compose_stable_identity() { # <project> <owner> <generation> <root> [services...
     shift 4 2>/dev/null || true
     for s in "$@"; do svcs="${svcs:+$svcs,}$s"; done
     [[ -n "$p" && -n "$o" && -n "$g" && -n "$r" && -n "$svcs" ]] || return 1
-    [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || return 1
-    [[ "$o" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 1
-    [[ "$g" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] || return 1
-    [[ "$r" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 1
-    [[ "$svcs" =~ ^[A-Za-z0-9][A-Za-z0-9._,.-]*$ ]] || return 1
+    [[ "$p" =~ $COMPOSE_ID_P_RE ]] || return 1
+    [[ "$o" =~ $COMPOSE_ID_O_RE ]] || return 1
+    [[ "$g" =~ $COMPOSE_ID_G_RE ]] || return 1
+    [[ "$r" =~ $COMPOSE_ID_R_RE ]] || return 1
+    [[ "$svcs" =~ $COMPOSE_ID_S_RE ]] || return 1
     printf 'project=%s;owner=%s;generation=%s;root=%s;services=%s\n' "$p" "$o" "$g" "$r" "$svcs"
 }
 
@@ -362,13 +398,13 @@ _compose_ident_fields() {
         n=$(( n + 1 ))
     done
     (( n == 5 )) || return 2
-    # 形状自证：与 `compose_stable_identity` 生成时用的字符集保持一致。
+    # 形状自证：**逐字段用生成侧那组常量**（`COMPOSE_ID_*_RE`，审计 `S38-02`）。
     # 不合形状的摘要说明账本内容被改坏，任何"比对失败"都不代表资源是外来的。
-    [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || return 2
-    [[ "$o" =~ $COMPOSE_LABEL_RE ]] || return 2
-    [[ "$g" =~ $COMPOSE_LABEL_RE ]] || return 2
-    [[ "$r" =~ $COMPOSE_LABEL_RE ]] || return 2
-    [[ "$s" =~ ^[A-Za-z0-9][A-Za-z0-9._,.-]*$ ]] || return 2
+    [[ "$p" =~ $COMPOSE_ID_P_RE ]] || return 2
+    [[ "$o" =~ $COMPOSE_ID_O_RE ]] || return 2
+    [[ "$g" =~ $COMPOSE_ID_G_RE ]] || return 2
+    [[ "$r" =~ $COMPOSE_ID_R_RE ]] || return 2
+    [[ "$s" =~ $COMPOSE_ID_S_RE ]] || return 2
     printf '%s\n%s\n%s\n%s\n%s\n' "$p" "$o" "$g" "$r" "$s"
     return 0
 }

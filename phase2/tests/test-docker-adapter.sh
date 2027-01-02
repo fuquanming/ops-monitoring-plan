@@ -634,6 +634,9 @@ expect_call "pull" no "D-36 本地已有该 digest 时零拉取"
 BAD_REF="registry.example.com/te:am/image@sha256:$(docker_stub_hex 'digest:bad')"
 expect_rc 1 "D-36 冒号出现在路径段（非 host 段）→ 1，仍按畸形 ref 拒" \
     docker_res_ensure_image "$BAD_REF" "${BAD_REF#*@}"
+docker_stub_reset
+expect_rc 0 "D-36 本地缺镜像时按带端口的完整 ref 拉取" docker_res_ensure_image "$REG_REF" "$REG_DIG"
+expect_call "pull -- $REG_REF" yes "D-36 拉取实参与声明 ref 逐字相同（不截断端口）"
 
 echo "== D-37 缺标签时空列不左移（审计 B37-08）=="
 docker_stub_reset
@@ -699,5 +702,59 @@ docker_stub_add_image "$REF3" "sha256:$(docker_stub_hex 'id:prom')" \
 printf '%s\n' "$DIG3" > "$STUB_STATE/pull_digest"
 expect_rc 0 "D-40 仓库相同、digest 不同 → 必须重拉后 0（§4.4）" docker_res_ensure_image "$REF3" "$DIG3"
 expect_call "pull" yes "D-40 digest 不同时确实重拉，不沿用同名镜像"
+
+echo "== D-41 compose ps 的三态判定（审计 S38-01 ①）=="
+docker_stub_reset
+printf '%s\n' "WARNING: Error loading config file: /root/.docker/config.json" > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-41 只有 WARNING、没有任何 JSON 对象 → 2（判不了，不是'没有容器'）" compose_ps
+printf '%s\n' "some non-json diagnostic text" > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-41 只有非 JSON 诊断文本 → 2（命令成功但输出看不懂）" compose_ps
+printf '%s\n' "[]" > "$STUB_STATE/compose_ps"
+expect_rc 1 "D-41 空数组 [] → 1（明确无容器）" compose_ps
+printf '%s\n' "[ ]" > "$STUB_STATE/compose_ps"
+expect_rc 1 "D-41 带空白的空数组 [ ] → 1（明确无容器）" compose_ps
+: > "$STUB_STATE/compose_ps"
+expect_rc 1 "D-41 输出为空 → 1（明确无容器）" compose_ps
+docker_stub_reset
+{ printf '%s\n' "WARNING: Error loading config file: /root/.docker/config.json"; \
+  printf '%s\n' '{"Command":"x","Health":"healthy","ID":"abcdef123456","Name":"p2-p","Project":"phase2-monitor-stack","Service":"prometheus","State":"running"}'; } \
+  > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-41 WARNING 与合法 JSON 并存 → 0（跳过噪音照常解析）" compose_ps
+
+echo "== D-42 身份摘要：解析与生成同一套规则（审计 S38-02）=="
+expect_out 0 "D-42 生成器产出的摘要可被解析" _compose_ident_fields "$IDENT"
+BAD_RC=0
+( _compose_ident_fields "project=$COMPOSE_PROJECT;owner=$OWNER:x;generation=$GEN;root=$ROOT_HASH;services=$STACK_SERVICES" >/dev/null 2>&1 ) || BAD_RC=$?
+assert_eq "2" "$BAD_RC" "D-42 owner 含冒号（生成器产不出）→ 2"
+BAD_RC=0
+( _compose_ident_fields "project=$COMPOSE_PROJECT;owner=$OWNER;generation=$GEN;root=$ROOT_HASH@0;services=$STACK_SERVICES" >/dev/null 2>&1 ) || BAD_RC=$?
+assert_eq "2" "$BAD_RC" "D-42 root 含 @（生成器产不出）→ 2"
+LONG_GEN="${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}${GEN}"
+BAD_RC=0
+( _compose_ident_fields "project=$COMPOSE_PROJECT;owner=$OWNER;generation=$LONG_GEN;root=$ROOT_HASH;services=$STACK_SERVICES" >/dev/null 2>&1 ) || BAD_RC=$?
+assert_eq "2" "$BAD_RC" "D-42 generation 超过生成器上限（32 字符）→ 2"
+BAD_RC=0
+( _compose_ident_fields "project=$COMPOSE_PROJECT;owner=$OWNER;generation=$GEN;root=$ROOT_HASH;services=$STACK_SERVICES;extra=1" >/dev/null 2>&1 ) || BAD_RC=$?
+assert_eq "2" "$BAD_RC" "D-42 未知键 → 2（与生成器的五个字段一一对应）"
+docker_stub_reset
+stack_ct_ok
+expect_rc 2 "D-42 形状坏的摘要 → 2，不判成 FOREIGN（形状坏 ≠ 他方资源）" \
+    compose_probe_project "$COMPOSE_PROJECT" \
+    "project=$COMPOSE_PROJECT;owner=$OWNER:x;generation=$GEN;root=$ROOT_HASH;services=$STACK_SERVICES" "-"
+
+echo "== D-43 空 Health 与畸形 JSON 的兜底（自审）=="
+docker_stub_reset
+printf '%s\n' '{"Health":"","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 1 "D-43 Health 为空（无健康检查）→ wait_healthy 不报 healthy（1）" compose_wait_healthy 1 1
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}{"Health":"healthy","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-43 一行里挤了两个对象（State 出现两次）→ 2，不按一行一个容器少算" compose_ps
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"} trailing-garbage' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-43 对象后面跟尾随垃圾（不以 } 收尾）→ 2" compose_ps
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","Service":"grafana","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-43 同键出现两次（重复字段）→ 2，不取第一个就信" compose_ps
 
 finish_case "docker-adapter"
