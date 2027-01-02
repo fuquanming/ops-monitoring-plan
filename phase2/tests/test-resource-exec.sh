@@ -10,6 +10,13 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# 本组使用独立工作根，避免被其他测试组遗留的 pending 凭据污染清理判定。
+TEST_PRIVATE_WORKROOT="$SCRIPT_DIR/.tmp/resource-exec-workroot"
+if ! mkdir -m 700 -p "$TEST_PRIVATE_WORKROOT" || ! chmod 700 "$TEST_PRIVATE_WORKROOT"; then
+    printf "[失败] 无法准备独立测试工作根：%s\n" "$TEST_PRIVATE_WORKROOT" >&2
+    exit 1
+fi
+export PHASE2_TEST_WORKROOT="$TEST_PRIVATE_WORKROOT"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
 if ! new_workspace; then
     printf '[失败] 无法创建受管测试工作区；检查 tests/.tmp 与工作根权限\n' >&2
