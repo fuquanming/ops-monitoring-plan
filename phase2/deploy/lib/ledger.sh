@@ -851,7 +851,8 @@ ledger_drop_deleted() { # <res_id> <expected_type> <expected_name> <expected_ide
     [[ -n "$res" && -n "$expected_type" && -n "$expected_name" ]] || {
         _ledger_audit "drop-deleted-args"; return 5;
     }
-    [[ -n "$expected_identity" && "$expected_identity" != "-"         && -n "$expected_session" && "$expected_session" != "-" ]] || {
+    [[ -n "$expected_identity" && "$expected_identity" != "-" \
+        && -n "$expected_session" && "$expected_session" != "-" ]] || {
         _ledger_audit "drop-deleted-snapshot-missing"; return 5;
     }
     ledger_load || return 5
@@ -859,7 +860,10 @@ ledger_drop_deleted() { # <res_id> <expected_type> <expected_name> <expected_ide
     [[ "${_L_STATE[$i]}" == "DELETING" ]] || {
         _ledger_audit "drop-deleted-state"; return 1;
     }
-    if [[ "${_L_TYPE[$i]}" != "$expected_type"         || "${_L_NAME[$i]}" != "$expected_name"         || "${_L_IDENT[$i]}" != "$expected_identity"         || "${_L_SESSION[$i]}" != "$expected_session" ]]; then
+    if [[ "${_L_TYPE[$i]}" != "$expected_type" \
+        || "${_L_NAME[$i]}" != "$expected_name" \
+        || "${_L_IDENT[$i]}" != "$expected_identity" \
+        || "${_L_SESSION[$i]}" != "$expected_session" ]]; then
         _ledger_audit "drop-deleted-snapshot"; return 1
     fi
     if _ledger_remove_row "$res" "$i"; then
