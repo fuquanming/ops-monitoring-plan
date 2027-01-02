@@ -846,6 +846,7 @@ ledger_drop() { # <res_id>；只在 PREPARING/ERROR 上允许（人工风险处�
 
 ledger_drop_deleted() { # <res_id> <expected_type> <expected_name> <expected_identity> <expected_session>；只接受已确认删除的 DELETING
     _ledger_require_lock || return 5
+    [[ $# -eq 5 ]] || { _ledger_audit "drop-deleted-args"; return 5; }
     local res="$1" expected_type="$2" expected_name="$3"
     local expected_identity="$4" expected_session="$5" i
     [[ -n "$res" && -n "$expected_type" && -n "$expected_name" ]] || {
