@@ -228,11 +228,23 @@ _compose_json_count() { # <line> <key>
 # 里也有 `},{`（一个服务发布两个端口就会出现），一刀切下去会把一个正常对象劈成两半 →
 # `compose_ps` 恒判 2 → 真实环境下 `compose_wait_healthy` 永远等不到 healthy。
 # 这里按字符走一遍，跟踪"是否在字符串内"与括号深度，只在一层深度回到 0 时切分；
-# 对象之间的逗号/空白/换行都被丢掉，对象内部的换行折成空格（我们只取扁平字段）。
+# 对象内部的换行折成空格（我们只取扁平字段）。
 # 前置条件：调用方已确认整段输出不含 `\"`（转义引号一律 2），否则字符串状态不可靠。
+#
+# 审计 `S40-R01`…`S40-R04`（S-41）：**"能切出对象"不等于"输入合法"**。上一版只在深度归零时
+# 输出，对象之间的任何字符（垃圾文本、缺失的逗号、尾随逗号、非对象元素）都被静默丢掉，
+# 括号也只记总深度、不记类型，于是 `{"Publishers":[}` 这种 `[` 被 `}` 关闭的坏结构也能过关。
+# 对三态纪律来说这就是 fail-open 一侧：结构错误的输出被当成"合法容器列表"，
+# `compose_wait_healthy` 可以据此对一份不完整/自相矛盾的列表下结论。这里改成严格状态机：
+#   · 顶层（深度 0）只允许：空白、对象起始 `{`、元素分隔逗号 `,`；其余一律失败。
+#   · 逗号必须成对出现：已输出对象之后才能见 `,`（缺逗号 → 失败），`,` 之后必须还有对象
+#     （尾随逗号 → 失败），开头就是 `,` 也失败。
+#   · 括号按**类型**配平：用栈记 `{`/`[`，`}` 只许关 `{`、`]` 只许关 `[`。
+#   · 字符串内的一切字符（含括号/逗号）都不参与结构判断。
+# 任何一条不满足都返回 1，由 `_compose_ps_tsv` 统一转成 2（判不了），绝不当成"没有容器"。
 _compose_split_array() { # <text>
-    local s="${1:-}" ch="" buf="" n=${#1} i=0
-    local in_str=0 depth=0
+    local s="${1:-}" ch="" buf="" stack="" n=${#1} i=0
+    local in_str=0 depth=0 count=0 expect=obj      # expect: obj=该见对象 / comma=该见逗号
     for (( i = 0; i < n; i++ )); do
         ch="${s:i:1}"
         if (( in_str )); then
@@ -240,21 +252,40 @@ _compose_split_array() { # <text>
             [[ "$ch" == '"' ]] && in_str=0
             continue
         fi
+        if (( depth == 0 )); then
+            case "$ch" in
+                ' '|$'\t'|$'\n'|$'\r') continue ;;
+                '{')  [[ "$expect" == obj ]] || return 1
+                      buf="{"; stack="{"; depth=1 ;;
+                ',')  [[ "$expect" == comma ]] || return 1; expect=obj ;;
+                *)    return 1                      # 对象外的垃圾 / 非对象元素（含顶层 `[`）
+            esac
+            continue
+        fi
         case "$ch" in
-            '"')     in_str=1; buf+="$ch" ;;
-            '{'|'[') depth=$(( depth + 1 )); buf+="$ch" ;;
+            '"')      in_str=1; buf+="$ch" ;;
+            '{'|'[')  stack+="$ch"; depth=$(( depth + 1 )); buf+="$ch" ;;
             '}'|']')
+                if [[ "$ch" == '}' ]]; then [[ "${stack: -1}" == '{' ]] || return 1
+                else                        [[ "${stack: -1}" == '[' ]] || return 1
+                fi
+                stack="${stack%?}"
                 depth=$(( depth - 1 ))
                 buf+="$ch"
                 if (( depth == 0 )); then
                     printf '%s\n' "${buf//$'\n'/ }"
                     buf=""
+                    count=$(( count + 1 ))
+                    expect=comma
                 fi
                 ;;
-            *)       (( depth > 0 )) && buf+="$ch" ;;
+            *)        buf+="$ch" ;;
         esac
     done
-    (( in_str == 0 && depth == 0 )) || return 1      # 字符串没闭合 / 括号没配平 = 输出不可信
+    (( in_str == 0 )) || return 1        # 字符串没闭合 = 输出被截断
+    (( depth == 0 ))  || return 1        # 括号没配平（含类型错配留下的栈）
+    (( count > 0 ))   || return 1        # 一个对象都没切出来 = 这输入不是容器数组
+    [[ "$expect" == comma ]] || return 1   # 以逗号收尾（尾随逗号）= 结构不合法
     return 0
 }
 

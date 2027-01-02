@@ -791,4 +791,50 @@ printf '%s\n' '[{"Command":"a},{b","Health":"healthy","ID":"abcdef123456","Name"
     > "$STUB_STATE/compose_ps"
 expect_rc 0 "D-45 字符串里含 },{ 的合法数组 → 0（深度感知切分不切进字符串）" compose_ps
 
+echo "== D-46 数组形态的结构校验（审计 S40-R01…R04 → S-41）=="
+# 合法基线：两个对象，其中一个带两端口 Publishers（内部就有 },{）
+ARR_OK='[{"Health":"healthy","ID":"abcdef123456","Name":"p2-grafana","Publishers":[{"URL":"0.0.0.0","TargetPort":3000},{"URL":"0.0.0.0","TargetPort":3001}],"Service":"grafana","State":"running"},{"Health":"healthy","ID":"abcdef123457","Name":"p2-prom","Service":"prometheus","State":"running"}]'
+docker_stub_reset
+printf '%s\n' "$ARR_OK" > "$STUB_STATE/compose_ps"
+expect_out 0 "D-46-07 正常数组（多端口 Publishers + 两对象）→ 0" compose_ps
+assert_eq "2" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-46-07 正常数组切出 2 个对象（不多不少）"
+expect_rc 0 "D-46-07 正常数组进得了健康等待（n=2）→ 0" compose_wait_healthy 2 1
+docker_stub_reset
+printf '%s\n' '[{"Command":"a},{b","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"},{"Health":"healthy","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-46-08 字符串里含 },{ 的合法数组 → 0（分隔符只认结构里那个）" compose_ps
+docker_stub_reset
+printf '%s\n' '[garbage {"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-01 对象前有垃圾字符 → 2（不许丢掉垃圾照常出对象）" compose_ps
+printf '%s\n' '[{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"} garbage]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-02 对象后有垃圾字符 → 2" compose_ps
+printf '%s\n' '[{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}{"Health":"healthy","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-03 两个对象之间缺逗号 → 2（不许当成两个容器）" compose_ps
+printf '%s\n' '[{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"},]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-04 数组尾随逗号 → 2（JSON 不允许，输出可能被截断）" compose_ps
+printf '%s\n' '[,{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-04b 数组开头就是逗号 → 2" compose_ps
+printf '%s\n' '[1,2]' > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-05 元素不是对象（标量数组）→ 2，不判成'没有容器'" compose_ps
+printf '%s\n' '[[1],{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-05b 元素是嵌套数组、后面还跟着对象 → 2（顶层只允许对象元素）" compose_ps
+printf '%s\n' '[{"Publishers":[},"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-06 括号类型错配（[ 被 } 关闭）→ 2（只数总深度会放过它）" compose_ps
+printf '%s\n' '[{"Stack":[{"x":1}},"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-46-06b 括号类型错配的另一形态（{ 被 ] 关闭）→ 2" compose_ps
+docker_stub_reset
+stack_ct_ok
+printf '%s\n' '[{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-46 单对象数组（无嵌套）→ 0（收紧没伤到最简单形态）" compose_ps
+
 finish_case "docker-adapter"
+
