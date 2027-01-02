@@ -193,6 +193,7 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
                 return 3
             fi
             chmod 755 -- "$name" || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 设置目录权限失败：%s\n' "$name" >&2; return 3; }
+            ledger_attr_ok "$name" 755 || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 新目录属主/模式复核失败：%s\n' "$name" >&2; return 3; }
             ident="$(_rx_dir_identity "$name")" || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 无法读取新目录身份：%s\n' "$name" >&2; return 3; }
             ;;
         docker-network)
@@ -207,7 +208,15 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
             fi
             ident="$(docker_res_identity network "$name")" || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 网络创建后无法读取 Engine ID；保留 ERROR：%s\n' "$name" >&2; return 3; }
             [[ "$ident" =~ ^[0-9a-f]{64}$ ]] || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 网络 Engine ID 形状非法；保留 ERROR：%s\n' "$name" >&2; return 3; }
-            [[ "$(docker_res_network_label "$name" io.monitoring.session)" == "$session" ]] || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 新网络 session 标签复核失败；保留 ERROR：%s\n' "$name" >&2; return 3; }
+            [[ "$(docker_res_network_label "$name" io.monitoring.session)" == "$session" \
+                && "$(docker_res_network_label "$name" io.monitoring.owner)" == "$module_id" \
+                && "$(docker_res_network_label "$name" io.monitoring.res)" == "$res_id" \
+                && "$(docker_res_network_label "$name" io.monitoring.generation)" == "phase2" \
+                && "$(docker_res_network_label "$name" io.monitoring.root)" == "$root_hash" ]] || {
+                ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true
+                printf '[失败] 新网络 owner/res/session/generation/root 标签复核失败；保留 ERROR：%s\n' "$name" >&2
+                return 3
+            }
             ;;
         docker-image)
             digest="${name##*@}"
@@ -226,17 +235,17 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
         printf '[失败] 写入 CREATED/ACTIVE 失败；资源与账本现场保留：%s\n' "$res_id" >&2
         return 3
     fi
+    RX_APPLIED_IDS+=("$res_id")
     if ! ledger_txn_end "$txn_id" done; then
         printf '[失败] 结束资源事务失败；ACTIVE 行与事务现场保留：%s\n' "$res_id" >&2
         return 3
     fi
-    RX_APPLIED_IDS+=("$res_id")
     printf '[完成] 资源已登记 ACTIVE：%s (%s)\n' "$res_id" "$type"
     return 0
 }
 
 _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；keep/manual 只保留。
-    local n res_id i type name delete ident session txn_id rc=0 absent_rc=0
+    local n res_id i type name delete ident session txn_id rc=0 absent_rc=0 remove_rc=0
     for ((n = ${#RX_APPLIED_IDS[@]} - 1; n >= 0; n--)); do
         res_id="${RX_APPLIED_IDS[$n]}"
         ledger_load || { rc=1; continue; }
@@ -256,7 +265,7 @@ _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；k
                 [[ ! -e "$name" && ! -L "$name" ]] || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; rc=1; continue; }
                 ;;
             docker-network)
-                docker_res_remove_network "$name" "$ident" "$session" || rc=$?
+                docker_res_remove_network "$name" "$ident" "$session" || remove_rc=$?
                 docker_res_exists network "$name"; absent_rc=$?
                 (( absent_rc == 1 )) || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; rc=1; continue; }
                 ;;
@@ -265,7 +274,7 @@ _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；k
         if ! ledger_drop_deleted "$res_id" "$type" "$name" "$ident" "$session"; then rc=1; continue; fi
         ledger_txn_end "$txn_id" done || rc=1
     done
-    RX_APPLIED_IDS=()
+    if (( rc == 0 )); then RX_APPLIED_IDS=(); fi
     return "$rc"
 }
 
