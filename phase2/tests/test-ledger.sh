@@ -861,4 +861,81 @@ else
     skip "L-41 本机模式位不可判（MSYS），工作区目录模式只能 Linux 实机判"
 fi
 
+
+echo "== L-42 A-11：DELETING 仅能经快照匹配的成功出口清账（S-50）=="
+if [[ $HAS_FLOCK -eq 0 ]]; then
+    skip "L-42 本机无 flock，无法验证持锁删除出口"
+else
+    manual_hold
+    tid_a11="$(ledger_txn_begin uninstall a_b)"
+    ledger_put a_b docker-network monitoring stack stack PREPARING exact network-id-123 session-20270102 "$tid_a11"
+    ledger_set_state a_b ACTIVE
+    ledger_set_state a_b DELETING
+    tid_other="$(ledger_txn_begin install x_y)"
+    ledger_put x_y dir "$WORK/other" stack stack ACTIVE exact "1:2:755:0:0" session-other-20270102 "$tid_other"
+    cp -- "$LEDGER_FILE" "$WORK/a11-before-ledger"
+
+    ledger_drop a_b; a11_drop_rc=$?
+    if [[ $a11_drop_rc -eq 1 ]] && cmp -s "$LEDGER_FILE" "$WORK/a11-before-ledger"; then
+        pass "L-42 原 ledger_drop 拒绝 DELETING，账本字节不变"
+    else
+        fail "L-42 原 ledger_drop 不应清理 DELETING（rc=$a11_drop_rc）"
+    fi
+
+    ledger_drop_deleted a_b docker-network monitoring wrong-identity session-20270102; a11_bad_ident_rc=$?
+    if [[ $a11_bad_ident_rc -eq 1 ]] && cmp -s "$LEDGER_FILE" "$WORK/a11-before-ledger"; then
+        pass "L-42 删除出口拒绝 identity 快照不符，账本字节不变"
+    else
+        fail "L-42 identity 快照不符未被拒绝（rc=$a11_bad_ident_rc）"
+    fi
+
+    ledger_drop_deleted a_b docker-network wrong-name network-id-123 session-20270102; a11_bad_name_rc=$?
+    if [[ $a11_bad_name_rc -eq 1 ]] && cmp -s "$LEDGER_FILE" "$WORK/a11-before-ledger"; then
+        pass "L-42 删除出口拒绝 name 快照不符，账本字节不变"
+    else
+        fail "L-42 name 快照不符未被拒绝（rc=$a11_bad_name_rc）"
+    fi
+
+    ledger_drop_deleted a_b docker-network monitoring network-id-123 wrong-session; a11_bad_session_rc=$?
+    if [[ $a11_bad_session_rc -eq 1 ]] && cmp -s "$LEDGER_FILE" "$WORK/a11-before-ledger"; then
+        pass "L-42 删除出口拒绝 session 快照不符，账本字节不变"
+    else
+        fail "L-42 session 快照不符未被拒绝（rc=$a11_bad_session_rc）"
+    fi
+
+    ledger_drop_deleted a_b docker-network monitoring network-id-123 session-20270102; a11_good_rc=$?
+    if [[ $a11_good_rc -eq 0 ]]; then
+        pass "L-42 匹配的 DELETING 快照通过专用成功出口"
+    else
+        fail "L-42 合法 DELETING 快照被拒绝（rc=$a11_good_rc）"
+    fi
+    ledger_get a_b; a11_gone_rc=$?
+    ledger_get x_y; a11_other_rc=$?
+    if [[ $a11_gone_rc -eq 1 && $a11_other_rc -eq 0 ]]; then
+        pass "L-42 只移除目标资源，其他资源仍存在"
+    else
+        fail "L-42 资源行结果错误（目标 rc=$a11_gone_rc，其他 rc=$a11_other_rc）"
+    fi
+    ledger_load
+    if ! _ledger_has_ref a_b stack owner && _ledger_has_ref x_y stack owner; then
+        pass "L-42 只删除目标 REF 行，其他 REF 保留"
+    else
+        fail "L-42 REF 行删除范围错误"
+    fi
+    if [[ "$(_ledger_find_txn "$tid_a11")" != "" && "${_L_TXN_STATE[$(_ledger_find_txn "$tid_a11")]:-}" == "open" ]]; then
+        pass "L-42 drop_deleted 不结束事务，TXN 仍为 open"
+    else
+        fail "L-42 drop_deleted 意外结束或删除 TXN"
+    fi
+    ledger_txn_end "$tid_a11" done
+    ledger_txn_end "$tid_other" done
+    release_manual
+    ledger_drop_deleted a_b docker-network monitoring network-id-123 session-20270102; a11_unlocked_rc=$?
+    if [[ $a11_unlocked_rc -eq 5 ]]; then
+        pass "L-42 未持锁调用删除出口返回 5"
+    else
+        fail "L-42 未持锁调用返回 $a11_unlocked_rc（期望 5）"
+    fi
+fi
+
 finish_case "ledger"
