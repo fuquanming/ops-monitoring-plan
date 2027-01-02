@@ -135,11 +135,24 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
     local row="$1" phase="$2" module_id="$3"
     local res_id type name extra action delete after session txn_id ident root_hash digest rc=0
     IFS='|' read -r res_id type name extra action delete after <<< "$row"
-    case "$phase:$type:$action:$delete" in
-        A:dir:create:exact|A:dir:create:manual) : ;;
-        B:docker-network:create:exact) : ;;
-        C:docker-image:ensure:keep) : ;;
-        *) return 0 ;;
+    case "$type:$action:$delete" in
+        dir:create:exact|dir:create:manual)
+            [[ "$phase" == A ]] || return 0
+            ;;
+        docker-network:create:exact)
+            [[ "$phase" == B ]] || return 0
+            ;;
+        docker-image:ensure:keep)
+            [[ "$phase" == C ]] || return 0
+            ;;
+        file:*)
+            printf '[说明] 文件资源由 stack_files_apply 管理，resource-exec 不直接写文件：%s\n' "$res_id"
+            return 0
+            ;;
+        *)
+            printf '[失败] resource-exec 不支持资源声明策略：id=%s type=%s action=%s delete=%s\n' "$res_id" "$type" "$action" "$delete" >&2
+            return 5
+            ;;
     esac
 
     ledger_load || return 5
@@ -615,8 +628,16 @@ rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败�
             rc=1
             continue
         }
-        case "$type" in dir|file|docker-network|docker-image) : ;; *) continue ;; esac
-        if ! ( manifest_add "$type" "$name" "$extra" ); then
+        case "$type" in
+            dir|file|docker-network|docker-image) : ;;
+            compose-project) continue ;;
+            *)
+                audit_log manifest-pending "unsupported-type:$res_id" 1
+                printf '[失败] manifest 同步不支持资源类型：%s (%s)\n' "$res_id" "$type" >&2
+                rc=1
+                continue
+                ;;
+        esac        if ! ( manifest_add "$type" "$name" "$extra" ); then
             audit_log manifest-pending "add:$res_id" 1
             printf '[失败] manifest 登记失败；资源保持 ACTIVE，不回滚：%s\n' "$res_id" >&2
             rc=1
