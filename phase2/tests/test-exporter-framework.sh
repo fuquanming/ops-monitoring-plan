@@ -497,12 +497,10 @@ res_case "D-21① symlink 的 EXTRA 没有对应 file 记录 → 1" 1 \
 res_case "D-21② symlink 的 TARGET 父目录不是锚点目录 → 1" 1 \
     're_anchor|symlink|$P1_ETC/x.service|$P1_SYSTEMD_DIR/x.service|create|exact|-'
 
-# D-22：本阶段不解析的 5 类（合法形态也只报 1）
+# D-22：本阶段仍不解析的 3 类；Docker 两类正/负向覆盖迁至 R-123～R-125
 res_case "D-22① TYPE=ufw → 1" 1 're_a|ufw|allow from 1.2.3.4 to any port 80 proto tcp|-|ensure|exact|-'
 res_case "D-22② TYPE=iptables → 1" 1 're_a|iptables|nat POSTROUTING -s 1.2.3.4 -j ACCEPT|-|ensure|exact|-'
-res_case "D-22③ TYPE=docker-image → 1" 1 're_a|docker-image|redis:7|-|ensure|exact|-'
-res_case "D-22④ TYPE=docker-network → 1" 1 're_a|docker-network|monitoring|-|ensure|exact|-'
-res_case "D-22⑤ TYPE=cron → 1" 1 're_a|cron|monitoring-cert-expiry|-|ensure|exact|-'
+res_case "D-22③ TYPE=cron → 1" 1 're_a|cron|monitoring-cert-expiry|-|ensure|exact|-'
 
 # D-01（直调部分）：redis 真实声明文件必须解析出 7 条
 res_new
