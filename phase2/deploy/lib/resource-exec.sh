@@ -16,24 +16,24 @@ RX_ORDER=()
 _rx_plan_order() { # 使用稳定 Kahn 排序；同一层按声明顺序输出。
     local i id type target extra action delete after
     local progress remaining=0
-    local -A done=()
+    local -A seen=()
     RX_ORDER=()
 
     for ((i = 0; i < RES_COUNT; i++)); do
         IFS='|' read -r id type target extra action delete after <<< "${RES_ROWS[$i]}"
-        done["$id"]=0
+        seen["$id"]=0
     done
 
     while (( ${#RX_ORDER[@]} < RES_COUNT )); do
         progress=0
         for ((i = 0; i < RES_COUNT; i++)); do
             IFS='|' read -r id type target extra action delete after <<< "${RES_ROWS[$i]}"
-            [[ "${done[$id]}" == "0" ]] || continue
-            if [[ "$after" != "-" && "$after" != @* && "${done[$after]:-0}" != "1" ]]; then
+            [[ "${seen[$id]}" == "0" ]] || continue
+            if [[ "$after" != "-" && "$after" != @* && "${seen[$after]:-0}" != "1" ]]; then
                 continue
             fi
             RX_ORDER+=("$i")
-            done["$id"]=1
+            seen["$id"]=1
             progress=1
         done
         (( progress == 1 )) || {
