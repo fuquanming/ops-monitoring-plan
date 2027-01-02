@@ -107,4 +107,71 @@ printf '\n== C-RX-04：资源声明缺失返回 5 ==\n'
 rm -f -- "$MODULE/resources.conf"
 run_plan "C-RX-04 缺失 resources.conf 返回 5" 5
 
+printf '\n== C-RX-05：分阶段 apply 与 A-12 失败保留 ==\n'
+source "$SCRIPT_DIR/lib/docker-stubs.sh"
+STUB_STATE="$WORK/docker-state"
+export STUB_STATE
+if ! install_docker_stubs "$WORK/bin"; then
+    fail "C-RX-05 无法安装 Docker 桩"
+else
+    export PATH="$WORK/bin:$PATH"
+    APPLY_PROBE="$WORK/resource-apply-probe.sh"
+    cat > "$MODULE/resources.conf" <<EOF
+dir_base|dir|$ROOT/compose|-|create|exact|-
+dir_manual|dir|$ROOT/data|-|create|manual|dir_base
+net_monitor|docker-network|monitoring|-|create|exact|dir_base
+img_one|docker-image|registry.example/team/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|-|ensure|keep|net_monitor
+img_two|docker-image|registry.example/team/two@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|-|ensure|keep|img_one
+EOF
+    cat > "$APPLY_PROBE" <<'APPLY_SCRIPT'
+#!/usr/bin/env bash
+set -uo pipefail
+DEPLOY="$1" ROOT="$2" MODULE="$3"
+export P1_ROOT="$ROOT" P1_DRY_RUN=0
+export DOCKER_NETWORK_SUBNET=172.31.240.0/24 DOCKER_GW_IP=172.31.240.1
+source "$DEPLOY/lib/paths.sh" || exit 90
+source "$DEPLOY/lib/lib.sh" || exit 91
+source "$DEPLOY/lib/allowlist.sh" || exit 92
+source "$DEPLOY/modules/exporter-framework/lib/manifest-validation.sh" || exit 93
+source "$DEPLOY/lib/resources.sh" || exit 94
+source "$DEPLOY/lib/ledger.sh" || exit 95
+source "$DEPLOY/adapters/linux-docker/docker.sh" || exit 96
+source "$DEPLOY/lib/resource-exec.sh" || exit 97
+ledger_lock || exit 80
+rx_apply "$MODULE" test_module A || { rc=$?; ledger_unlock; exit "$rc"; }
+rx_apply "$MODULE" test_module B || { rc=$?; ledger_unlock; exit "$rc"; }
+touch "$STUB_STATE/fail_pull"
+rx_apply "$MODULE" test_module C; apply_rc=$?
+ledger_load || { ledger_unlock; exit 81; }
+i="$(_ledger_find_res img_two)" || { ledger_unlock; exit 82; }
+printf 'IMG_TWO_STATE=%s\n' "${_L_STATE[$i]}"
+tid="${_L_TXN[$i]}"
+t="$(_ledger_find_txn "$tid")" || { ledger_unlock; exit 83; }
+printf 'IMG_TWO_TXN_STATE=%s\n' "${_L_TXN_STATE[$t]}"
+i="$(_ledger_find_res img_one)" || { ledger_unlock; exit 84; }
+printf 'IMG_ONE_STATE=%s\n' "${_L_STATE[$i]}"
+i="$(_ledger_find_res dir_manual)" || { ledger_unlock; exit 85; }
+printf 'MANUAL_DIR_STATE=%s\n' "${_L_STATE[$i]}"
+if _ledger_find_res net_monitor >/dev/null 2>&1; then echo NETWORK_ROW=present; else echo NETWORK_ROW=absent; fi
+if _ledger_find_res dir_base >/dev/null 2>&1; then echo BASE_DIR_ROW=present; else echo BASE_DIR_ROW=absent; fi
+ledger_unlock || exit 86
+exit "$apply_rc"
+APPLY_SCRIPT
+    chmod 700 "$APPLY_PROBE"
+    apply_output="$(bash "$APPLY_PROBE" "$DEPLOY_COPY" "$ROOT" "$MODULE" 2>&1)"
+    apply_rc=$?
+    printf '[执行] C-RX-05 分阶段 apply（退出码 %s）\n%s\n' "$apply_rc" "$apply_output"
+    if [[ "$apply_rc" -eq 3 \
+        && "$apply_output" == *"IMG_TWO_STATE=ERROR"* \
+        && "$apply_output" == *"IMG_TWO_TXN_STATE=open"* \
+        && "$apply_output" == *"IMG_ONE_STATE=ACTIVE"* \
+        && "$apply_output" == *"MANUAL_DIR_STATE=ACTIVE"* \
+        && "$apply_output" == *"NETWORK_ROW=absent"* \
+        && "$apply_output" == *"BASE_DIR_ROW=absent"* ]]; then
+        pass "C-RX-05 拉取失败按 A-12 留 ERROR/open TXN；网络/exact 目录回滚，keep 镜像/manual 目录保留"
+    else
+        fail "C-RX-05 失败回滚结果不符合 A-12（rc=$apply_rc）：$apply_output"
+    fi
+fi
+
 finish_case "resource-exec"
