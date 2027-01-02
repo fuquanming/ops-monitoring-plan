@@ -237,7 +237,8 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
     fi
     RX_APPLIED_IDS+=("$res_id")
     if ! ledger_txn_end "$txn_id" done; then
-        printf '[失败] 结束资源事务失败；ACTIVE 行与事务现场保留：%s\n' "$res_id" >&2
+        RX_APPLIED_IDS=("${RX_APPLIED_IDS[@]:0:${#RX_APPLIED_IDS[@]}-1}")
+        printf '[失败] 结束资源事务失败；ACTIVE 行与 open TXN 现场保留，交恢复流程处理：%s\n' "$res_id" >&2
         return 3
     fi
     printf '[完成] 资源已登记 ACTIVE：%s (%s)\n' "$res_id" "$type"
@@ -267,6 +268,9 @@ _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；k
             docker-network)
                 docker_res_remove_network "$name" "$ident" "$session" || remove_rc=$?
                 docker_res_exists network "$name"; absent_rc=$?
+                if (( absent_rc == 1 && remove_rc != 0 )); then
+                    printf '[回滚] Adapter 返回 rc=%s，但独立探测确认网络已不存在：%s\n' "$remove_rc" "$name"
+                fi
                 (( absent_rc == 1 )) || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; rc=1; continue; }
                 ;;
             *) rc=1; continue ;;
