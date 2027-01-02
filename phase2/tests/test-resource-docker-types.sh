@@ -4,8 +4,8 @@
 # 用途：验证 docker-image / docker-network 经 resources_load 的完整声明校验链。
 # 参数：无。
 # 退出码：0=全部断言通过；1=至少一项失败；环境初始化失败时返回非 0。
-# 依赖：bash、grep、sed、mktemp（由 test-helpers/workroot 管理工作区）、
-#       realpath，以及仓库现有 phase2 Bash 库；不调用真实 Docker。
+# 依赖：bash、GNU coreutils/findutils、grep、sed、realpath，以及仓库现有
+#       phase2 Bash 测试辅助库；不调用真实 Docker。
 # =============================================================================
 set -uo pipefail
 
