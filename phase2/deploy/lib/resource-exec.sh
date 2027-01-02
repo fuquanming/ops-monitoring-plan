@@ -69,6 +69,7 @@ rx_plan() { # <module_dir> <module_id>：只读输出，不取锁、不写盘、
 }
 
 RX_APPLIED_IDS=()
+RX_APPLIED_MODULE=""
 
 _rx_session_for() { # <module_id> <res_id>：生成符合 ledger SESSION 形状的单资源会话值。
     local module_id="$1" res_id="$2" stamp
@@ -253,8 +254,8 @@ _rx_apply_one() { # <row> <phase> <module_id>：单资源事务，失败保留 E
     return 0
 }
 
-_rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；keep/manual 只保留。
-    local n res_id i type name owner refs delete ident session txn_id rc=0 absent_rc=0 remove_rc=0
+_rx_rollback_applied() { # <module_id>：逆序回滚本轮新建的 exact 资源；keep/manual 只保留。
+    local module_id="$1" n res_id i type name owner refs delete ident session txn_id rc=0 absent_rc=0 remove_rc=0
     for ((n = ${#RX_APPLIED_IDS[@]} - 1; n >= 0; n--)); do
         res_id="${RX_APPLIED_IDS[$n]}"
         ledger_load || { rc=1; continue; }
@@ -262,6 +263,8 @@ _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；k
         type="${_L_TYPE[$i]}"; name="${_L_NAME[$i]}"; owner="${_L_OWNER[$i]}"
         refs="${_L_REFS[$i]}"; delete="${_L_DELETE[$i]}"
         ident="${_L_IDENT[$i]}"; session="${_L_SESSION[$i]}"
+        [[ "$owner" == "$module_id" ]] || { rc=1; continue; }
+        remove_rc=0; absent_rc=0
         if [[ "$delete" == keep || "$delete" == manual ]]; then
             printf '[保留] 回滚不删除策略=%s 的资源：%s\n' "$delete" "$res_id"
             continue
@@ -290,7 +293,7 @@ _rx_rollback_applied() { # 逆序回滚本进程本轮新建的 exact 资源；k
         if ! ledger_drop_deleted "$res_id" "$type" "$name" "$ident" "$session"; then rc=1; continue; fi
         ledger_txn_end "$txn_id" done || rc=1
     done
-    if (( rc == 0 )); then RX_APPLIED_IDS=(); fi
+    if (( rc == 0 )); then RX_APPLIED_IDS=(); RX_APPLIED_MODULE=""; fi
     return "$rc"
 }
 
@@ -304,6 +307,15 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
         return $?
     fi
     _ledger_require_lock || { printf '[失败] rx_apply 要求调用方先持有 ledger_lock\n' >&2; return 5; }
+    if [[ "$phase" == A ]]; then
+        RX_APPLIED_IDS=()
+        RX_APPLIED_MODULE="$module_id"
+    elif [[ -n "$RX_APPLIED_MODULE" && "$RX_APPLIED_MODULE" != "$module_id" ]]; then
+        printf '[失败] rx_apply 阶段模块与当前事务不一致：%s != %s\n' "$module_id" "$RX_APPLIED_MODULE" >&2
+        return 4
+    else
+        RX_APPLIED_MODULE="$module_id"
+    fi
     resources_load "$module_dir" "$module_id" || return $?
     _rx_plan_order || return $?
     ledger_load || return 5
@@ -314,7 +326,7 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
         else
             rc=$?
             printf '[失败] 阶段 %s 应用资源失败（rc=%s），开始逆序回滚本轮已创建资源\n' "$phase" "$rc" >&2
-            if _rx_rollback_applied; then
+            if _rx_rollback_applied "$module_id"; then
                 return "$rc"
             fi
             printf '[告警] 逆序回滚未完成；账本/事务现场保留供人工核验\n' >&2
@@ -328,7 +340,11 @@ rx_rollback() { # <module_id>：Compose/selfcheck 阶段失败时，由调用方
     local module_id="${1:-}"
     [[ -n "$module_id" ]] || { printf '[失败] rx_rollback 缺少 module_id\n' >&2; return 1; }
     _ledger_require_lock || { printf '[失败] rx_rollback 要求调用方先持有 ledger_lock\n' >&2; return 5; }
-    _rx_rollback_applied
+    [[ -z "$RX_APPLIED_MODULE" || "$RX_APPLIED_MODULE" == "$module_id" ]] || {
+        printf '[失败] rx_rollback 模块与本轮应用记录不一致：%s != %s\n' "$module_id" "$RX_APPLIED_MODULE" >&2
+        return 4
+    }
+    _rx_rollback_applied "$module_id"
 }
 
 _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失败则零删除。
@@ -511,4 +527,16 @@ rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败�
         fi
     done
     return "$rc"
+}
+
+rx_apply_commit() { # <module_id>：完整 install/selfcheck 成功后，关闭本进程回滚跟踪。
+    local module_id="${1:-}"
+    [[ -n "$module_id" && "$RX_APPLIED_MODULE" == "$module_id" ]] || {
+        printf '[失败] rx_apply_commit 模块与本轮记录不匹配：%s\n' "$module_id" >&2
+        return 4
+    }
+    RX_APPLIED_IDS=()
+    RX_APPLIED_MODULE=""
+    printf '[完成] 已提交本轮资源应用记录：%s\n' "$module_id"
+    return 0
 }
