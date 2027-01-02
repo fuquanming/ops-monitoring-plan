@@ -903,6 +903,13 @@ else
         fail "L-42 session 快照不符未被拒绝（rc=$a11_bad_session_rc）"
     fi
 
+    ledger_drop_deleted a_b docker-image monitoring network-id-123 session-20270102; a11_bad_type_rc=$?
+    if [[ $a11_bad_type_rc -eq 1 ]] && cmp -s "$LEDGER_FILE" "$WORK/a11-before-ledger"; then
+        pass "L-42 删除出口拒绝 type 快照不符，账本字节不变"
+    else
+        fail "L-42 type 快照不符未被拒绝（rc=$a11_bad_type_rc）"
+    fi
+
     ledger_drop_deleted a_b docker-network monitoring network-id-123 session-20270102; a11_good_rc=$?
     if [[ $a11_good_rc -eq 0 ]]; then
         pass "L-42 匹配的 DELETING 快照通过专用成功出口"
@@ -926,6 +933,13 @@ else
         pass "L-42 drop_deleted 不结束事务，TXN 仍为 open"
     else
         fail "L-42 drop_deleted 意外结束或删除 TXN"
+    fi
+    ledger_drop_deleted a_b; a11_short_rc=$?
+    ledger_drop_deleted a_b docker-network monitoring - session-20270102; a11_placeholder_rc=$?
+    if [[ $a11_short_rc -eq 5 && $a11_placeholder_rc -eq 5 ]]; then
+        pass "L-42 缺参与占位快照均 fail-closed 返回 5"
+    else
+        fail "L-42 缺参/占位快照返回错误（缺参=$a11_short_rc，占位=$a11_placeholder_rc）"
     fi
     ledger_txn_end "$tid_a11" done
     ledger_txn_end "$tid_other" done
