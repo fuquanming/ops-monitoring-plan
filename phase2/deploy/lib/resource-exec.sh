@@ -637,7 +637,8 @@ rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败�
                 rc=1
                 continue
                 ;;
-        esac        if ! ( manifest_add "$type" "$name" "$extra" ); then
+        esac
+        if ! ( manifest_add "$type" "$name" "$extra" ); then
             audit_log manifest-pending "add:$res_id" 1
             printf '[失败] manifest 登记失败；资源保持 ACTIVE，不回滚：%s\n' "$res_id" >&2
             rc=1
