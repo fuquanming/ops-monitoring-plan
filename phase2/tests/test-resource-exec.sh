@@ -225,7 +225,12 @@ rx_apply "$MODULE" test_module A || { rc=$?; ledger_unlock; exit "$rc"; }
 rx_apply "$MODULE" test_module B || { rc=$?; ledger_unlock; exit "$rc"; }
 rx_apply "$MODULE" test_module C || { rc=$?; ledger_unlock; exit "$rc"; }
 rx_apply_commit test_module || { ledger_unlock; exit 81; }
-rx_manifest_sync "$MODULE" test_module || { ledger_unlock; exit 82; }
+open_tid="$(ledger_txn_begin install net_monitor)" || { ledger_unlock; exit 82; }
+rx_apply "$MODULE" test_module C; open_apply_rc=$?
+rx_manifest_sync "$MODULE" test_module; open_sync_rc=$?
+[[ $open_apply_rc -eq 3 && $open_sync_rc -eq 3 ]] || { ledger_unlock; exit 83; }
+ledger_txn_end "$open_tid" aborted || { ledger_unlock; exit 84; }
+rx_manifest_sync "$MODULE" test_module || { ledger_unlock; exit 85; }
 before_ledger="$(sha256sum "$LEDGER_FILE" | cut -d' ' -f1)"
 before_manifest="$(sha256sum "$P1_MANIFEST" | cut -d' ' -f1)"
 rx_status "$MODULE" test_module || { ledger_unlock; exit 83; }
@@ -233,8 +238,13 @@ after_ledger="$(sha256sum "$LEDGER_FILE" | cut -d' ' -f1)"
 after_manifest="$(sha256sum "$P1_MANIFEST" | cut -d' ' -f1)"
 [[ "$before_ledger" == "$after_ledger" && "$before_manifest" == "$after_manifest" ]] || { ledger_unlock; exit 84; }
 echo STATUS_READ_ONLY=PASS
+touch "$P1_ROOT/data/compose/preflight-blocker"
+rx_teardown "$MODULE" test_module; preflight_rc=$?
+docker_res_exists network monitoring; preflight_network_rc=$?
+[[ $preflight_rc -eq 4 && $preflight_network_rc -eq 0 && -d "$P1_ROOT/data/compose" ]] || { ledger_unlock; exit 86; }
+rm -f -- "$P1_ROOT/data/compose/preflight-blocker"
 rx_teardown "$MODULE" test_module || { rc=$?; ledger_unlock; exit "$rc"; }
-ledger_load || { ledger_unlock; exit 85; }
+ledger_load || { ledger_unlock; exit 87; }
 i="$(_ledger_find_res img_one)" || { ledger_unlock; exit 86; }
 echo "IMAGE_KEEP_STATE=${_L_STATE[$i]}"
 i="$(_ledger_find_res dir_manual)" || { ledger_unlock; exit 87; }
