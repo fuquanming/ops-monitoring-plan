@@ -93,7 +93,7 @@ phase2/
 
 ```bash
 cd phase2
-bash tests/run-tests.sh                          # 新平台/模块测试（7 组）
+bash tests/run-tests.sh                          # 新平台/模块测试（11 组）
 bash tests/baseline-phase1/run-regression.sh     # phase1 原始 82 项基线（只读）
 bash tests/target-negative-selftest.sh /home/deploy   # 目标机负向安全自检（只写 /tmp，不碰 /opt/monitoring）
 ```
