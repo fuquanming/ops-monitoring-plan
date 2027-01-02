@@ -15,7 +15,7 @@ RX_ORDER=()
 
 _rx_plan_order() { # 使用稳定 Kahn 排序；同一层按声明顺序输出。
     local i id type target extra action delete after
-    local progress remaining=0
+    local progress
     local -A seen=()
     RX_ORDER=()
 
@@ -45,7 +45,7 @@ _rx_plan_order() { # 使用稳定 Kahn 排序；同一层按声明顺序输出�
 }
 
 rx_plan() { # <module_dir> <module_id>：只读输出，不取锁、不写盘、不调用 Adapter。
-    local module_dir="${1:-}" module_id="${2:-}" rc=0 i
+    local module_dir="${1:-}" module_id="${2:-}" rc i
     if [[ -z "$module_dir" || -z "$module_id" ]]; then
         printf '[失败] rx_plan 参数缺失：module_dir=<%s> module_id=<%s>\n' "$module_dir" "$module_id" >&2
         return 1
