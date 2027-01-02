@@ -583,10 +583,30 @@ rx_status() { # <module_dir> <module_id>：只读比较声明/账本/实际资�
             rc=1
             continue
         fi
+        # 每个探测都显式捕获非零返回码：本库会被 set -e 的 CLI source，
+        # 裸命令替换/裸 Adapter 调用会在 probe_rc 分类前终止整个 platform-ctl。
         case "$type" in
-            dir) actual="$(_rx_dir_identity "$name" 2>/dev/null)"; [[ "$actual" == "$ident" ]] && probe_rc=0 || probe_rc=1 ;;
-            docker-network) ledger_probe_resource "$type" "$name" "$ident" "$session" >/dev/null; probe_rc=$? ;;
-            docker-image) actual="$(docker_res_identity image "$name" 2>/dev/null)"; [[ "$actual" == "$ident" ]] && probe_rc=0 || probe_rc=1 ;;
+            dir)
+                if actual="$(_rx_dir_identity "$name" 2>/dev/null)"; then
+                    [[ "$actual" == "$ident" ]] && probe_rc=0 || probe_rc=1
+                else
+                    probe_rc=1
+                fi
+                ;;
+            docker-network)
+                if ledger_probe_resource "$type" "$name" "$ident" "$session" >/dev/null; then
+                    probe_rc=0
+                else
+                    probe_rc=$?
+                fi
+                ;;
+            docker-image)
+                if actual="$(docker_res_identity image "$name" 2>/dev/null)"; then
+                    [[ "$actual" == "$ident" ]] && probe_rc=0 || probe_rc=1
+                else
+                    probe_rc=$?
+                fi
+                ;;
             file) probe_rc=2 ;;
             *) probe_rc=2 ;;
         esac
