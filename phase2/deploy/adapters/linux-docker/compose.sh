@@ -183,10 +183,10 @@ _compose_fields() { # <line>
     COMPOSE_NF="${#COMPOSE_FIELDS[@]}"
 }
 
-# 一行里的花括号是否平衡（数组形态按 `},{` 拆分时，字符串内容里的 `},{` 会把对象切开；
-# 切开后每半段必有一个字符串被截断 → 判"不可判定"，而不是把半截图当成一个容器）
-# 审计 `B37-07`：先剥掉全部 JSON 字符串再数括号。字符串里的 `}`（如 `"Command":"echo }"`）
-# 不是结构，直接数字符会把它误判成坏行；剥完还剩引号，才是"有个字符串被切断了"。
+# 一行里的花括号是否平衡：括号数不等或字符串被截断，说明这行不是完整的对象
+# （数组形态被切断、或一行里塞了半截）。审计 `B37-07`：先剥掉全部 JSON 字符串再数括号，
+# 字符串里的 `}`（如 `"Command":"echo }"`）不是结构，直接数字符会把它误判成坏行；
+# 剥完还剩引号，才是"有个字符串被切断了"。
 _compose_braces_balanced() { # <line>
     local s="${1:-}" t=""
     local nopen=0 nclose=0
@@ -209,13 +209,53 @@ _compose_json_str() {
 
 # 某个键在一行里出现几次（审计 `S38-01`③）：扁平正则只取**第一个**匹配，一行里出现两次
 # 说明这行不是一个对象（两个对象挤在一行、或同键写了两遍），继续"取第一个"就是猜。
+# 审计 `S39-01`：JSON 允许键与冒号之间有空白（`"State" : "exited"`）。原来只匹配紧邻写法，
+# 于是"紧凑写 running + 带空白写 exited"只数到 1 次，第二个 State 被放过、值又取到 running ——
+# 正好是"异常状态被读成健康"的 fail-open 方向。这里改为"键名之后允许空白再跟冒号"。
+# 反过来，"键名出现在**值**里"（`"Name":"State"`）后面不会有冒号，不会被误计。
 _compose_json_count() { # <line> <key>
-    local s="${1:-}" k="\"${2:-}\":" n=0
+    local s="${1:-}" k="\"${2:-}\"" n=0 rest=""
     while [[ "$s" == *"$k"* ]]; do
         s="${s#*"$k"}"
-        n=$(( n + 1 ))
+        rest="${s#"${s%%[![:space:]]*}"}"     # 跳过键名后的空白
+        [[ "$rest" == :* ]] && n=$(( n + 1 ))
     done
     printf '%s' "$n"
+}
+
+# 把 JSON 数组正文（已剥掉外层 `[ ]`）按**顶层对象**切开，每行输出一个对象。
+# 审计 `S39-02`：原来用 `raw="${raw//\},\{/...}"` 全局替换，Publishers 这种**嵌套对象数组**
+# 里也有 `},{`（一个服务发布两个端口就会出现），一刀切下去会把一个正常对象劈成两半 →
+# `compose_ps` 恒判 2 → 真实环境下 `compose_wait_healthy` 永远等不到 healthy。
+# 这里按字符走一遍，跟踪"是否在字符串内"与括号深度，只在一层深度回到 0 时切分；
+# 对象之间的逗号/空白/换行都被丢掉，对象内部的换行折成空格（我们只取扁平字段）。
+# 前置条件：调用方已确认整段输出不含 `\"`（转义引号一律 2），否则字符串状态不可靠。
+_compose_split_array() { # <text>
+    local s="${1:-}" ch="" buf="" n=${#1} i=0
+    local in_str=0 depth=0
+    for (( i = 0; i < n; i++ )); do
+        ch="${s:i:1}"
+        if (( in_str )); then
+            buf+="$ch"
+            [[ "$ch" == '"' ]] && in_str=0
+            continue
+        fi
+        case "$ch" in
+            '"')     in_str=1; buf+="$ch" ;;
+            '{'|'[') depth=$(( depth + 1 )); buf+="$ch" ;;
+            '}'|']')
+                depth=$(( depth - 1 ))
+                buf+="$ch"
+                if (( depth == 0 )); then
+                    printf '%s\n' "${buf//$'\n'/ }"
+                    buf=""
+                fi
+                ;;
+            *)       (( depth > 0 )) && buf+="$ch" ;;
+        esac
+    done
+    (( in_str == 0 && depth == 0 )) || return 1      # 字符串没闭合 / 括号没配平 = 输出不可信
+    return 0
 }
 
 # 0 + 5 列 TSV / 1 明确无容器 / 2 无法判定（含项目名被覆盖、输出含转义引号、字段不合形状）
@@ -225,17 +265,30 @@ _compose_json_count() { # <line> <key>
 #   原来最后一行是 `|| return 1`，于是"只打到 stdout 的一句告警"会被说成"栈是空的"，
 #   上层据此可以跳过恢复/把空栈当正常——方向错在 fail-open 一侧。
 _compose_ps_tsv() {
-    local rc=0 raw="" line="" svc="" name="" state="" health="" cid="" emit=0 k=""
+    local rc=0 raw="" body="" objs="" line="" svc="" name="" state="" health="" cid="" emit=0 k=""
     _compose_run ps --all --format json || rc=$?
     (( rc == 0 )) || return 2
     raw="$COMPOSE_LAST_OUT"
     [[ -n "${raw//[[:space:]]/}" ]] || return 1
-    # 数组形态 → 逐对象拆行（只切 `},{`：Labels 等嵌套对象的分隔是 `,"` / `:{`，不会被误切）
+    # 转义引号：整段输出里的字符串边界都不可信，切分与扁平正则都无法安全定位字段（一律 2）
+    [[ "$raw" == *'\"'* ]] && return 2
+    # 两种输出形态（`S-39` 报告 `S39-02`）：
+    #   逐行对象（v2 主流）：**原样逐行处理，绝不做 `},{` 替换**——一个对象里 Publishers 有两个
+    #     端口就会带 `},{`，替换会把它劈成两半，真实环境 `compose_ps` 恒判 2、健康等待永远超时。
+    #   数组形态（较早版本）：才需要按顶层对象切分，交给 `_compose_split_array`（深度感知）。
     raw="${raw#"${raw%%[![:space:]]*}"}"
-    [[ "$raw" == \[* ]] && raw="${raw#\[}"
-    [[ "$raw" == *\] ]] && raw="${raw%\]}"
-    [[ -n "${raw//[[:space:]]/}" ]] || return 1     # `[]` / `[ ]` = 空数组 = 明确无容器
-    raw="${raw//\},\{/$'}\n{'}"
+    if [[ "$raw" == \[* ]]; then
+        body="${raw#\[}"
+        body="${body%"${body##*[![:space:]]}"}"
+        # 以 `[` 开头却不以 `]` 收尾 = 输出被截断（后面可能还有对象没打出来）→ 判不了
+        [[ "$body" == *\] ]] || return 2
+        body="${body%\]}"
+        [[ -n "${body//[[:space:]]/}" ]] || return 1     # `[]` / `[ ]` = 空数组 = 明确无容器
+        objs="$(_compose_split_array "$body")" || return 2
+        [[ -n "${objs//[[:space:]]/}" ]] || return 2
+    else
+        objs="$raw"
+    fi
     while IFS= read -r line; do
         [[ -n "${line//[[:space:]]/}" ]] || continue
         # 审计 `B37-06`：stderr 合并进来后 `WARNING: ...` 也在这里。**只有以 `{` 开头的行**
@@ -249,7 +302,7 @@ _compose_ps_tsv() {
         [[ "$line" == *'}' ]] || return 2
         # 转义引号 = 这一行里有需要转义的字符串内容，扁平正则无法安全定位字段边界
         [[ "$line" == *'\"'* ]] && return 2
-        # 审计 `B37-07`：括号不平衡说明这一行不是完整的对象（多为 `},{` 切在了字符串内部）
+        # 审计 `B37-07`：括号不平衡说明这一行不是完整的对象（被切断的半截图）
         _compose_braces_balanced "$line" || return 2
         # 审计 `S38-01` ③：同一键出现两次（两个对象挤成一行、或同键写两遍）也是"不是对象"
         for k in Service Name Names State Health ID; do
@@ -270,7 +323,7 @@ _compose_ps_tsv() {
         [[ "$health" =~ $COMPOSE_HEALTH_RE ]] || return 2
         [[ -z "$cid" || "$cid" =~ $COMPOSE_ID_RE ]] || return 2
         printf '%s\t%s\t%s\t%s\t%s\n' "$svc" "$name" "$state" "$health" "$cid"
-    done <<< "$raw"
+    done <<< "$objs"
     (( emit > 0 )) || return 2      # 有输出但一个对象都没有 = 判不了（不是"没有容器"）
     return 0
 }

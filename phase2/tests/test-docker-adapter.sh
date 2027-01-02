@@ -668,9 +668,9 @@ docker_stub_reset
 printf '%s\n' "{\"Command\":\"echo }\",\"Health\":\"healthy\",\"ID\":\"$CID_A\",\"Name\":\"p2-prometheus\",\"Service\":\"prometheus\",\"State\":\"running\"}" \
     > "$STUB_STATE/compose_ps"
 expect_rc 0 "D-38 字符串里带 } 的完整对象照常解析（不因数字符误判成坏行）" compose_ps
-printf '%s\n' "[{\"Command\":\"a},{b\",\"Health\":\"healthy\",\"ID\":\"$CID_A\",\"Name\":\"p2-prometheus\",\"Service\":\"prometheus\",\"State\":\"running\"},{\"Command\":\"c\",\"Health\":\"healthy\",\"ID\":\"$CID_B\",\"Name\":\"p2-grafana\",\"Service\":\"grafana\",\"State\":\"running\"}]" \
+printf '%s\n' "[{\"Command\":\"a},{b\",\"Health\":\"healthy\",\"ID\":\"$CID_A\",\"Name\":\"p2-prometheus\",\"Service\":\"prometheus\",\"State\":\"running\"}" \
     > "$STUB_STATE/compose_ps"
-expect_rc 2 "D-38 按 },{ 拆分切进了字符串内部（有字符串被截断）→ 2，不把半截图当容器" compose_ps
+expect_rc 2 "D-38 数组被截断（括号/方括号配不平）→ 2，不把半截图当容器" compose_ps
 
 echo "== D-39 身份解析不受 CWD 文件名影响（审计 B37-01/02）=="
 GLOBDIR="$WORK/globdir"
@@ -756,5 +756,39 @@ expect_rc 2 "D-43 对象后面跟尾随垃圾（不以 } 收尾）→ 2" compose
 printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","Service":"grafana","State":"running"}' \
     > "$STUB_STATE/compose_ps"
 expect_rc 2 "D-43 同键出现两次（重复字段）→ 2，不取第一个就信" compose_ps
+
+echo "== D-44 重复键的空白形式（审计 S39-01）=="
+docker_stub_reset
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running","State" : "exited"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-44 \"State\" : \"exited\" 这种带空白的重复 State 也必须算重复 → 2（不许读成 healthy）" compose_ps
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","Service" : "grafana","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-44 \"Service\" : \"grafana\" 的重复 Service → 2" compose_ps
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State" : "running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-44 单键但写成 \"State\" : 形式 → 2（扁平解析只认紧凑写法，needs 转人工）" compose_ps
+printf '%s\n' '{"Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-44 正常单字段对象 → 0（新的计数方式不漏判、不误判）" compose_ps
+
+echo "== D-45 Publishers 嵌套数组与数组形态输出（审计 S39-02）=="
+PUB='{"Command":"x","Health":"healthy","ID":"abcdef123456","Name":"p2-grafana","Project":"phase2-monitor-stack","Publishers":[{"URL":"0.0.0.0","TargetPort":3000,"PublishedPort":3000,"Protocol":"tcp"},{"URL":"0.0.0.0","TargetPort":3001,"PublishedPort":3001,"Protocol":"tcp"}],"Service":"grafana","State":"running"}'
+docker_stub_reset
+printf '%s\n' "$PUB" > "$STUB_STATE/compose_ps"
+expect_out 0 "D-45 一个服务发布两个端口（Publishers 里就有 },{）→ 0，不再被劈成两半" compose_ps
+assert_eq "grafana" "$(printf '%s\n' "$LAST_OUT" | cut -f1)" "D-45 解析出的服务名正是 grafana（列没错位）"
+expect_rc 0 "D-45 这种行进得了健康等待（不会恒超时）" compose_wait_healthy 1 1
+docker_stub_reset
+{ printf '%s\n' "["
+  printf '  %s,\n' "$PUB"
+  printf '%s\n' '  {"Health":"healthy","ID":"abcdef123457","Name":"p2-prom","Service":"prometheus","State":"running"}'
+  printf '%s\n' "]"; } > "$STUB_STATE/compose_ps"
+expect_out 0 "D-45 数组形态 + 对象间空白换行 + 嵌套 Publishers → 0" compose_ps
+assert_eq "2" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-45 数组形态切出 2 个对象（不合并、不少算）"
+docker_stub_reset
+printf '%s\n' '[{"Command":"a},{b","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"},{"Health":"healthy","ID":"abcdef123457","Name":"p2-y","Service":"grafana","State":"running"}]' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-45 字符串里含 },{ 的合法数组 → 0（深度感知切分不切进字符串）" compose_ps
 
 finish_case "docker-adapter"
