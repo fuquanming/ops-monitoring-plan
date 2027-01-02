@@ -29,7 +29,8 @@ jobs:
           uname -a
           cd phase2
 
-          WORKROOT="/opt/phase2-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          WORKROOT="/workspace/phase2-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo install -d -o root -g root -m 755 /workspace
           sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 700 "$WORKROOT"
           export PHASE2_TEST_WORKROOT="$WORKROOT"
           printf "PHASE2_TEST_WORKROOT=%s\\n" "$PHASE2_TEST_WORKROOT"
