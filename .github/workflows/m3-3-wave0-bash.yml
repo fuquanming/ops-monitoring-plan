@@ -60,7 +60,7 @@ jobs:
           run_check "R-123..R-125 resource declaration tests" bash tests/test-resource-docker-types.sh
           # Exporter framework tests exercise real chown inside disposable fixtures.
           # Run this isolated test process as root; do not fake chown success.
-          run_check "focused exporter-framework regression tests (root for real chown)" sudo --preserve-env=PHASE2_TEST_WORKROOT bash tests/test-exporter-framework.sh
+          run_check "complete phase2 test suite (root for real chown fixtures)" sudo --preserve-env=PHASE2_TEST_WORKROOT bash tests/run-tests.sh
 
           printf '\n===== FINAL SUMMARY =====\n'
           printf 'CHECK_FAILURES=%s\n' "$failures"
