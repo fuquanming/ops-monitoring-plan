@@ -571,11 +571,18 @@ else
     fail "D-31 对象不存在时诊断不准确：$ABSENT_ERR"
 fi
 
-echo "== D-32 compose ps JSON 的注入面（审计 B-R3）=="
+echo "== D-32 compose ps JSON 的注入面（审计 B-R3；S-44 改判）=="
 docker_stub_reset
+# 审计 `S-44`：真机（Compose v2.33.1）的 `"Command":"\"/docker-entrypoint.…\""` 说明
+# "含 `\"` 就整段判 2" 拦的是正常输出。改判后这一条断言的是**伪字段进不来**，不是"有转义就拒绝"：
+# 值里那个 `\"Service\":\"grafana\"` 后面跟的是 `\` 而不是 `:`，所以既不计入重复键、也取不到值。
 printf '%s\n' '{"Command":"echo \"Service\":\"grafana\"","Health":"healthy","ID":"abc123456789","Name":"p2-x","Service":"prometheus","State":"running"}' \
     > "$STUB_STATE/compose_ps"
-expect_rc 2 "D-32 行内出现转义引号 → 2（不可信，不拿正则猜字段边界）" compose_ps
+expect_out 0 "D-32 值里嵌 \"Service\":\"grafana\" → 0，且取到的是真 Service（伪字段后跟 \\ 不是 :）" compose_ps
+assert_eq "prometheus" "$(printf '%s\n' "$LAST_OUT" | cut -f1)" "D-32 服务名没有被值里的伪字段替换"
+printf '%s\n' '{"Command":"echo \"Service\":\"grafana\"","Health":"healthy","ID":"abc123456789","Name":"p2-x","Service":"prometheus"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-32 转义把字符串撑开（少一个引号，行不闭合）→ 2（这才是该守的边界）" compose_ps
 docker_stub_reset
 printf '%s\n' '{"Health":"healthy","ID":"abc123456789","Name":"p2-x","Service":"prometheus","State":"weird"}' \
     > "$STUB_STATE/compose_ps"
@@ -852,9 +859,9 @@ expect_out 0 "D-48b 对象**内部**带 CRLF 折行 → 0（只折叠不判坏�
 assert_eq "prometheus" "$(printf '%s\n' "$LAST_OUT" | cut -f1)" "D-48b 折行没把列挤错位（服务名仍是 prometheus）"
 assert_eq "4" "$(printf '%s\n' "$LAST_OUT" | awk -F'\t' '{print NF}')" "D-48b 折行后仍是 4 列 TSV（compose_ps 只外露 Service/Name/State/Health）"
 assert_eq "5" "$(_compose_ps_tsv | awk -F'\t' '{print NF}')" "D-48b 内层 TSV 仍是 5 列（ID 列没被折行吃掉）"
-printf '%s\n' '[{"Command":"a[,]{},:{\"x\":1}","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
+printf '%s\n' '[{"Command":"a\"{\"","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
     > "$STUB_STATE/compose_ps"
-expect_rc 2 "D-50 数组形态里出现转义引号 → 2（保守拒绝，字符串边界不可信）" compose_ps
+expect_rc 0 "D-50 数组形态里值带转义引号 → 0（S-44 改判：真机正常输出就是这种）" compose_ps
 printf '%s\n' '[{"Command":"a[,]{}","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}]' \
     > "$STUB_STATE/compose_ps"
 expect_rc 0 "D-49 字符串里塞满括号和逗号 → 0（字符串内不参与结构判断）" compose_ps
@@ -873,6 +880,32 @@ expect_out 0 "D-52 60 个对象（约 6KB）的数组 → 0（规模上不报错
 assert_eq "60" "$(printf '%s\n' "$LAST_OUT" | grep -c .)" "D-52 60 个对象一个不少（不丢、不合并）"
 printf '%s\n' "[$BULK_OBJ,$BULK_OBJ,$BULK_OBJ]" > "$STUB_STATE/compose_ps"
 expect_rc 0 "D-52b 3 个对象的数组端到端 → 0" compose_ps
+
+echo "== D-54 真机形态：Compose v2.33.1 的转义引号（S-44）=="
+# 这一行是从 Ubuntu 实机 `docker compose -p phase2-probe ps --all --format json` 抄下来的形态：
+# 20 个字段、`ExitCode` 是数字、`Command` 的值本身带引号（→ 输出里出现 `\"`）、
+# `Labels` 里有 `\u003c` 转义、`Publishers` 是两端口（IPv4+IPv6）的对象数组。
+REAL_LINE='{"Command":"\"/bin/prometheus --config.file=/etc/prometheus/prometheus.yml\"","CreatedAt":"2027-01-02 15:33:14 +0800 CST","ExitCode":0,"Health":"starting","ID":"6370ce2f1441","Image":"prom/prometheus:v2.51.0","Labels":"maintainer=Prometheus \u003cprometheus-developers@googlegroups.com\u003e,com.docker.compose.project=phase2-monitor-stack,com.docker.compose.service=prometheus","LocalVolumes":"0","Mounts":"","Name":"phase2-monitor-stack-prometheus-1","Names":"phase2-monitor-stack-prometheus-1","Networks":"phase2-monitor-stack_monitoring","Ports":"0.0.0.0:9090-\u003e9090/tcp, :::9090-\u003e9090/tcp","Project":"phase2-monitor-stack","Publishers":[{"URL":"0.0.0.0","TargetPort":9090,"PublishedPort":9090,"Protocol":"tcp"},{"URL":"::","TargetPort":9090,"PublishedPort":9090,"Protocol":"tcp"}],"RunningFor":"5 seconds","Service":"prometheus","Size":"0B","State":"running","Status":"Up 5 seconds (health: starting)"}'
+docker_stub_reset
+printf '%s\n' "$REAL_LINE" > "$STUB_STATE/compose_ps"
+expect_out 0 "D-54 真机行（值里带 \"、Labels 带 \u003c、两端口 Publishers）→ 0（原来整段拒绝 `\"`，真实环境恒判 2）" compose_ps
+assert_eq "prometheus" "$(printf '%s\n' "$LAST_OUT" | cut -f1)" "D-54 服务名解析正确"
+assert_eq "phase2-monitor-stack-prometheus-1" "$(printf '%s\n' "$LAST_OUT" | cut -f2)" "D-54 容器名解析正确"
+assert_eq "starting" "$(printf '%s\n' "$LAST_OUT" | cut -f4)" "D-54 Health=starting 被识别（不是空）"
+printf '%s\n' "[$REAL_LINE]" > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-54 同一条真机行的数组形态 → 0" compose_ps
+printf '%s\n' '{"Command":"echo \"}\" and \"{\"","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 0 "D-54 值里有 \"}\" / \"{\" 也算得清括号（不会误判成坏行）" compose_ps
+printf '%s\n' '{"Command":"x\"Service\":\"evil\"","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_out 0 "D-54 值里伪造的 \"Service\":\"evil\" 不被采信 → 仍判 0" compose_ps
+assert_eq "prometheus" "$(printf '%s\n' "$LAST_OUT" | cut -f1)" "D-54 取到的仍是真 Service（伪字段后面跟的是 \\ 不是 :）"
+printf '%s\n' '{"Command":"a\","Health":"healthy","ID":"abcdef123456","Name":"p2-x","Service":"prometheus","State":"running"}' \
+    > "$STUB_STATE/compose_ps"
+expect_rc 2 "D-54 转义少一个（字符串真的没闭合）→ 2，不猜" compose_ps
+printf '%s\n' "$REAL_LINE" > "$STUB_STATE/compose_ps"
+expect_rc 1 "D-55 Health=starting 时 wait_healthy 不报 healthy（超时 1s → 1）" compose_wait_healthy 1 1
 
 finish_case "docker-adapter"
 
