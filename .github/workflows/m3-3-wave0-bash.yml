@@ -29,13 +29,22 @@ jobs:
           uname -a
           cd phase2
 
+          WORKROOT="/opt/phase2-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 700 "$WORKROOT"
+          export PHASE2_TEST_WORKROOT="$WORKROOT"
+          printf "PHASE2_TEST_WORKROOT=%s\\n" "$PHASE2_TEST_WORKROOT"
+
           failures=0
           run_check() {
             local label="$1"
             shift
             printf '\n===== BEGIN: %s =====\n' "$label"
-            "$@"
-            local rc=$?
+            local rc=0
+            if "$@"; then
+              rc=0
+            else
+              rc=$?
+            fi
             printf '===== END: %s (exit=%s) =====\n' "$label" "$rc"
             if (( rc != 0 )); then
               failures=$((failures + 1))
