@@ -357,7 +357,8 @@ _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失�
             continue
         fi
         [[ "${_L_OWNER[$ledger_i]}" == "$module_id" && "${_L_TYPE[$ledger_i]}" == "$type" \
-            && "${_L_NAME[$ledger_i]}" == "$name" && "${_L_STATE[$ledger_i]}" == "ACTIVE" ]] || {
+            && "${_L_NAME[$ledger_i]}" == "$name" && "${_L_DELETE[$ledger_i]}" == "$delete" \
+            && "${_L_STATE[$ledger_i]}" == "ACTIVE" ]] || {
             printf '[失败] 资源账本状态/OWNER/TYPE/NAME 不匹配，零删除：%s\n' "$res_id" >&2
             return 4
         }
@@ -416,7 +417,9 @@ _rx_teardown_one() { # <row> <module_id>：单资源 DELETING→删除→后探�
     i="$(_ledger_find_res "$res_id")" || return 0
     owner="${_L_OWNER[$i]}"; refs="${_L_REFS[$i]}"
     ident="${_L_IDENT[$i]}"; session="${_L_SESSION[$i]}"
-    [[ "$owner" == "$module_id" && "${_L_STATE[$i]}" == "ACTIVE" ]] || return 4
+    [[ "$owner" == "$module_id" && "${_L_TYPE[$i]}" == "$type" \
+        && "${_L_NAME[$i]}" == "$name" && "${_L_DELETE[$i]}" == "$delete" \
+        && "${_L_STATE[$i]}" == "ACTIVE" ]] || return 4
     txn_id="$(ledger_txn_begin uninstall "$res_id")" || return 5
     if ! ledger_put "$res_id" "$type" "$name" "$owner" "$refs" DELETING "$delete" "$ident" "$session" "$txn_id"; then
         printf '[失败] 写入 DELETING 失败；资源未删除：%s\n' "$res_id" >&2
@@ -485,8 +488,10 @@ rx_status() { # <module_dir> <module_id>：只读比较声明/账本/实际资�
             continue
         fi
         ident="${_L_IDENT[$idx]}"; session="${_L_SESSION[$idx]}"
-        if [[ "${_L_OWNER[$idx]}" != "$module_id" || "${_L_STATE[$idx]}" != ACTIVE ]]; then
-            printf '[状态] id=%s state=%s owner=%s（非 ACTIVE/非本模块）\n' "$res_id" "${_L_STATE[$idx]}" "${_L_OWNER[$idx]}"
+        if [[ "${_L_OWNER[$idx]}" != "$module_id" || "${_L_TYPE[$idx]}" != "$type" \
+            || "${_L_NAME[$idx]}" != "$name" || "${_L_DELETE[$idx]}" != "$delete" \
+            || "${_L_STATE[$idx]}" != ACTIVE ]]; then
+            printf '[状态] id=%s state=%s owner=%s（声明/账本不一致或非 ACTIVE）\n' "$res_id" "${_L_STATE[$idx]}" "${_L_OWNER[$idx]}"
             rc=1
             continue
         fi
@@ -516,7 +521,14 @@ rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败�
     for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
         IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
         ledger_i="$(_ledger_find_res "$res_id")" || continue
-        [[ "${_L_OWNER[$ledger_i]}" == "$module_id" && "${_L_STATE[$ledger_i]}" == ACTIVE ]] || continue
+        [[ "${_L_OWNER[$ledger_i]}" == "$module_id" && "${_L_TYPE[$ledger_i]}" == "$type" \
+            && "${_L_NAME[$ledger_i]}" == "$name" && "${_L_DELETE[$ledger_i]}" == "$delete" \
+            && "${_L_STATE[$ledger_i]}" == ACTIVE ]] || {
+            audit_log manifest-pending "ledger-mismatch:$res_id" 1
+            printf '[失败] manifest 同步发现声明与账本不一致：%s\n' "$res_id" >&2
+            rc=1
+            continue
+        }
         case "$type" in dir|file|docker-network|docker-image) : ;; *) continue ;; esac
         if ! ( manifest_add "$type" "$name" "$extra" ); then
             audit_log manifest-pending "add:$res_id" 1
