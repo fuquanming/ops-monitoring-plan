@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # =============================================================================
-# 用途：验证 M3-3-C 资源执行层的只读计划与 AFTER 拓扑排序。
+# 用途：验证 M3-3-C 资源执行层的计划、分阶段 apply、逆序回滚、
+#       只读 status、teardown 全表闸门与 A-11/A-12 失败语义。
 # 参数：无。
 # 退出码：0=全部断言通过；1=至少一项失败；初始化失败返回非 0。
-# 依赖：Bash、仓库 test-helpers.sh、GNU coreutils/findutils、grep、realpath。
-#       只运行隔离 fixture，不调用 Docker，不写账本或 manifest。
+# 依赖：Bash、仓库 test-helpers.sh、GNU coreutils/findutils、grep、realpath、
+#       sha256sum、Docker Adapter 桩；不连接 Docker daemon、不操作生产路径。
+#       所有写入仅发生在隔离 fixture，完整打印每次 probe 输出和退出码。
 # =============================================================================
 set -uo pipefail
 
@@ -247,6 +249,36 @@ after_ledger="$(sha256sum "$LEDGER_FILE" | cut -d' ' -f1)"
 after_manifest="$(sha256sum "$P1_MANIFEST" | cut -d' ' -f1)"
 [[ "$before_ledger" == "$after_ledger" && "$before_manifest" == "$after_manifest" ]] || { ledger_unlock; exit 84; }
 echo STATUS_READ_ONLY=PASS
+
+# foreign REF 检查必须使用本轮 ledger_load 的内存快照。
+# 模拟旧 helper 的“读取失败却返回 1”，执行层仍必须识别外部引用并零删除。
+ledger_ref_add net_monitor external_consumer || { ledger_unlock; exit 93; }
+ledger_foreign_refs() { printf '[桩] 模拟 foreign refs 查询失败\\n' >&2; return 1; }
+rx_teardown "$MODULE" test_module; foreign_gate_rc=$?
+docker_res_exists network monitoring; foreign_network_rc=$?
+[[ "$foreign_gate_rc" -eq 4 && "$foreign_network_rc" -eq 0 ]] || {
+    printf 'FOREIGN_REF_GATE=FAIL rc=%s network_rc=%s\\n' "$foreign_gate_rc" "$foreign_network_rc"
+    ledger_unlock
+    exit 94
+}
+echo FOREIGN_REF_FAIL_CLOSED=PASS
+unset -f ledger_foreign_refs
+ledger_ref_remove net_monitor external_consumer || { ledger_unlock; exit 95; }
+
+# DELETE=manual 只是不删除，不代表可以跳过目录身份核验。
+mv "$P1_ROOT/data/manual" "$P1_ROOT/data/manual-original" || { ledger_unlock; exit 96; }
+mkdir -m 755 "$P1_ROOT/data/manual" || { ledger_unlock; exit 97; }
+rx_teardown "$MODULE" test_module; manual_gate_rc=$?
+docker_res_exists network monitoring; manual_network_rc=$?
+[[ "$manual_gate_rc" -eq 4 && "$manual_network_rc" -eq 0 ]] || {
+    printf 'MANUAL_IDENTITY_GATE=FAIL rc=%s network_rc=%s\\n' "$manual_gate_rc" "$manual_network_rc"
+    ledger_unlock
+    exit 98
+}
+echo MANUAL_IDENTITY_FAIL_CLOSED=PASS
+rmdir "$P1_ROOT/data/manual" || { ledger_unlock; exit 99; }
+mv "$P1_ROOT/data/manual-original" "$P1_ROOT/data/manual" || { ledger_unlock; exit 100; }
+
 touch "$P1_ROOT/data/compose/preflight-blocker"
 rx_teardown "$MODULE" test_module; preflight_rc=$?
 docker_res_exists network monitoring; preflight_network_rc=$?
@@ -277,6 +309,8 @@ TEARDOWN_SCRIPT
     printf '[执行] C-RX-06 status/teardown（退出码 %s）\n%s\n' "$teardown_rc" "$teardown_output"
     if [[ "$teardown_rc" -eq 0 \
         && "$teardown_output" == *"STATUS_READ_ONLY=PASS"* \
+        && "$teardown_output" == *"FOREIGN_REF_FAIL_CLOSED=PASS"* \
+        && "$teardown_output" == *"MANUAL_IDENTITY_FAIL_CLOSED=PASS"* \
         && "$teardown_output" == *"IMAGE_KEEP_STATE=ACTIVE"* \
         && "$teardown_output" == *"MANUAL_DIR_STATE=ACTIVE"* \
         && "$teardown_output" == *"NETWORK_ROW=absent"* \
