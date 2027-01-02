@@ -4,8 +4,11 @@
 #   R-117 网络删除按 Engine ID（不是名字）、T-07 同名网络被替换、T-08 容器重建不改判据，
 #   以及三态探测（EXISTS_MATCH / EXISTS_FOREIGN / UNREACHABLE）各自用例。
 # 另附 compose 版本硬门槛、`-p`/`-f` 必带、ps 解析与 wait_healthy 的本地分支。
-# 不在本文件判的：真实 Docker daemon 行为、compose v2 真实输出形态、网络命名空间语义
+# 不在本文件判的：真实 Docker daemon 行为、网络命名空间语义
 #   （§9.4 `[待实机验证]`，本地只判"实参是什么"与"桩摆出的时序下返回什么"）。
+# 真实 `compose ps --format json` 的形态已在目标机取到（§13 `S-44`/`S-45`）：逐行对象、
+#   值里带 `\"`、`Publishers` 两端口=4 个对象、无 healthcheck 时 `Health` 为空；
+#   `D-45`/`D-54` 的夹具就是照那一行抄的，不是凭空构造的形态。
 set -uo pipefail
 # 与 A 批一致：建目录前压住 umask（ledger.sh 载入后会变成 077，快照必须提前取）
 umask 022
