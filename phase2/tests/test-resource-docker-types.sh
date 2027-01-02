@@ -72,7 +72,7 @@ run_resource_case() {
     printf '%s\n' "$declaration" > "$MODULE/resources.conf"
     output="$(bash "$PROBE" "$DEPLOY_COPY" "$ROOT" "$MODULE" 2>&1)"
     actual_rc=$?
-    printf "[执行] %s（退出码 %s）\\n%s\\n" "$label" "$actual_rc" "$output"
+    printf "[执行] %s（退出码 %s）\n%s\n" "$label" "$actual_rc" "$output"
 
     if [[ "$actual_rc" -ne "$expected_rc" ]]; then
         fail "$label（期望退出码 $expected_rc，实际 $actual_rc）；输出：$output"
@@ -85,10 +85,10 @@ run_resource_case() {
         else
             fail "$label（期望 COUNT=1 且记录为 $expected_row；实际输出：$output）"
         fi
-    elif [[ "$output" == *"ROW="* ]]; then
-        fail "$label（非法声明不应产生资源记录；实际输出：$output）"
+    elif [[ "$output" == *"COUNT=0"* && "$output" != *"ROW="* ]]; then
+        pass "$label（非法声明被拒绝，RES_COUNT=0 且没有资源记录）"
     else
-        pass "$label（非法声明被拒绝，未产生资源记录）"
+        fail "$label（期望 RES_COUNT=0 且没有 RES_ROWS；实际输出：$output）"
     fi
 }
 
@@ -108,13 +108,13 @@ run_resource_case \
 
 printf '\n== R-125：两类 Docker 声明的非法字段 fail-closed ==\n'
 run_resource_case \
-    "R-125a docker-image 含空格的引用" 1 \
+    "R-125a docker-image 含空格的引用" 4 \
     "img_bad|docker-image|registry.example/team/prometheus image|-|ensure|keep|-" ""
 run_resource_case \
-    "R-125b docker-network 非法名称" 1 \
+    "R-125b docker-network 非法名称" 4 \
     "net_bad|docker-network|bad/network|-|create|exact|-" ""
 run_resource_case \
-    "R-125c docker-network 非法 EXTRA" 1 \
+    "R-125c docker-network 非法 EXTRA" 4 \
     "net_extra|docker-network|monitoring|unexpected|create|exact|-" ""
 
 finish_case "resource-docker-types"
