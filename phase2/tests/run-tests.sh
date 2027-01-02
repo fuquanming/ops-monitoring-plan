@@ -95,7 +95,7 @@ run_group "resource-docker-types（R-123…R-125 声明解析）" bash "$SCRIPT_
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
 run_group "ledger（M3-3-A 账本层：R-103/109/110/115/118/119）" bash "$SCRIPT_DIR/test-ledger.sh"
 run_group "docker-adapter（M3-3-B 适配器：R-117/T-07/T-08/三态探测）" bash "$SCRIPT_DIR/test-docker-adapter.sh"
-run_group "resource-exec（M3-3-C 只读计划与 AFTER 拓扑）" bash "$SCRIPT_DIR/test-resource-exec.sh"
+run_group "resource-exec（M3-3-C 计划/apply/rollback/teardown/status）" bash "$SCRIPT_DIR/test-resource-exec.sh"
 
 if [[ $failed -eq 0 ]]; then
     exit 0
