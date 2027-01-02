@@ -34,7 +34,7 @@ run_group() {
     fi
 }
 
-# 既有页脚的提取：九组汇总（M3-3-A 起新增 ledger 组、M3-3-B 起新增 docker-adapter 组）
+# 既有页脚的提取：十组汇总（新增 M3-3 波次 0 Docker resources 声明测试组）
 #   + 启动清理告警数 + 证据位置提示
 print_footer() {
     printf '\n==============================================================\n'
@@ -84,6 +84,7 @@ run_group "manifest（混合/根目录/损坏/缺函数）" bash "$SCRIPT_DIR/te
 run_group "tar-safety（纯 Bash + GNU tar）" bash "$SCRIPT_DIR/test-tar-safety.sh"
 run_group "signals（INT/TERM/HUP 回滚）" bash "$SCRIPT_DIR/test-signals.sh"
 run_group "exporter-framework（N-T1…N-T75 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
+run_group "resource-docker-types（R-123…R-125 声明解析）" bash "$SCRIPT_DIR/test-resource-docker-types.sh"
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
 run_group "ledger（M3-3-A 账本层：R-103/109/110/115/118/119）" bash "$SCRIPT_DIR/test-ledger.sh"
 run_group "docker-adapter（M3-3-B 适配器：R-117/T-07/T-08/三态探测）" bash "$SCRIPT_DIR/test-docker-adapter.sh"
