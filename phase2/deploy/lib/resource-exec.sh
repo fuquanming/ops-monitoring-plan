@@ -332,40 +332,44 @@ rx_rollback() { # <module_id>：Compose/selfcheck 阶段失败时，由调用方
 }
 
 _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失败则零删除。
-    local module_id="$1" i res_id type name delete ident session rc foreign
+    local module_id="$1" row_i ledger_i res_id type name extra action delete after ident session rc foreign children
     ledger_load || return 5
-    for ((i = 0; i < RES_COUNT; i++)); do
-        IFS='|' read -r res_id type name _ extra_action delete _after <<< "${RES_ROWS[$i]}"
-        if ! _ledger_find_res "$res_id" >/dev/null 2>&1; then
+    for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
+        IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
+        if ! ledger_i="$( _ledger_find_res "$res_id" )"; then
             printf '[保留] 无账本行，不接管也不删除：%s\n' "$res_id"
             continue
         fi
-        i="$(_ledger_find_res "$res_id")" || return 5
-        [[ "${_L_OWNER[$i]}" == "$module_id" && "${_L_TYPE[$i]}" == "$type" \
-            && "${_L_NAME[$i]}" == "$name" && "${_L_STATE[$i]}" == "ACTIVE" ]] || {
+        [[ "${_L_OWNER[$ledger_i]}" == "$module_id" && "${_L_TYPE[$ledger_i]}" == "$type" \
+            && "${_L_NAME[$ledger_i]}" == "$name" && "${_L_STATE[$ledger_i]}" == "ACTIVE" ]] || {
             printf '[失败] 资源账本状态/OWNER/TYPE/NAME 不匹配，零删除：%s\n' "$res_id" >&2
             return 4
         }
+        delete="${_L_DELETE[$ledger_i]}"
+        if [[ "$delete" == keep || "$delete" == manual ]]; then
+            printf '[保留] DELETE=%s，卸载不删除：%s\n' "$delete" "$res_id"
+            continue
+        fi
         foreign="$(ledger_foreign_refs "$res_id" "$module_id" 2>/dev/null)"
         if [[ -n "$foreign" ]]; then
             printf '[失败] 资源仍被其他模块引用，零删除：%s；引用=%s\n' "$res_id" "${foreign//$'\n'/,}" >&2
             return 4
         fi
-        delete="${_L_DELETE[$i]}"
-        if [[ "$delete" == keep || "$delete" == manual ]]; then
-            printf '[保留] DELETE=%s，卸载不删除：%s\n' "$delete" "$res_id"
-            continue
-        fi
         case "$type" in
             dir)
-                ident="${_L_IDENT[$i]}"
+                ident="${_L_IDENT[$ledger_i]}"
                 [[ "$(_rx_dir_identity "$name" 2>/dev/null)" == "$ident" ]] || {
                     printf '[失败] 目录身份变化或无法读取，零删除：%s\n' "$name" >&2
                     return 4
                 }
+                children="$(find "$name" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 4
+                [[ -z "$children" ]] || {
+                    printf '[失败] 目录非空，卸载前置检查拒绝整批删除：%s\n' "$name" >&2
+                    return 4
+                }
                 ;;
             docker-network)
-                ident="${_L_IDENT[$i]}"; session="${_L_SESSION[$i]}"
+                ident="${_L_IDENT[$ledger_i]}"; session="${_L_SESSION[$ledger_i]}"
                 rc=0; ledger_probe_resource "$type" "$name" "$ident" "$session" >/dev/null || rc=$?
                 (( rc == 0 )) || {
                     printf '[失败] 网络归属探测非 MATCH（rc=%s），零删除：%s\n' "$rc" "$name" >&2
@@ -383,7 +387,6 @@ _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失�
     done
     return 0
 }
-
 _rx_teardown_one() { # <row> <module_id>：单资源 DELETING→删除→后探测→专用清账。
     local row="$1" module_id="$2"
     local res_id type name extra action delete after i owner refs ident session txn_id rc=0
@@ -487,17 +490,18 @@ rx_status() { # <module_dir> <module_id>：只读比较声明/账本/实际资�
     return "$rc"
 }
 
-rx_manifest_sync() { # <module_id>：仅同步该模块 ACTIVE 账本行；失败只记 manifest-pending，不回滚资源。
-    local module_id="${1:-}" i type name extra res_id rc=0
-    [[ -n "$module_id" ]] || { printf '[失败] rx_manifest_sync 缺少 module_id\n' >&2; return 1; }
+rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败只记 manifest-pending，不回滚资源。
+    local module_dir="${1:-}" module_id="${2:-}" row_i res_id type name extra action delete after ledger_i rc=0
+    [[ -n "$module_dir" && -n "$module_id" ]] || { printf '[失败] rx_manifest_sync 缺少 module_dir/module_id\n' >&2; return 1; }
     _ledger_require_lock || { printf '[失败] rx_manifest_sync 要求调用方先持有 ledger_lock\n' >&2; return 5; }
     declare -F manifest_add >/dev/null 2>&1 || { printf '[失败] manifest_add 未加载；请先 source lib/manifest.sh\n' >&2; return 5; }
+    resources_load "$module_dir" "$module_id" || return $?
     ledger_load || return 5
-    for ((i = 0; i < _L_N_RES; i++)); do
-        [[ "${_L_OWNER[$i]}" == "$module_id" && "${_L_STATE[$i]}" == ACTIVE ]] || continue
-        type="${_L_TYPE[$i]}"; name="${_L_NAME[$i]}"; res_id="${_L_RES_ID[$i]}"
+    for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
+        IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
+        ledger_i="$(_ledger_find_res "$res_id")" || continue
+        [[ "${_L_OWNER[$ledger_i]}" == "$module_id" && "${_L_STATE[$ledger_i]}" == ACTIVE ]] || continue
         case "$type" in dir|file|docker-network|docker-image) : ;; *) continue ;; esac
-        extra="-"
         if ! ( manifest_add "$type" "$name" "$extra" ); then
             audit_log manifest-pending "add:$res_id" 1
             printf '[失败] manifest 登记失败；资源保持 ACTIVE，不回滚：%s\n' "$res_id" >&2
