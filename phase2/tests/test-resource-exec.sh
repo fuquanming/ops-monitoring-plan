@@ -229,6 +229,7 @@ open_tid="$(ledger_txn_begin install net_monitor)" || { ledger_unlock; exit 82; 
 rx_apply "$MODULE" test_module C; open_apply_rc=$?
 rx_manifest_sync "$MODULE" test_module; open_sync_rc=$?
 [[ $open_apply_rc -eq 3 && $open_sync_rc -eq 3 ]] || { ledger_unlock; exit 83; }
+echo OPEN_TXN_GUARD=PASS
 ledger_txn_end "$open_tid" aborted || { ledger_unlock; exit 84; }
 rx_manifest_sync "$MODULE" test_module || { ledger_unlock; exit 85; }
 before_ledger="$(sha256sum "$LEDGER_FILE" | cut -d' ' -f1)"
@@ -242,6 +243,7 @@ touch "$P1_ROOT/data/compose/preflight-blocker"
 rx_teardown "$MODULE" test_module; preflight_rc=$?
 docker_res_exists network monitoring; preflight_network_rc=$?
 [[ $preflight_rc -eq 4 && $preflight_network_rc -eq 0 && -d "$P1_ROOT/data/compose" ]] || { ledger_unlock; exit 86; }
+echo ZERO_DELETE_PREFLIGHT=PASS
 rm -f -- "$P1_ROOT/data/compose/preflight-blocker"
 rx_teardown "$MODULE" test_module || { rc=$?; ledger_unlock; exit "$rc"; }
 ledger_load || { ledger_unlock; exit 87; }
@@ -271,7 +273,9 @@ TEARDOWN_SCRIPT
         && "$teardown_output" == *"MANUAL_DIR_STATE=ACTIVE"* \
         && "$teardown_output" == *"NETWORK_ROW=absent"* \
         && "$teardown_output" == *"BASE_DIR_ROW=absent"* \
-        && "$teardown_output" == *"OPEN_TXN_COUNT=0"* ]]; then
+        && "$teardown_output" == *"OPEN_TXN_COUNT=0"* \
+        && "$teardown_output" == *"OPEN_TXN_GUARD=PASS"* \
+        && "$teardown_output" == *"ZERO_DELETE_PREFLIGHT=PASS"* ]]; then
         pass "C-RX-06 status 零写入；teardown 删除 exact 资源并保留 keep/manual 记录"
     else
         fail "C-RX-06 status/teardown 结果不符合契约（rc=$teardown_rc）：$teardown_output"
