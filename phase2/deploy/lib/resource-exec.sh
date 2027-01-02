@@ -297,6 +297,21 @@ _rx_rollback_applied() { # <module_id>：逆序回滚本轮新建的 exact 资�
     return "$rc"
 }
 
+_rx_has_open_txn_for_module() { # <module_id>：声明资源仍有关联 open TXN 时返回 1。
+    local module_id="$1" txn_i row_i txn_res row_id row_type row_name row_extra row_action row_delete row_after
+    for ((txn_i = 0; txn_i < _L_N_TXN; txn_i++)); do
+        [[ "${_L_TXN_STATE[$txn_i]}" == open ]] || continue
+        txn_res="${_L_TXN_RES[$txn_i]}"
+        for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
+            IFS='|' read -r row_id row_type row_name row_extra row_action row_delete row_after <<< "${RES_ROWS[$row_i]}"
+            if [[ "$row_id" == "$txn_res" ]]; then
+                printf '[失败] 模块资源仍有关联 open TXN：res_id=%s txn_id=%s；先执行恢复/人工核验\n' "$txn_res" "${_L_TXN_ID[$txn_i]}" >&2
+                return 1
+            fi
+        done
+    done
+    return 0
+}
 rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/镜像。
     local module_dir="${1:-}" module_id="${2:-}" phase="${3:-}" i row rc=0
     [[ "$phase" =~ ^(A|B|C)$ ]] || { printf '[失败] rx_apply 阶段必须是 A/B/C，实际=%s\n' "$phase" >&2; return 1; }
@@ -307,18 +322,18 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
         return $?
     fi
     _ledger_require_lock || { printf '[失败] rx_apply 要求调用方先持有 ledger_lock\n' >&2; return 5; }
-    if [[ "$phase" == A ]]; then
-        RX_APPLIED_IDS=()
-        RX_APPLIED_MODULE="$module_id"
-    elif [[ -n "$RX_APPLIED_MODULE" && "$RX_APPLIED_MODULE" != "$module_id" ]]; then
+    if [[ -n "$RX_APPLIED_MODULE" && "$RX_APPLIED_MODULE" != "$module_id" ]]; then
         printf '[失败] rx_apply 阶段模块与当前事务不一致：%s != %s\n' "$module_id" "$RX_APPLIED_MODULE" >&2
         return 4
-    else
+    fi
+    if [[ -z "$RX_APPLIED_MODULE" ]]; then
+        RX_APPLIED_IDS=()
         RX_APPLIED_MODULE="$module_id"
     fi
     resources_load "$module_dir" "$module_id" || return $?
     _rx_plan_order || return $?
     ledger_load || return 5
+    _rx_has_open_txn_for_module "$module_id" || return 3
     for i in "${RX_ORDER[@]}"; do
         row="${RES_ROWS[$i]}"
         if _rx_apply_one "$row" "$phase" "$module_id"; then
@@ -349,17 +364,53 @@ rx_rollback() { # <module_id>：Compose/selfcheck 阶段失败时，由调用方
 
 _rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失败则零删除。
     local module_id="$1" row_i ledger_i res_id type name extra action delete after ident session rc foreign children
+    local ledger_row_i declared
     ledger_load || return 5
+    _rx_has_open_txn_for_module "$module_id" || return 4
+    for ((ledger_row_i = 0; ledger_row_i < _L_N_RES; ledger_row_i++)); do
+        [[ "${_L_OWNER[$ledger_row_i]}" == "$module_id" ]] || continue
+        [[ "${_L_TYPE[$ledger_row_i]}" == compose-project ]] && continue
+        declared=0
+        for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
+            IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
+            [[ "$res_id" == "${_L_RES_ID[$ledger_row_i]}" ]] && declared=1
+        done
+        (( declared == 1 )) || {
+            printf '[失败] 账本存在未在 resources.conf 声明的模块资源，零删除：%s\n' "${_L_RES_ID[$ledger_row_i]}" >&2
+            return 4
+        }
+    done
     for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
         IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
-        if ! ledger_i="$( _ledger_find_res "$res_id" )"; then
-            printf '[保留] 无账本行，不接管也不删除：%s\n' "$res_id"
-            continue
+        if ! ledger_i="$(_ledger_find_res "$res_id")"; then
+            case "$type:$delete" in
+                docker-image:keep|dir:manual)
+                    printf '[保留] 无账本行的 keep/manual 声明不接管：%s\n' "$res_id"
+                    continue
+                    ;;
+                dir:exact|file:exact)
+                    if [[ -e "$name" || -L "$name" ]]; then
+                        printf '[失败] 目标存在但账本无记录，按他方资源拒绝卸载：%s\n' "$name" >&2
+                        return 4
+                    fi
+                    continue
+                    ;;
+                docker-network:exact)
+                    rc=0; docker_res_exists network "$name" || rc=$?
+                    (( rc == 1 )) && continue
+                    printf '[失败] 网络无账本记录且不能确认 ABSENT（rc=%s），零删除：%s\n' "$rc" "$name" >&2
+                    return 4
+                    ;;
+                *)
+                    printf '[失败] 声明资源无账本行，零删除：%s\n' "$res_id" >&2
+                    return 4
+                    ;;
+            esac
         fi
         [[ "${_L_OWNER[$ledger_i]}" == "$module_id" && "${_L_TYPE[$ledger_i]}" == "$type" \
             && "${_L_NAME[$ledger_i]}" == "$name" && "${_L_DELETE[$ledger_i]}" == "$delete" \
             && "${_L_STATE[$ledger_i]}" == "ACTIVE" ]] || {
-            printf '[失败] 资源账本状态/OWNER/TYPE/NAME 不匹配，零删除：%s\n' "$res_id" >&2
+            printf '[失败] 资源账本状态/OWNER/TYPE/NAME/DELETE 不匹配，零删除：%s\n' "$res_id" >&2
             return 4
         }
         delete="${_L_DELETE[$ledger_i]}"
@@ -518,6 +569,7 @@ rx_manifest_sync() { # <module_dir> <module_id>：同步 ACTIVE 声明；失败�
     declare -F manifest_add >/dev/null 2>&1 || { printf '[失败] manifest_add 未加载；请先 source lib/manifest.sh\n' >&2; return 5; }
     resources_load "$module_dir" "$module_id" || return $?
     ledger_load || return 5
+    _rx_has_open_txn_for_module "$module_id" || return 3
     for ((row_i = 0; row_i < RES_COUNT; row_i++)); do
         IFS='|' read -r res_id type name extra action delete after <<< "${RES_ROWS[$row_i]}"
         ledger_i="$(_ledger_find_res "$res_id")" || continue
