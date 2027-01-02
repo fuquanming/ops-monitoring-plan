@@ -12,7 +12,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
 
-if ! new_workspace >/dev/null; then
+if ! new_workspace; then
     printf '[失败] 无法创建受管测试工作区；检查 tests/.tmp 与工作根权限\n' >&2
     exit 1
 fi
@@ -72,6 +72,7 @@ run_resource_case() {
     printf '%s\n' "$declaration" > "$MODULE/resources.conf"
     output="$(bash "$PROBE" "$DEPLOY_COPY" "$ROOT" "$MODULE" 2>&1)"
     actual_rc=$?
+    printf "[执行] %s（退出码 %s）\\n%s\\n" "$label" "$actual_rc" "$output"
 
     if [[ "$actual_rc" -ne "$expected_rc" ]]; then
         fail "$label（期望退出码 $expected_rc，实际 $actual_rc）；输出：$output"
