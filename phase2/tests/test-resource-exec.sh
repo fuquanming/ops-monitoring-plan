@@ -127,7 +127,7 @@ EOF
 #!/usr/bin/env bash
 set -uo pipefail
 DEPLOY="$1" ROOT="$2" MODULE="$3"
-export P1_ROOT="$ROOT" P1_DRY_RUN=0
+export P1_ROOT="$ROOT" P1_DRY_RUN=0 P1_AUDIT_LOG="$ROOT/audit.log"
 export DOCKER_NETWORK_SUBNET=172.31.240.0/24 DOCKER_GW_IP=172.31.240.1
 source "$DEPLOY/lib/paths.sh" || exit 90
 source "$DEPLOY/lib/lib.sh" || exit 91
