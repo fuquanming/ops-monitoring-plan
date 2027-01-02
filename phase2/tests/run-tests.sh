@@ -83,7 +83,14 @@ run_group "online-install（自动探测在线安装/SHA256）" bash "$SCRIPT_DI
 run_group "manifest（混合/根目录/损坏/缺函数）" bash "$SCRIPT_DIR/test-manifest.sh"
 run_group "tar-safety（纯 Bash + GNU tar）" bash "$SCRIPT_DIR/test-tar-safety.sh"
 run_group "signals（INT/TERM/HUP 回滚）" bash "$SCRIPT_DIR/test-signals.sh"
-run_group "exporter-framework（N-T1…N-T75 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
+# exporter-framework fixtures deliberately exercise real chown; on hosted CI the
+# suite itself remains unprivileged, while this one isolated group may opt into root.
+if [[ "${PHASE2_TEST_EXPORTER_AS_ROOT:-0}" == "1" ]]; then
+    run_group "exporter-framework（N-T1…N-T75 + 平台用例；仅此组提权）" \
+        sudo --preserve-env=PHASE2_TEST_WORKROOT bash "$SCRIPT_DIR/test-exporter-framework.sh"
+else
+    run_group "exporter-framework（N-T1…N-T75 + 平台用例）" bash "$SCRIPT_DIR/test-exporter-framework.sh"
+fi
 run_group "resource-docker-types（R-123…R-125 声明解析）" bash "$SCRIPT_DIR/test-resource-docker-types.sh"
 run_group "rollback-failures（exit 3 失败注入）" bash "$SCRIPT_DIR/test-rollback-failures.sh"
 run_group "ledger（M3-3-A 账本层：R-103/109/110/115/118/119）" bash "$SCRIPT_DIR/test-ledger.sh"
