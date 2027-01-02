@@ -323,3 +323,188 @@ rx_apply() { # <module_dir> <module_id> <A|B|C>：按阶段应用目录/网络/�
     done
     return 0
 }
+
+rx_rollback() { # <module_id>：Compose/selfcheck 阶段失败时，由调用方回滚本进程 rx_apply 创建的资源。
+    local module_id="${1:-}"
+    [[ -n "$module_id" ]] || { printf '[失败] rx_rollback 缺少 module_id\n' >&2; return 1; }
+    _ledger_require_lock || { printf '[失败] rx_rollback 要求调用方先持有 ledger_lock\n' >&2; return 5; }
+    _rx_rollback_applied
+}
+
+_rx_teardown_preflight() { # <module_id>：全表只读闸门，任何一项失败则零删除。
+    local module_id="$1" i res_id type name delete ident session rc foreign
+    ledger_load || return 5
+    for ((i = 0; i < RES_COUNT; i++)); do
+        IFS='|' read -r res_id type name _ extra_action delete _after <<< "${RES_ROWS[$i]}"
+        if ! _ledger_find_res "$res_id" >/dev/null 2>&1; then
+            printf '[保留] 无账本行，不接管也不删除：%s\n' "$res_id"
+            continue
+        fi
+        i="$(_ledger_find_res "$res_id")" || return 5
+        [[ "${_L_OWNER[$i]}" == "$module_id" && "${_L_TYPE[$i]}" == "$type" \
+            && "${_L_NAME[$i]}" == "$name" && "${_L_STATE[$i]}" == "ACTIVE" ]] || {
+            printf '[失败] 资源账本状态/OWNER/TYPE/NAME 不匹配，零删除：%s\n' "$res_id" >&2
+            return 4
+        }
+        foreign="$(ledger_foreign_refs "$res_id" "$module_id" 2>/dev/null)"
+        if [[ -n "$foreign" ]]; then
+            printf '[失败] 资源仍被其他模块引用，零删除：%s；引用=%s\n' "$res_id" "${foreign//$'\n'/,}" >&2
+            return 4
+        fi
+        delete="${_L_DELETE[$i]}"
+        if [[ "$delete" == keep || "$delete" == manual ]]; then
+            printf '[保留] DELETE=%s，卸载不删除：%s\n' "$delete" "$res_id"
+            continue
+        fi
+        case "$type" in
+            dir)
+                ident="${_L_IDENT[$i]}"
+                [[ "$(_rx_dir_identity "$name" 2>/dev/null)" == "$ident" ]] || {
+                    printf '[失败] 目录身份变化或无法读取，零删除：%s\n' "$name" >&2
+                    return 4
+                }
+                ;;
+            docker-network)
+                ident="${_L_IDENT[$i]}"; session="${_L_SESSION[$i]}"
+                rc=0; ledger_probe_resource "$type" "$name" "$ident" "$session" >/dev/null || rc=$?
+                (( rc == 0 )) || {
+                    printf '[失败] 网络归属探测非 MATCH（rc=%s），零删除：%s\n' "$rc" "$name" >&2
+                    return 4
+                }
+                ;;
+            file)
+                printf '[说明] 文件由 stack_files_remove 按指纹单独处理：%s\n' "$res_id"
+                ;;
+            *)
+                printf '[失败] C 批不支持该资源类型的自动卸载：%s (%s)\n' "$res_id" "$type" >&2
+                return 5
+                ;;
+        esac
+    done
+    return 0
+}
+
+_rx_teardown_one() { # <row> <module_id>：单资源 DELETING→删除→后探测→专用清账。
+    local row="$1" module_id="$2"
+    local res_id type name extra action delete after i owner refs ident session txn_id rc=0
+    IFS='|' read -r res_id type name extra action delete after <<< "$row"
+    case "$type:$delete" in
+        docker-image:keep|dir:manual|file:*) return 0 ;;
+        dir:exact|docker-network:exact) : ;;
+        *) return 5 ;;
+    esac
+    ledger_load || return 5
+    i="$(_ledger_find_res "$res_id")" || return 0
+    owner="${_L_OWNER[$i]}"; refs="${_L_REFS[$i]}"
+    ident="${_L_IDENT[$i]}"; session="${_L_SESSION[$i]}"
+    [[ "$owner" == "$module_id" && "${_L_STATE[$i]}" == "ACTIVE" ]] || return 4
+    txn_id="$(ledger_txn_begin uninstall "$res_id")" || return 5
+    if ! ledger_put "$res_id" "$type" "$name" "$owner" "$refs" DELETING "$delete" "$ident" "$session" "$txn_id"; then
+        printf '[失败] 写入 DELETING 失败；资源未删除：%s\n' "$res_id" >&2
+        return 5
+    fi
+    case "$type" in
+        dir)
+            [[ "$(_rx_dir_identity "$name" 2>/dev/null)" == "$ident" ]] || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; return 4; }
+            rmdir -- "$name" || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 目录非空或删除失败，保留 ERROR：%s\n' "$name" >&2; return 3; }
+            [[ ! -e "$name" && ! -L "$name" ]] || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; return 3; }
+            ;;
+        docker-network)
+            docker_res_remove_network "$name" "$ident" "$session" || rc=$?
+            docker_res_exists network "$name"; rc=$?
+            (( rc == 1 )) || { ledger_set_state "$res_id" ERROR >/dev/null 2>&1 || true; printf '[失败] 网络删除后探测未确认 ABSENT（rc=%s），保留现场：%s\n' "$rc" "$name" >&2; return 3; }
+            ;;
+    esac
+    if ! ledger_drop_deleted "$res_id" "$type" "$name" "$ident" "$session"; then
+        printf '[失败] 资源已确认删除，但账本专用出口失败；保留 DELETING：%s\n' "$res_id" >&2
+        return 3
+    fi
+    ledger_txn_end "$txn_id" done || { printf '[失败] 删除事务收尾失败：%s\n' "$res_id" >&2; return 3; }
+    if declare -F manifest_remove >/dev/null 2>&1; then
+        if ! ( manifest_remove "$type|$name|$extra" ); then
+            audit_log manifest-pending "remove:$res_id" 1
+            printf '[告警] 资源已删除，manifest 记录待人工清理：%s\n' "$res_id" >&2
+            return 1
+        fi
+    fi
+    printf '[完成] 已删除并清理账本/manifest：%s\n' "$res_id"
+    return 0
+}
+
+rx_teardown() { # <module_dir> <module_id>：全表闸门通过后按逆 AFTER 拓扑卸载 exact 资源。
+    local module_dir="${1:-}" module_id="${2:-}" n i row rc=0
+    [[ -n "$module_dir" && -n "$module_id" ]] || { printf '[失败] rx_teardown 缺少 module_dir/module_id\n' >&2; return 1; }
+    _ledger_require_lock || { printf '[失败] rx_teardown 要求调用方先持有 ledger_lock\n' >&2; return 5; }
+    resources_load "$module_dir" "$module_id" || return $?
+    _rx_plan_order || return $?
+    _rx_teardown_preflight "$module_id" || return $?
+    for ((n = ${#RX_ORDER[@]} - 1; n >= 0; n--)); do
+        i="${RX_ORDER[$n]}"; row="${RES_ROWS[$i]}"
+        if _rx_teardown_one "$row" "$module_id"; then
+            continue
+        else
+            rc=$?
+            printf '[失败] 卸载资源失败（rc=%s）；停止后续删除并保留现场\n' "$rc" >&2
+            return "$rc"
+        fi
+    done
+    return 0
+}
+
+rx_status() { # <module_dir> <module_id>：只读比较声明/账本/实际资源。
+    local module_dir="${1:-}" module_id="${2:-}" i row res_id type name extra action delete after idx ident session actual rc=0 probe_rc
+    [[ -n "$module_dir" && -n "$module_id" ]] || { printf '[失败] rx_status 缺少 module_dir/module_id\n' >&2; return 1; }
+    resources_load "$module_dir" "$module_id" || return $?
+    _rx_plan_order || return $?
+    ledger_load || return 5
+    for i in "${RX_ORDER[@]}"; do
+        row="${RES_ROWS[$i]}"
+        IFS='|' read -r res_id type name extra action delete after <<< "$row"
+        if ! idx="$(_ledger_find_res "$res_id")"; then
+            printf '[状态] id=%s state=MISSING（账本无记录）\n' "$res_id"
+            rc=1
+            continue
+        fi
+        ident="${_L_IDENT[$idx]}"; session="${_L_SESSION[$idx]}"
+        if [[ "${_L_OWNER[$idx]}" != "$module_id" || "${_L_STATE[$idx]}" != ACTIVE ]]; then
+            printf '[状态] id=%s state=%s owner=%s（非 ACTIVE/非本模块）\n' "$res_id" "${_L_STATE[$idx]}" "${_L_OWNER[$idx]}"
+            rc=1
+            continue
+        fi
+        case "$type" in
+            dir) actual="$(_rx_dir_identity "$name" 2>/dev/null)"; [[ "$actual" == "$ident" ]] && probe_rc=0 || probe_rc=1 ;;
+            docker-network) ledger_probe_resource "$type" "$name" "$ident" "$session" >/dev/null; probe_rc=$? ;;
+            docker-image) actual="$(docker_res_identity image "$name" 2>/dev/null)"; [[ "$actual" == "$ident" ]] && probe_rc=0 || probe_rc=1 ;;
+            file) probe_rc=2 ;;
+            *) probe_rc=2 ;;
+        esac
+        case "$probe_rc" in
+            0) printf '[状态] id=%s state=ACTIVE actual=MATCH\n' "$res_id" ;;
+            1) printf '[状态] id=%s state=ACTIVE actual=FOREIGN_OR_MISSING\n' "$res_id"; rc=1 ;;
+            *) printf '[状态] id=%s state=ACTIVE actual=UNREACHABLE_OR_DEFERRED\n' "$res_id"; rc=1 ;;
+        esac
+    done
+    return "$rc"
+}
+
+rx_manifest_sync() { # <module_id>：仅同步该模块 ACTIVE 账本行；失败只记 manifest-pending，不回滚资源。
+    local module_id="${1:-}" i type name extra res_id rc=0
+    [[ -n "$module_id" ]] || { printf '[失败] rx_manifest_sync 缺少 module_id\n' >&2; return 1; }
+    _ledger_require_lock || { printf '[失败] rx_manifest_sync 要求调用方先持有 ledger_lock\n' >&2; return 5; }
+    declare -F manifest_add >/dev/null 2>&1 || { printf '[失败] manifest_add 未加载；请先 source lib/manifest.sh\n' >&2; return 5; }
+    ledger_load || return 5
+    for ((i = 0; i < _L_N_RES; i++)); do
+        [[ "${_L_OWNER[$i]}" == "$module_id" && "${_L_STATE[$i]}" == ACTIVE ]] || continue
+        type="${_L_TYPE[$i]}"; name="${_L_NAME[$i]}"; res_id="${_L_RES_ID[$i]}"
+        case "$type" in dir|file|docker-network|docker-image) : ;; *) continue ;; esac
+        extra="-"
+        if ! ( manifest_add "$type" "$name" "$extra" ); then
+            audit_log manifest-pending "add:$res_id" 1
+            printf '[失败] manifest 登记失败；资源保持 ACTIVE，不回滚：%s\n' "$res_id" >&2
+            rc=1
+        else
+            printf '[完成] manifest 已同步：%s (%s)\n' "$res_id" "$type"
+        fi
+    done
+    return "$rc"
+}
